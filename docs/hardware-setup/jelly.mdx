@@ -9,7 +9,11 @@ import MountAxol from "/snippets/hardware/mount-axol.mdx";
   <img src="/assets/axol_mount_jelly.png" alt="Almond Axol on the Jelly Mobile base" width="400" style={{ margin: "0 auto" }} />
 </Frame>
 
-Jelly Mobile is a **powered mobile base** for Axol. It has omni-wheels that drive in any direction, a 672 mm telescoping lift and a 2.4 kWh battery. Once Axol is on Jelly, you drive the base and the lift from the [Teleop page](/guides/control-panel#drive-axol).
+Jelly Mobile is a **powered mobile base** for Axol. It has omni-wheels that drive in any direction, a 672 mm telescoping lift and a 2.4 kWh battery. Once Axol is on Jelly, you drive the base and the lift during Teleop:
+
+- With the headset thumbsticks. See [Jelly in the VR interface guide](/guides/vr-interface#jelly).
+- From the **Drive** and **Lift** tabs of Teleop in the [control panel](/guides/control-panel#teleop), with the keyboard or a game controller.
+- On Axol on Jelly v2, also from the [agent page](/guides/agent-page#drive-axol).
 
 For specs, see the [Jelly Mobile product page](https://almond.bot/jelly-mobile). For base and lift dimensions, see the [outline drawing](https://downloads.almond.bot/resources/jelly_outline.pdf) (PDF).
 
@@ -38,7 +42,7 @@ The power panel is on the back of Jelly. It has four parts:
 - **Anderson connector**: the charge port. See [Charging Jelly](#charging-jelly).
 
 <Warning>
-  The E-Stop cuts power to Axol at once, and the arms drop. It does not cut power to the Jetson.
+  The E-Stop cuts power to Axol right away, and the arms drop. It does not cut power to the Jetson.
 </Warning>
 
 <Note>
@@ -47,25 +51,27 @@ The power panel is on the back of Jelly. It has four parts:
 
 ### Software E-Stop
 
-Some Jelly builds include a safety board. On those, you can also cut power from the Teleop page, the command line or Python. A software stop works like the E-Stop: Axol loses power right away, and the arms drop.
+Some Jelly builds include a safety board. On those, you can also cut power from the control panel, the command line or Python. A software stop works like the E-Stop: Axol loses power right away, and the arms drop.
 
-| To | Teleop page | Command line |
+| To | Control panel | Command line |
 |---|---|---|
-| Cut power | **Cut power** on the toolbar | `axol safety.stop` |
-| Switch power back on | **Restore power** on the toolbar | `axol safety.start` |
-| Restart the motors after a motor fault | **Motor fault** on the toolbar, then **Power-cycle motors** | `axol safety.power-cycle` |
-| See the state | The button's label, such as **E-Stop pressed** | `axol safety.status` |
-| Update the safety board's firmware | Not on the page | [`axol safety.update`](/cli/safety-update) |
+| Cut power | **Cut power** at the top right of any page | `axol safety.stop` |
+| Switch power back on | **Restore power** at the top right of any page | `axol safety.start` |
+| Restart the motors after a motor fault | **Motor fault** at the top right, then **Power-cycle motors** | `axol safety.power-cycle` |
+| See the state | The status at the top right | `axol safety.status` |
+| Update the safety board's firmware | **Diagnostics → Helpers → Update safety board firmware** | [`axol safety.update`](/cli/safety-update) |
 
 - Power stays off after a stop until someone switches it back on.
-- The Jetson stays on through any stop, so the Teleop page keeps working.
+- On the [agent page](/guides/agent-page#cut-power), **Cut power** and **Restore power** are on the toolbar.
+- The Jetson stays on through any stop, so the control panel keeps working.
 - The green on-switch always switches power back on, even after a software stop.
 - Nothing switches power on while the E-Stop is pressed. Release it first.
-- A motor fault clears only when the motor restarts. **Power-cycle motors** switches power off for a few seconds and back on. Support the arms first, because they drop.
+- A motor fault clears only when the motor restarts. **Power-cycle motors** switches power off for a few seconds and back on. Support the arms first, because they drop. Stop any running operation before you power-cycle.
+- Guided zeroing (**Set zero position → Guided**) ends with a power cycle so the new wrist zeros take effect. Support both arms, then press **Power-cycle Axol**.
 - A stop during a power cycle keeps power off.
 
 <Warning>
-  A software stop needs the Jetson and its network to work. Keep the E-Stop within reach. It cuts power even when the Teleop page can't.
+  A software stop needs the Jetson and its network to work. Keep the E-Stop within reach. It cuts power even when the control panel can't.
 </Warning>
 
 ### Assembling Jelly
@@ -95,7 +101,7 @@ Some Jelly builds include a safety board. On those, you can also cut power from 
     Plug the **XT90** power lead and the **USB-C** control cable into the back of Axol. Then fit the cameras with the [Axol Cameras](/hardware-setup/cameras) guide. You connected the camera cables to the computer when you mounted it.
   </Step>
   <Step title="Drive">
-    Open the [Teleop page](/guides/control-panel#drive-axol) and wait for **Motors off** or **Ready**. Drive the base on the **Drive** tab and the lift on the **Lift** tab, or use the keyboard or a game controller.
+    Start **Teleop** in the [control panel](/guides/control-panel#teleop). Drive the base and the lift with the headset thumbsticks, or from the **Drive** and **Lift** tabs. See [Jelly in the VR interface guide](/guides/vr-interface#jelly).
   </Step>
 </Steps>
 
@@ -149,7 +155,7 @@ Jelly's **2.4 kWh** battery lasts **4 to 10 hours**, depending on how much you d
 
 ### Battery packs
 
-Jelly runs on one LiTime battery pack or two. Each pack reports its charge, current, temperature and health over Bluetooth. Once Axol is paired with its packs, the Teleop page shows their charge and the time left. See [Motor health and battery](/guides/control-panel#motor-health-and-battery).
+Jelly runs on one LiTime battery pack or two. Each pack reports its charge, current, temperature and health over Bluetooth. Once Axol is paired with its packs, the control panel shows their charge and the run time left on the **Jelly** card.
 
 A room can hold many packs: spare packs and packs in other robots. To pair the right ones, Axol switches its computer's load on and off for about 40 seconds and watches which packs follow. Nothing moves.
 
@@ -157,24 +163,21 @@ Axol pairs its packs by itself. A few minutes after it starts on Jelly with no p
 
 <Steps>
   <Step title="Get ready">
-    Switch Jelly on and unplug the charger. Close the LiTime app on your phone, because a pack accepts one connection at a time.
+    Switch Jelly on, stop anything running on the robot, and unplug the charger. This includes a Teleop that runs with the arm motors off. Close the LiTime app on your phone, because a pack accepts one connection at a time.
   </Step>
-  <Step title="Stop Teleop and the service">
-    Press **Stop Teleop** in the status menu of the Teleop page. Then, on the Host Computer, run `sudo systemctl stop axol`.
+  <Step title="Find the packs">
+    On the **Jelly** card, press **Find packs** in the **Packs** row, then **Find packs** again. The test takes about a minute.
   </Step>
-  <Step title="Find and pair the packs">
-    Run `axol battery.find --pair`. The test takes about a minute. If no pack follows the load, the command marks the packs closest to Axol as `probably this robot` and prints the `battery.pair` command for them.
-  </Step>
-  <Step title="Start the service">
-    Run `sudo systemctl start axol`. Teleop starts with the arm motors off, and you can drive Jelly from the Teleop page.
+  <Step title="Pair them">
+    The packs that followed the load show **This robot**. If no pack followed the load, the packs closest to Axol show **Probably this robot**. Press **Pair 1 pack** or **Pair 2 packs**.
   </Step>
 </Steps>
 
-Each pack's name ends in a code such as `C01957`, which is printed on the QR label on the pack. See [battery](/cli/battery) for every command.
+Each pack's name ends in a code such as `C01957`, which is printed on the QR label on the pack. The **Details** dialog shows each pack by this code, so you can match a reading to a pack. To pair from the command line, run `axol battery.find --pair` (see [battery](/cli/battery)).
 
-After you replace a pack, find and pair the packs again the same way.
+After you replace a pack, press **Find again** in the **Details** dialog and pair the new set.
 
-While the `axol` service runs, it holds the packs, so the LiTime app can't connect to them. To use the app, stop the service, or forget the packs with `axol battery.pair --clear`. After you forget the packs, Axol doesn't pair them by itself again until you run `axol battery.find --pair`.
+While the control panel holds the packs, the LiTime app can't connect to them. To use the app, press **Forget packs** in the **Details** dialog, or stop the control panel. After you forget the packs, Axol doesn't pair them by itself again until you press **Find packs**.
 
 ## Next steps
 
@@ -183,7 +186,7 @@ While the `axol` service runs, it holds the packs, so the LiTime app can't conne
     Mount the Camera Kit's wrist and head cameras and connect them to the computer.
   </Card>
   <Card title="Installation" icon="download" href="/installation">
-    Install the software on the Host Computer and open the Teleop page.
+    Install the software on the Host Computer and open the control panel.
   </Card>
   <Card title="Hardware Setup" icon="screwdriver-wrench" href="/hardware-setup">
     Back to the setup guides for every mount.

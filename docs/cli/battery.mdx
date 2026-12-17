@@ -3,7 +3,7 @@ title: "battery"
 description: "Find Jelly's battery packs, pair Axol with them, and read their charge over Bluetooth."
 ---
 
-Jelly's battery packs report their charge, current and temperature over Bluetooth. These commands find the packs that power this robot and read them. The Teleop page shows the paired packs' charge under [Motor health and battery](/guides/control-panel#motor-health-and-battery). See [Battery packs](/hardware-setup/jelly#battery-packs) for how pairing works.
+Jelly's battery packs report their charge, current and temperature over Bluetooth. These commands find the packs that power this robot and read them. The control panel does the same from the **Packs** row on the **Jelly** card. See [Battery packs](/hardware-setup/jelly#battery-packs).
 
 ```bash
 axol battery.scan                 # list the battery packs in range
@@ -19,16 +19,11 @@ axol battery.status               # read the paired packs once
 |---|---|
 | `battery.scan` | Lists every LiTime pack in Bluetooth range, with its name, MAC address and signal strength. |
 | `battery.find` | Switches the computer's load on and off for about 40 seconds and reports which packs follow it. Nothing moves. Add `--pair` to pair the robot with the packs it finds. If no pack follows, it marks the packs closest to Axol as `probably this robot` and prints the `battery.pair` command for them. |
-| `battery.pair` | Pairs the robot with packs by MAC address, lists the paired packs, or forgets them with `--clear`. After `--clear`, Axol doesn't pair packs by itself until you run `battery.find --pair`. |
+| `battery.pair` | Pairs the robot with packs by MAC address, lists the paired packs, or forgets them with `--clear`. After `--clear`, the control panel doesn't pair packs by itself until you run `battery.find --pair`. |
 | `battery.status` | Reads each paired pack once: charge, amp-hours, voltage, current, temperature, cycles and health. |
 
 Run `battery.find` with nothing else running on the robot and the charger unplugged. A pack connected to a phone or another computer does not show up, so close the LiTime app first.
 
 <Note>
-  A pack accepts one Bluetooth connection at a time. The `axol` service holds the paired packs while it runs, so `battery.find` and `battery.status` can't reach them. To use these commands:
-
-  1. Press **Stop Teleop** in the status menu of the Teleop page.
-  2. Stop the service with `sudo systemctl stop axol`.
-  3. Run the command.
-  4. Start the service again with `sudo systemctl start axol`. It reads the paired packs when it starts.
+  A pack accepts one Bluetooth connection at a time. While the control panel is running, it holds the paired packs, so `battery.find` and `battery.status` can't reach them. Use the **Packs** row on the **Jelly** card instead.
 </Note>

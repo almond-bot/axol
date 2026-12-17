@@ -3,7 +3,7 @@ title: "Agent"
 description: "Tell Axol a task in plain words and let Claude or an OpenAI model do it with the robot."
 ---
 
-The **Agent** is a chat window on the [Teleop page](/guides/control-panel). You type a task, such as "Go to the table and pick up the glasses", and an AI model does it with the robot. It runs on Claude by default, or on an OpenAI model you choose. It drives to a saved waypoint, looks through the cameras, picks points on the image and moves a gripper there.
+The **Agent** is a chat window on the [agent page](/guides/agent-page), made for Axol on Jelly v2. You type a task, such as "Go to the table and pick up the glasses", and an AI model does it with the robot. It runs on Claude by default, or on an OpenAI model you choose. It drives to a saved waypoint, looks through the cameras, picks points on the image and moves a gripper there.
 
 The agent moves the robot without asking you first. On a robot with a lidar, it may also move the base. Stay near the robot and keep a hand on a stop.
 
@@ -14,12 +14,12 @@ The agent moves the robot without asking you first. On a robot with a lidar, it 
   - For Claude, an Anthropic API key. Create one at [console.anthropic.com](https://console.anthropic.com).
   - For an OpenAI model, an OpenAI API key. Create one at [platform.openai.com](https://platform.openai.com).
 - Use of the agent is billed to the key's account.
-- Open the Teleop page, turn on **Motors** and wait for **Ready**. Turn on **Scene** under **Layers**. The agent sees what the scene's cameras see.
+- Open the agent page, turn on **Motors** and wait for **Ready**. Turn on **Scene** under **Layers**. The agent sees what the scene's cameras see.
 - To move the base, Axol on Jelly needs a lidar and a saved map, and the robot must be found on that map. To drive to places by name, the map needs waypoints. See [Navigation](/guides/navigation).
 
 ## Add your API keys
 
-1. On the Teleop page, press the round **Agent** button at the bottom right.
+1. On the agent page, press the round **Agent** button at the bottom right.
 2. Paste a key under **Anthropic API key** or **OpenAI API key** and press **Save key**.
 
 You can save one key or both. The chat opens when the robot has a key for the model you chose. If that model has no key and the other provider does, the agent switches to Opus 5.5 or GPT-6.2 Sol, whichever has a key.
@@ -56,7 +56,7 @@ A change applies from your next message. The agent keeps the chat when you chang
 
 ## Open and close the chat
 
-Press the round **Agent** button at the bottom right of the Teleop page to open the chat. Press it again, or the chat's close button, to close it.
+Press the round **Agent** button at the bottom right of the agent page to open the chat. The control panel's **Teleop** operation has the same button in [full screen](/guides/control-panel#full-screen). Press it again, or the chat's close button, to close it.
 
 - With the controls open, the chat opens beside them, so it doesn't cover them. In a narrow window it opens over them.
 - With the controls hidden, the chat opens at the right edge.
@@ -368,7 +368,7 @@ Visual servoing uses a camera model that runs on the robot:
 
 Without a camera model, a pick goes in along the path it planned, and the agent marks points on the image itself.
 
-On [Thor](https://almond.bot/compute) compute, update the robot from the [**System** tab](/guides/control-panel#update-the-software) of **Settings**. The update installs what the models need to run on the GPU. On other compute, add the `sam3` extra to the robot's install. See [Optional extras](/advanced/development-install#optional-extras). The models then run on the CPU, which is too slow to follow an object well.
+On [Thor](https://almond.bot/compute) compute, update the robot with **Update** in the [control panel](/guides/control-panel#updates), or on the agent page's [**System** tab](/guides/agent-page#update-the-software). The update installs what the models need to run on the GPU. On other compute, add the `sam3` extra to the robot's install. See [Optional extras](/advanced/development-install#optional-extras). The models then run on the CPU, which is too slow to follow an object well.
 
 Then give the robot access to SAM 3:
 
@@ -552,7 +552,7 @@ Send the folder to Almond when you report a task that went wrong.
 | **Add an Anthropic API key to start.** or **Add an OpenAI API key to start.** | Save a key for the model you chose. See [Add your API keys](#add-your-api-keys). |
 | **The API key was refused.** | Check the key in the Anthropic Console or on the OpenAI platform, then save it again. |
 | **This API key can't use the model you chose. Choose another model.** | Choose another model, or check that the key's OpenAI project can use that model. |
-| **Teleop isn't running.** | Press **Start Teleop** in the status menu of the Teleop page. |
+| **Teleop isn't running.** | Press **Start Teleop** in the status menu of the agent page. |
 | **The robot can't reach Claude.** or **The robot can't reach OpenAI.** | Connect the robot to the internet, then send the message again. |
 | **Still waiting for Claude…** or **Still waiting for OpenAI…** | The model is slow to answer. Wait, or press **Stop** and send the message again. |
 | **No camera image yet.** | Turn on **Scene** under **Layers**, and wait for the cameras to connect. |

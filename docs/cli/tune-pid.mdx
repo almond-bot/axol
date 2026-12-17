@@ -3,7 +3,7 @@ title: "tune.pid"
 description: "Compare and rank Kp/Kd gains for one joint with a sine or step test."
 ---
 
-Tests one or more `Kp`/`Kd` pairs on a single joint. Pass several values to `--kp` or `--kd` to test every combination in one session. The tool measures tracking error (RMS, max, overshoot, settling time), ranks the candidates, and can save the best one to this robot's calibration file.
+Tests one or more `Kp`/`Kd` pairs on a single joint. Pass several values to `--kp` or `--kd` to test every combination in one session. The tool measures tracking error (RMS, max, overshoot, settling time), ranks the candidates, and can save the best one to this robot's calibration file. You can also run it from the diagnostics dashboard (`axol serve`).
 
 ## Feed-forward
 
@@ -42,7 +42,7 @@ During each test the other joints hold their rest pose under impedance control, 
 | `--rate FLOAT` | Command rate in Hz (default: 240, the teleop control rate). The report prints the rate it reached and warns if the CAN bus held it below the request. |
 | `--save` | Save the best candidate's Kp/Kd to `~/.almond/calibration.json` |
 | `--no-imu` | Skip the wrist IMU. By default each candidate gets an `imu` shake score (see [`tune.motion`](/cli/tune-motion)). |
-| `--save-run` | Save each candidate's time series and scores under `~/.almond/diagnostics/tuning/` |
+| `--save-run` | Save each candidate's time series and scores under `~/.almond/diagnostics/tuning/` for the diagnostics dashboard |
 | `--label TEXT` | Note stored on each saved run |
 | `--dump-csv [PATH]` | Write every sample (`kp, kd, t, target, actual, error`) to a CSV for plotting. Without a path it is named `logs/pid_<side>_<joint>_<timestamp>.csv`. |
 
@@ -58,7 +58,7 @@ axol tune.pid --l --joint wrist_1 --kp 12 --kd 0.4 --save    # persist to calibr
 Gains that are stable with the arm hanging at rest can ring under gravity load or with the arm extended. Test the worst case too.
 
 - **`--center`**: run the test at other angles, such as 45 and −45. `shoulder_2` may start at 0 but must swing outboard, because the base is inboard. `wrist_2` runs with the elbow raised to its midpoint, which keeps the gripper clear of the base.
-- **`--pose`**: hold other joints in a pose, for example `--pose elbow=90 --pose wrist_1=45`. Posed joints return to where they were after the test. `shoulder_2` may only be posed outboard. `wrist_2` may only be posed in its inboard half if the pose also bends the elbow at least 30°.
+- **`--pose`**: hold other joints in a pose, for example `--pose elbow=90 --pose wrist_1=45`. In the dashboard, enter them in one field separated by spaces. Posed joints return to where they were after the test. `shoulder_2` may only be posed outboard. `wrist_2` may only be posed in its inboard half if the pose also bends the elbow at least 30°.
 - **`--pose-by-hand`**: the arm floats in gravity compensation so you can move it by hand. Press Enter to hold the pose, and the tool runs a step test with every candidate. Compare the ring frequency across poses. The pose with the lowest ring frequency has the least damping margin. It needs `--mode step` and can't be combined with `--center`, `--pose` or `--save`.
 
 ## Host damping band
@@ -69,4 +69,4 @@ At the default Q of 0.8, the damping band reaches an octave either side of its c
 
 `--save` writes the best gains to `~/.almond/calibration.json`. Every operation on this computer (teleop, data collection, policies) then uses them in place of the built-in defaults.
 
-Explicit overrides still take priority, such as `--axol.left.elbow.kp 60` or gains saved in the `axol` section of the [settings file](/cli/configuration#the-shared-settings-file). Saved gains apply at full stiffness (arm stiffness at 1, the default), like the defaults they replace. Friction values from [`tune.friction --save`](/cli/tune-friction) live in the same file.
+Explicit overrides still take priority, such as `--axol.left.elbow.kp 60` or the panel's Advanced settings. Saved gains apply at full stiffness (stiffness slider at 1, the default), like the defaults they replace. Friction values from [`tune.friction --save`](/cli/tune-friction) live in the same file.

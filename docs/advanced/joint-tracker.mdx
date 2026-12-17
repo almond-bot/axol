@@ -7,19 +7,26 @@ Joint Tracker changes the positions you command for each arm before they reach t
 
 ## Install
 
-Joint Tracker comes with the [one-command install](/installation) and with each **Update** on the [Teleop page](/guides/control-panel). It also needs a Reforge license (see [Calibrate](#calibrate)).
+Joint Tracker needs Python 3.12 and a Reforge license. The one-command install uses Python 3.13, so add Joint Tracker to the `axol` tool with the same locations and extras as that install. Run this on the Host Computer:
 
-If Axol was installed before Joint Tracker was included, press **Update** on the Teleop page, or run the one-command install again.
+```bash
+sudo env UV_TOOL_DIR=/opt/axol/uv/tools UV_PYTHON_INSTALL_DIR=/opt/axol/uv/python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install --python 3.12 --force "almond-axol[lerobot,sim,joint-tracker]"
+sudo chmod -R a+rX /opt/axol/uv
+axol provision
+sudo systemctl restart axol
+```
 
-On a [development install](/advanced/development-install), add the `joint-tracker` extra on Python 3.12: `uv sync --extra joint-tracker`. Joint Tracker doesn't install on Python 3.13 or later.
+Updating Axol replaces this install with Python 3.13 and no Joint Tracker. Run these commands again after each update.
+
+On a [development install](/advanced/development-install), add the `joint-tracker` extra on Python 3.12: `uv sync --python 3.12 --extra joint-tracker`. Joint Tracker doesn't install on Python 3.13 or later.
 
 ## Models
 
-Each arm needs its own model folder. Calibrate both arms from the Teleop page to create them. See [Calibrate](#calibrate).
+Each arm needs its own model folder. Calibrate both arms from the control panel's Diagnostics dashboard to create them. See [Calibrate](#calibrate).
 
 ## Calibrate
 
-Calibration needs a Reforge API key. Contact Almond to get it. If Joint Tracker isn't installed, the calibration stops before the arms move (see [Install](#install)). Run **Factory calibration** before it, because Joint Tracker measures the arm as Factory calibration leaves it (see [Calibrating Axol](/guides/axol-calibration)).
+Calibration needs a Reforge API key. Contact Almond to get it. Install Joint Tracker first (see [Install](#install)). Without it, the calibration stops before the arms move. Run **Factory calibration** before it, because Joint Tracker measures the arm as Factory calibration leaves it (see [Calibrating Axol](/guides/axol-calibration)).
 
 1. Add the key to the `axol` service on the Host Computer. Run `sudo systemctl edit axol` and add these lines:
 
@@ -29,8 +36,8 @@ Calibration needs a Reforge API key. Contact Almond to get it. If Joint Tracker 
    ```
 
    Then run `sudo systemctl restart axol`.
-2. On the [Teleop page](/guides/control-panel#calibration), open **Settings**, then **Calibration**. Press **Joint Tracker license**, then **Run**. The arms don't move. The first run downloads Reforge's tools.
-3. Clear the space around both arms. Press **Joint Tracker calibration**, then **Run**. If Teleop is running, it stops and the arms go to rest before the run starts. Both arms move while Reforge measures them. On Axol on Jelly, the run holds Jelly's wheels in place until it ends. If the wheels don't start, the run stops before the arms move.
+2. In the control panel, open **Diagnostics**, then the [**Calibration**](/guides/diagnostics-dashboard#calibration) tab. If Teleop runs with the arm motors off, press **Stop Teleop** in the notice at the top of the page. Press **Joint Tracker license**, then **Run**. The arms don't move. The first run downloads Reforge's tools.
+3. Clear the space around both arms. Press **Joint Tracker calibration**, then **Run**. Both arms move while Reforge measures them. On Axol on Jelly, the run holds Jelly's wheels in place until it ends. If the wheels don't start, the run stops before the arms move.
 4. When the run finishes, it saves two things in the settings for each arm:
    - The model folder. This turns Joint Tracker on for that arm.
    - The PD gains Reforge tuned for each joint, if Reforge accepted them. The arm's stiffness is set to 1.0 so the gains apply as tuned.

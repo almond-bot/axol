@@ -1,6 +1,6 @@
 export const F = ({ children }) => <code style={{ whiteSpace: "nowrap" }}>{children}</code>;
 
-One ZED camera per slot: `overhead`, `left_arm`, `right_arm`. Flags are shown for `overhead`; swap in the other slot names. Stereo ZED X cameras are detected from their serial. For Teleop on the Teleop page, choose the cameras on the [**Cameras** tab](/guides/control-panel#cameras) of **Settings**.
+One ZED camera per slot: `overhead`, `left_arm`, `right_arm`. Flags are shown for `overhead`; swap in the other slot names. Stereo ZED X cameras are detected from their serial. The [control panel's **Cameras** tab](/guides/control-panel#cameras) edits all of this visually.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -12,6 +12,6 @@ One ZED camera per slot: `overhead`, `left_arm`, `right_arm`. Flags are shown fo
 | <F>--{prefix}overhead.warmup_s</F> | `1` | Seconds of frames discarded on connect. |
 | <F>--{prefix}overhead.stereo</F> | `false` (auto) | Force stereo on or off instead of detecting it from the serial. |
 | <F>--{prefix}overhead.eyes</F> | `both` | Which eye(s) to **record**: `both` (`overhead_left` + `overhead_right`), `left`, or `right`. |
-| <F>--{prefix}overhead.stream_eyes</F> | `null` | Which eye(s) to **stream**. `null` follows `eyes`. Not used by run-policy. |
+| <F>--{prefix}overhead.stream_eyes</F> | `null` | Which eye(s) to **stream** to the headset and the control panel. `null` follows `eyes`. Not used by run-policy. |
 | <F>--{prefix}overhead.record</F> | `true` | Write this camera to the dataset. |
-| <F>--{prefix}overhead.stream</F> | `true` | Send this camera to the live video stream. Not used by run-policy. |
+| <F>--{prefix}overhead.stream</F> | `true` | Stream this camera to the headset and the control panel. Not used by run-policy. |

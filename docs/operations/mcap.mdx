@@ -3,13 +3,13 @@ title: "MCAP Recording"
 description: "Record each episode as an MCAP file with video, joints, IMU, calibration and transforms."
 ---
 
-[`axol collect-data`](/cli/collect-data) saves a LeRobot dataset by default. Pass `--format mcap` to save each episode as its own MCAP file instead. Open the files in [Foxglove](https://foxglove.dev), replay them with `ros2 bag`, or read them in Python with the `mcap` and `mcap-ros2-support` packages.
+Collect data saves a LeRobot dataset by default. Set **Recording format** to `mcap` to save each episode as its own MCAP file instead. Open the files in [Foxglove](https://foxglove.dev), replay them with `ros2 bag`, or read them in Python with the `mcap` and `mcap-ros2-support` packages.
 
 Each file holds:
 
 - every camera's video, encoded to H.264 or H.265 once on the robot and stored as is;
 - each camera's calibration, and the head camera's IMU;
-- the joints, commands, controller input and, on Jelly, the base;
+- the joints, commands, headset input and, on Jelly, the base;
 - the full transform tree, from the base to every camera, with the camera mounts measured on your Axol when it has a [camera calibration](/operations/camera-calibration);
 - the episode's ID, task, operator, robot, software version, outcome and calibration.
 
@@ -17,13 +17,13 @@ Every sample is stored at its own time, on one clock. Nothing is resampled and n
 
 ## Turn it on
 
-Add these flags to [`axol collect-data`](/cli/collect-data):
-
-1. Add `--format mcap`.
-2. Choose the video size and rate with `--dataset_resolution` and `--fps`. For 1920x1200 at 60 fps, pass `--dataset_resolution HD1200 --fps 60`.
-3. Pass your name or ID with `--operator`. It is saved in every episode.
-4. To save more details with every episode, pass `--episode_metadata` with `key=value` pairs separated by commas. For example: `--episode_metadata "task_id=pick-12, site=lab-2"`.
+1. In the control panel, open **Settings**, then **Recording**, and set **Recording format** to `mcap`. On the command line, add `--format mcap`.
+2. Choose the video size and rate. In **Axol settings**, open **Cameras** and set **Recording resolution**. Set **Recording fps** under **Settings**, then **Recording**. For 1920x1200 at 60 fps, choose `HD1200` and `60`.
+3. In the **Collect data** form, type your name or ID in **Operator**. It is saved in every episode and kept for the next session.
+4. To save more details with every episode, fill in **Episode metadata** in the same form, as `key=value` pairs separated by commas. For example: `task_id=pick-12, site=lab-2`. On the command line, use `--episode_metadata`. To give one episode its own details, see [Metadata for one episode](#metadata-for-one-episode).
 5. [Calibrate the cameras](/operations/camera-calibration), so episodes place them from measurements.
+
+On the command line, pass the same choices to [`axol collect-data`](/cli/collect-data):
 
 ```bash
 axol collect-data --repo_id myorg/pick-place --task "Pick the red cube" \
@@ -31,26 +31,37 @@ axol collect-data --repo_id myorg/pick-place --task "Pick the red cube" \
     --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
 ```
 
-`--stream_resolution` only sets the live video stream. `collect-data` captures at the larger of the two resolutions, so you can record at `HD1200` and stream `SVGA` to keep the Jetson's encoders lighter.
+**Streaming resolution** only sets the headset's picture. Collect data captures at the larger of the two resolutions, so you can record at `HD1200` and stream `SVGA` to keep the headset and the Jetson's encoders lighter.
 
-`--mcap_video_codec` picks the codec: `h264` (the default) plays in a web browser on any computer, and `h265` makes smaller files.
+**MCAP video codec**, under **Settings**, then **Recording**, picks the codec: `h264` (the default) plays in a web browser on any computer, and `h265` makes smaller files. On the command line, use `--mcap_video_codec`.
 
-`--mcap_keyframe_interval` sets how many frames apart the video keyframes are, from 1 to 600:
+**MCAP keyframe interval**, in the same place, sets how many frames apart the video keyframes are, from 1 to 600:
 
 - `1` (the default) makes every frame a keyframe, so you can decode any frame on its own.
 - A longer interval, such as `60`, makes files about a third the size. To read a frame, decode from the keyframe before it. Each camera's video starts at its first keyframe, so it can start up to one interval after the episode. After a lost frame, the video picks up again at the next keyframe.
 
-MCAP recording works with `collect-data` on Axol. Mantis, `collect-dagger` and `run-policy` save LeRobot datasets. `--push_to_hub` doesn't apply to MCAP episodes.
+On the command line, use `--mcap_keyframe_interval`.
 
-To save these choices for every session, set them in the `recording` section of the [settings file](/cli/configuration#the-shared-settings-file).
+MCAP recording works with Collect data on Axol. Mantis, Collect DAgger data and Run policy save LeRobot datasets. **Push to HuggingFace Hub** doesn't apply to MCAP episodes.
+
+## Metadata for one episode
+
+While Collect data runs from the control panel, the episode controls show a text field for the current episode. Type that episode's details in it before you save the episode:
+
+- `key=value` pairs separated by commas, such as `object=mug, lighting=dim`, are saved as those keys.
+- Any other text is saved as `note`.
+
+The text is saved with the episode in its `custom` metadata, beside the session's **Episode metadata** pairs. A key in both takes the episode's value.
+
+When you save the episode, the field empties for the next one. A discarded episode keeps the text, so the take you record again gets it too. To remove the text, clear the field.
 
 ## Where the files go
 
-Episodes are saved in the dataset root (`--root`), in a subfolder named after the `--repo_id`: `episode_000000.mcap`, `episode_000001.mcap`, and so on. A new session in the same folder continues the numbering. Use a new `--repo_id` for MCAP recording. `collect-data` won't write MCAP episodes into a folder that holds a LeRobot dataset.
+Episodes are saved in the **Dataset root** folder, in a subfolder named after the **Repo ID**: `episode_000000.mcap`, `episode_000001.mcap`, and so on. A new session in the same folder continues the numbering. Use a new **Repo ID** for MCAP recording. Collect data won't write MCAP episodes into a folder that holds a LeRobot dataset.
 
 A file appears only when you save the episode. A discarded take leaves nothing behind.
 
-Plan for storage. With every frame a keyframe, each 1920x1200 camera at 60 fps records about 50 Mbit/s with H.264, or 40 Mbit/s with H.265. With four cameras and H.264 that is about 25 MB/s, or 90 GB per hour of recording (72 GB with H.265). With a longer **MCAP keyframe interval**, each camera records about 16 Mbit/s with H.264 or 12 Mbit/s with H.265: about 29 GB per hour with four cameras and H.264 (22 GB with H.265). `collect-data` won't start an episode with less than 2 GB free.
+Plan for storage. With every frame a keyframe, each 1920x1200 camera at 60 fps records about 50 Mbit/s with H.264, or 40 Mbit/s with H.265. With four cameras and H.264 that is about 25 MB/s, or 90 GB per hour of recording (72 GB with H.265). With a longer **MCAP keyframe interval**, each camera records about 16 Mbit/s with H.264 or 12 Mbit/s with H.265: about 29 GB per hour with four cameras and H.264 (22 GB with H.265). Collect data won't start an episode with less than 2 GB free.
 
 ## Topics
 
@@ -65,8 +76,8 @@ Plan for storage. With every frame a keyframe, each 1920x1200 camera at 60 fps r
 | `/joint_command/info` | `almond_msgs/CommandInfo` | 120 Hz | When each `/joint_command` was sent and how each device follows it. See [Commands](#commands). |
 | `/ee_pose/left`, `/ee_pose/right` | `geometry_msgs/PoseStamped` | 240 Hz | Measured pose of `left_tcp` / `right_tcp`, in the `root` frame. |
 | `/ee_target/left`, `/ee_target/right` | `geometry_msgs/PoseStamped` | 120 Hz | Commanded pose of `left_tcp` / `right_tcp`, in the `root` frame. It is computed from `/joint_command`, so it is in the same terms as `/ee_pose`. |
-| `/teleop/left/pose`, `/teleop/right/pose` | `geometry_msgs/PoseStamped` | VR client rate | Controller poses as the VR client sent them, in its tracking space (`vr_world`). |
-| `/teleop/joy` | `sensor_msgs/Joy` | VR client rate | Grips, thumbsticks and buttons. See [Teleop input](#teleop-input). |
+| `/teleop/left/pose`, `/teleop/right/pose` | `geometry_msgs/PoseStamped` | Headset rate | Controller poses as the headset sent them, in the headset's tracking space (`vr_world`). |
+| `/teleop/joy` | `sensor_msgs/Joy` | Headset rate | Grips, thumbsticks and buttons. See [Teleop input](#teleop-input). |
 | `/base/odom` | `nav_msgs/Odometry` | 50 Hz | Jelly's pose and velocity, worked out from its wheels. |
 | `/base/wheel_states` | `sensor_msgs/JointState` | 50 Hz | Jelly's wheel angles (rad, zero at the start of the episode) and speeds. |
 | `/base/lift` | `sensor_msgs/JointState` | On change, and once a second | Jelly's lift (`lift`): how far each of its two stages has lowered from fully raised, in metres. The arms lower twice this value. |
@@ -105,7 +116,7 @@ Each `/joint_command` message holds one control tick's targets for the arms and 
 
 | Field | Contents |
 |---|---|
-| `command_id` | Counts the commands sent since `collect-data` started. It goes up by one each control tick. |
+| `command_id` | Counts the commands sent since Collect data started. It goes up by one each control tick. |
 | `issue_timestamp` | When the software sent the targets to the arms. |
 | `name` | The joints, in the same order as the matching `/joint_command`. |
 | `target_device_id` | The device each joint belongs to: `left_arm`, `right_arm`, `left_gripper` or `right_gripper`. |
@@ -116,7 +127,7 @@ Each `/joint_command` message holds one control tick's targets for the arms and 
 
 | Field | Contents |
 |---|---|
-| `command_id` | Counts the commands Jelly received since `collect-data` started. |
+| `command_id` | Counts the commands Jelly received since Collect data started. |
 | `issue_timestamp` | When the software sent the command to Jelly. |
 | `target_device_id` | `jelly`. |
 | `control_mode` | How Jelly's wheels are run when the command arrives. |
@@ -144,13 +155,13 @@ Each `/joint_command` message holds one control tick's targets for the arms and 
 
 ### Rename topics
 
-To use your own topic names, pass `--mcap_topics`, or set `recording.mcap_topics` in the [settings file](/cli/configuration#the-shared-settings-file). Write `default=new` pairs, separated by commas:
+To use your own topic names, set **MCAP topic names** under **Settings**, then **Recording**. Write `default=new` pairs, separated by commas:
 
 ```
 /head/left/video=/cameras/head_left/compressed, /joint_states=/robot/joints
 ```
 
-Only the names change. The message types stay the same. `collect-data` won't start if a name is misspelled, isn't a topic this session records, or would clash with another topic. Each file lists its renames in the `recording` metadata as `topic_names`.
+Only the names change. The message types stay the same. Collect data won't start if a name is misspelled, isn't a topic this session records, or would clash with another topic. Each file lists its renames in the `recording` metadata as `topic_names`. On the command line, use `--mcap_topics`.
 
 ## Head camera IMU
 
@@ -187,9 +198,9 @@ If a camera has no factory calibration file on the robot, its `camera_info` is l
 
 ### Camera mounts
 
-At the start of each episode, `collect-data` reads the robot's camera calibration file. It uses the file when the file passed and names this robot.
+At the start of each episode, Collect data reads the robot's camera calibration file. It uses the file when the file passed and names this robot.
 
-To record test episodes with a calibration that failed its checks, pass `--allow_failed_camera_calibration true`. Each episode then says the calibration failed, and `axol mcap.check` reports it as a failure. Don't use these episodes for training.
+To record test episodes with a calibration that failed its checks, turn on **Allow failed camera calibration** under **Settings**, then **Recording**. On the command line, use `--allow_failed_camera_calibration true`. Each episode then says the calibration failed, and `axol mcap.check` reports it as a failure. Don't use these episodes for training.
 
 - The tree keeps the URDF's shape. Each measured camera's own fixed joint is set so the camera lands where the file says. A TF lookup between a transform's two frames in the file returns the file's values.
 - `/robot_description` carries the same measured joints, so the robot model and `/tf_static` agree.
@@ -228,7 +239,7 @@ Optical frames have z forward out of the lens, x to the right and y down in the 
 
 ### Rename frames
 
-To use your own frame names, pass `--mcap_frames`, or set `recording.mcap_frames` in the settings file. Write `default=new` pairs, separated by commas:
+To use your own frame names, set **MCAP frame names** under **Settings**, then **Recording**. Write `default=new` pairs, separated by commas:
 
 ```
 root=torso, jelly=base_link, head_camera_left_optical=head_left_cam
@@ -260,7 +271,7 @@ A camera that drops an exposure leaves a gap, counted in `recording` as `gaps` a
 
 ### Joint zero
 
-Joint angles, the TCP frames and the wrist camera mounts all depend on where each joint was zeroed. At the start of each episode, `collect-data` reads the robot's [zeroing record](/cli/motor-set-zero-pos#zeroing-record) and attaches it to the episode as `joint_zero.json`. The `joint_zero` metadata says which zeroing each arm was on:
+Joint angles, the TCP frames and the wrist camera mounts all depend on where each joint was zeroed. At the start of each episode, Collect data reads the robot's [zeroing record](/cli/motor-set-zero-pos#zeroing-record) and attaches it to the episode as `joint_zero.json`. The `joint_zero` metadata says which zeroing each arm was on:
 
 | Key | Contents |
 |---|---|
@@ -272,11 +283,11 @@ Joint angles, the TCP frames and the wrist camera mounts all depend on where eac
 | `file`, `file_sha256` | The attached record's name and SHA-256. |
 | `camera_calibration` | `same` when both arms are on the zeroing the camera calibration was made with. `changed` names each arm re-zeroed since. `unknown` when that isn't recorded. Empty without a camera calibration. |
 
-When an arm is re-zeroed after the cameras were calibrated, episodes still use the calibration and its joint offsets. `collect-data` logs a warning and `axol mcap.check` warns. Calibrate the cameras again.
+When an arm is re-zeroed after the cameras were calibrated, episodes still use the calibration and its joint offsets. Collect data logs a warning and `axol mcap.check` warns. Calibrate the cameras again.
 
 ### Hardware IDs
 
-When `collect-data` brings up the robot, it reads an ID or firmware version from each part. Each episode attaches them as `hardware.json`, and the `hardware` metadata lists them:
+When Collect data brings up the robot, it reads an ID or firmware version from each part. Each episode attaches them as `hardware.json`, and the `hardware` metadata lists them:
 
 | Key | Contents |
 |---|---|
@@ -297,7 +308,7 @@ Run [`axol motor.info`](/cli/motor-info) to see a motor's ID.
 
 ### Jelly drive
 
-On Axol on Jelly, the `jelly` record holds the stick and drive settings the episode was recorded with. Change them per robot in the `jelly` section of the settings file. Change them per session with `--teleop_config.jelly.<name>` on `axol collect-data`.
+On Axol on Jelly, the `jelly` record holds the stick and drive settings the episode was recorded with. Change them per robot in the control panel's **Jelly** settings. Change them per session with `--teleop_config.jelly.<name>` on `axol collect-data`.
 
 | Key | Contents |
 |---|---|
@@ -310,7 +321,7 @@ On Axol on Jelly, the `jelly` record holds the stick and drive settings the epis
 | `heading_hold` | `on` when the IMU keeps Jelly's heading while it drives straight. |
 | `yaw_hold_gain`, `yaw_hold_max` | The heading hold's gain and its largest correction. |
 | `control_rate_hz` | How often the wheel speeds are updated. |
-| `command_timeout_s` | How long Jelly waits for a drive command before it stops. |
+| `command_timeout_s` | How long Jelly waits for the headset before it stops. |
 | `wheel_motor_timeout_s` | How long a wheel motor waits for a command before it turns off its torque. |
 | `lift_controller_timeout_s` | How long the lift waits for a command before its controller stops it. |
 | `lift_speed_counts_s` | The lift's speed, in encoder counts per second. The lift runs at this one speed. The default, `650`, is full speed: about 33 mm/s at the arms. |
@@ -344,7 +355,7 @@ The `recording` record holds how the arms were controlled.
 |---|---|
 | `joint_rate_hz` | How often the arm controller commands the motors and reads them back. `/joint_states` runs at this rate. |
 | `command_rate_hz` | How often new joint targets are sent to the arm controller. `/joint_command` runs at this rate. |
-| `arm_disengage_timeout_s` | How long the arms wait for a controller pose before they stop following it. They hold their last target meanwhile. After it, they hold in place until the operator engages again. |
+| `arm_disengage_timeout_s` | How long the arms wait for the headset before they stop following it. They hold their last target meanwhile. After it, they hold in place until the operator engages again. |
 | `arm_holdover_s` | How long the arm controller keeps moving along a late target's last speed, slowing to a stop. After it, the arms hold the last target. `0` when the **IK solver** is Mink: the arms hold the last target right away. |
 
 The same record counts pauses in the arm data. A pause is a gap of more than three periods with no sample. Nothing is lost in a pause, so the frame counts and gaps don't show it.
@@ -373,4 +384,4 @@ It exits with status 1 if something required is missing.
 
 ## Sample episodes
 
-To get sample files without a robot, run [`axol mcap.synthetic`](/cli/mcap-synthetic). It writes two episodes made in the sim, with the same topics and metadata as `collect-data`'s.
+To get sample files without a robot, run [`axol mcap.synthetic`](/cli/mcap-synthetic). It writes two episodes made in the sim, with the same topics and metadata as Collect data's.

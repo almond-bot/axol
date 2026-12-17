@@ -3,7 +3,7 @@ title: "tune.friction"
 description: "Measure one joint's friction with a velocity sweep and save it to the robot's calibration."
 ---
 
-Measures one joint's friction by sweeping it back and forth at several speeds. Gravity comes from the robot model (see [Gravity compensation](/cli/gravity-comp)), so this command fits only friction and a constant offset. It runs from a terminal. First press **Stop Teleop** in the status menu of the [Teleop page](/guides/control-panel#stop-teleop). To calibrate every joint at once, use [`tune.factory`](/cli/tune-factory).
+Measures one joint's friction by sweeping it back and forth at several speeds. Gravity comes from the robot model (see [Gravity compensation](/cli/gravity-comp)), so this command fits only friction and a constant offset. You can also run it from the **Friction** tab under **Calibration** in the [diagnostics dashboard](/guides/diagnostics-dashboard#calibration). To calibrate every joint at once, use [`tune.factory`](/cli/tune-factory).
 
 **Friction model:** `τ = Fc·tanh(0.1·k·v) + Fv·v + Fo`
 

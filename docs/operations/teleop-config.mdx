@@ -10,9 +10,9 @@ import Kinematics from "/snippets/config/kinematics.mdx";
 import VRServer from "/snippets/config/vr-server.mdx";
 import Jelly from "/snippets/config/jelly.mdx";
 
-Every setting for `axol teleop`. Add any flag below to the command, or save it once in the shared settings file. See [Command configuration](/cli/configuration) for config files and syntax.
+Every setting for `axol teleop`. Add any flag below to the command, or set it once in the [control panel](/guides/control-panel#settings). See [Command configuration](/cli/configuration) for config files and syntax.
 
-The [shared settings file](/cli/configuration#the-shared-settings-file) (`~/.almond/settings.json`) is read by default. Teleop on the [Teleop page](/guides/control-panel) reads it too. In it, the `axol`, `teleop`, `kinematics`, `vr_server` and `jelly` sections use the same names as below. `--left_channel` and `--right_channel` live under `robot`, and `--log_level` under `system`.
+The [shared settings file](/guides/control-panel-settings) (`~/.almond/settings.json`) is read by default. In it, the `axol`, `teleop`, `kinematics`, `vr_server` and `jelly` sections use the same names as below. `--left_channel` and `--right_channel` live under `robot`, and `--log_level` under `system`.
 
 ```bash
 axol teleop --axol.left_stiffness 0.8 --teleop.position_multiplier 1.5
@@ -27,7 +27,7 @@ axol teleop --axol.left_stiffness 0.8 --teleop.position_multiplier 1.5
 | `--arms` | `true` | Drive the Axol arms. `false` drives only Jelly. Axol also skips the arms when only Jelly's CAN interfaces are present. |
 | `--left_channel` | `can_alm_axol_l` | CAN interface for the left arm. `null` disables the arm. |
 | `--right_channel` | `can_alm_axol_r` | CAN interface for the right arm. `null` disables the arm. |
-| `--cameras` | `{}` | Cameras to stream, as slot and serial number: `"{overhead: 41234567, left_arm: 41234568}"`. Empty means no video. |
+| `--cameras` | `{}` | Cameras to stream to the headset and the control panel, as slot and serial number: `"{overhead: 41234567, left_arm: 41234568}"`. Empty means no video. |
 | `--camera_eyes` | `{}` | Which eyes of each stereo camera to stream: `"{overhead: both, left_arm: left}"`. By default the overhead streams both eyes and the wrists the left eye. |
 | `--resolution` | `null` | Capture resolution for all cameras: `SVGA`, `HD1080`, or `HD1200`. `null` keeps the camera default. |
 | `--log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR`. |
@@ -54,19 +54,19 @@ The IK solver that turns hand targets into joint angles. A higher weight means t
 
 ## VR server {#vr-server}
 
-The connection that carries the camera video and the live settings to the Teleop page. A client can also stream controller poses over it. See [`almond_axol.vr`](/api/vr).
+The connection the headset streams poses over. It also carries the camera video and the live settings to the headset and the control panel. See [`almond_axol.vr`](/api/vr).
 
 <VRServer prefix="vr_server." />
 
 ## Jelly {#jelly}
 
-Jelly Mobile, the optional powered base with a telescoping lift. You drive it from the Teleop page.
+Jelly Mobile, the optional powered base with a telescoping lift. You drive it from the headset thumbsticks, or from the control panel's [Teleop](/guides/control-panel#teleop) operation.
 
 <Jelly prefix="jelly." />
 
-## Teleop page {#page}
+## Page speeds {#page}
 
-How fast the [Teleop page](/guides/control-panel#drive-axol) moves the arms.
+How fast the control panel's [Teleop](/guides/control-panel#teleop) operation and the [agent page](/guides/agent-page#drive-axol) move the arms.
 
 | Flag | Default | Description |
 |---|---|---|

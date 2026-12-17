@@ -33,7 +33,7 @@ axol motor.set-config --target mantis --l --id 0x08 --param TIMEOUT   # Mantis g
 - Don't change `EXCHANGE_PHASE`. It describes how the motor is built, and a wrong value stops the motor from turning.
 - Writing `ENABLE_2ND_ENCODER` as mode `2` or `3` also writes the matching `SECOND_ENCODER_RESOLUTION`. On firmware `2026052501` and later, the resolution stays as the motor reports it.
 
-The MyActuator parameters match the panels of the vendor's V4.0 setup software.
+The MyActuator parameters match the panels of the vendor's V4.0 setup software. You can also edit them in the **Parameters** tab of the [diagnostics dashboard](/guides/diagnostics-dashboard#motor-status).
 
 <Warning>
   A wrong protected value can leave a motor unable to run or unreachable on the bus. Use `--force-protected` only for recovery, such as reassigning a baud rate, never for routine tuning.

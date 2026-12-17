@@ -13,7 +13,7 @@ After a Mantis gripper test, pass `--target mantis`. The command then addresses 
 
 ```bash
 axol diag.arm-cycle-release
-axol diag.arm-cycle-release --web-prompts   # print a [prompt] line before each gripper opens
+axol diag.arm-cycle-release --web-prompts   # dashboard-driven "Continue" before each gripper opens
 axol diag.arm-cycle-release --no-right --left-channel can0   # one arm on a non-hub CAN adapter
 axol diag.arm-cycle-release --target mantis                 # both Mantis grippers
 ```
@@ -23,4 +23,4 @@ axol diag.arm-cycle-release --target mantis                 # both Mantis grippe
 | `--target axol\|mantis` | Pass the same target the `diag.arm-cycle` run used |
 | `--no-left` / `--no-right` | Leave out one arm |
 | `--left-channel IFACE` / `--right-channel IFACE` | CAN interface for each side (default: set by `--target`). Pass the same channels the `diag.arm-cycle` run used. |
-| `--web-prompts` | Print a `[prompt]` line before each gripper opens and wait for a line on standard input, instead of a terminal prompt. |
+| `--web-prompts` | Show a **Continue** button in the dashboard before each gripper opens, instead of a terminal prompt. The dashboard sets this for you. |

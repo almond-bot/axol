@@ -3,7 +3,7 @@ title: "tune.gravity"
 description: "Measure one link's center of mass from the motors to correct gravity compensation."
 ---
 
-Measures one link's real center of mass from motor torques and corrects the gravity feed-forward with it. It runs from a terminal. First press **Stop Teleop** in the status menu of the [Teleop page](/guides/control-panel#stop-teleop). To calibrate every joint at once, use [`tune.factory`](/cli/tune-factory).
+Measures one link's real center of mass from motor torques and corrects the gravity feed-forward with it. You can also run it from the **Gravity** tab under **Calibration** in the [diagnostics dashboard](/guides/diagnostics-dashboard#calibration). To calibrate every joint at once, use [`tune.factory`](/cli/tune-factory).
 
 ## When to use it
 
@@ -46,7 +46,7 @@ Run [`tune.friction --save`](/cli/tune-friction) on the joint first. The tool re
 | `--lo DEG` / `--hi DEG` | Override the sweep limits (degrees) |
 | `--kp FLOAT` / `--kd FLOAT` | Gains during the sweep (default: the [calibration gains](/cli/tune-friction#calibration-gains)) |
 | `--save` | Save the fitted center of mass, the refit `Fo` and the link mass to `~/.almond/calibration.json`. This computer then uses them everywhere. |
-| `--save-run` | Save the sweep (measured and model torque per angle) under `~/.almond/diagnostics/tuning/` |
+| `--save-run` | Save the sweep (measured and model torque per angle) for the dashboard charts |
 | `--label NOTE` | Note stored with the saved run |
 
 The report prints the center-of-mass shift in mm, how well the model fits before and after, and the worst sag at rest before and after, at the joint's configured `kp`.

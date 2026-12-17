@@ -28,7 +28,7 @@ axol hub.flash --port 1-3 --model rev2
 ```
 
 <Note>
-  You rarely need this command for the Axol Hub. Every operation that connects the arms, such as teleop, data collection and policy runs, checks the hub's firmware and updates an outdated hub before it opens a bus. If the update can't get root, the operation runs on the old firmware and logs an error that names `axol hub.flash`. Set `AXOL_HUB_FLASH=0` to turn off the automatic update.
+  You rarely need this command for the Axol Hub. Every operation that connects the arms, such as teleop, data collection, policy runs and control panel operations, checks the hub's firmware and updates an outdated hub before it opens a bus. If the update can't get root, the operation runs on the old firmware and logs an error that names `axol hub.flash`. Set `AXOL_HUB_FLASH=0` to turn off the automatic update.
 
   The Mantis Hub is not updated automatically. Plug it in and run `axol hub.flash`.
 </Note>

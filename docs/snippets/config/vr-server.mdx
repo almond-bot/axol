@@ -2,7 +2,7 @@ export const F = ({ children }) => <code style={{ whiteSpace: "nowrap" }}>{child
 
 | Flag | Default | Description |
 |---|---|---|
-| <F>--{prefix}port</F> | `8000` | Port the VR server listens on. |
+| <F>--{prefix}port</F> | `8000` | Port the headset connects to. [Quest over USB](/guides/quest-over-usb) uses the same port. |
 | <F>--{prefix}certfile</F> | `null` | TLS certificate. `null` uses the auto-generated one in `~/.almond/vr/certs/`. |
 | <F>--{prefix}keyfile</F> | `null` | TLS private key. `null` as above. |
 | <F>--{prefix}interp_enabled</F> | `true` | Smooth out jittery or batched pose arrivals. `false` uses the latest raw frame. |

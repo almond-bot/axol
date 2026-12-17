@@ -3,14 +3,14 @@ title: "calibration.cameras"
 description: "Measure where the head and wrist cameras sit on Axol, for MCAP episodes."
 ---
 
-`axol calibration.cameras` measures where the head camera and each wrist camera sit on this robot, using a ChArUco board and the arms' joint readings. It saves the result to `~/.almond/camera_calibration.json`, which MCAP episodes use to place the cameras. See [Calibrating the Cameras](/operations/camera-calibration) for the steps. On the Teleop page, open **Settings**, then **Calibration**, and press **Calibrate cameras**.
+`axol calibration.cameras` measures where the head camera and each wrist camera sit on this robot, using a ChArUco board and the arms' joint readings. It saves the result to `~/.almond/camera_calibration.json`, which MCAP episodes use to place the cameras. See [Calibrating the Cameras](/operations/camera-calibration) for the steps. You can also run it from the **Calibrate cameras** card under **Calibration** in the [diagnostics dashboard](/guides/diagnostics-dashboard#calibration).
 
 ```bash
 axol calibration.cameras --board.id CB-0042
 axol calibration.cameras --sim true
 ```
 
-The cameras, image mode and encoder come from the `collect-data` settings, and the arm and IK settings from teleop's. Without `--hand_guided`, the arms move on their own through generated poses.
+The cameras, image mode and encoder come from Collect data's settings, and the arm and IK settings from teleop's. Without `--hand_guided`, the arms move on their own through generated poses.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -29,13 +29,13 @@ The cameras, image mode and encoder come from the `collect-data` settings, and t
 | `--checks.<name>` | | The procedure's limits, such as `--checks.median_px 0.5`. |
 | `--valid_days` | `0` | Days until a calibration expires. `0` means it stays in use until a newer one replaces it. |
 | `--output PATH` | `~/.almond/camera_calibration.json` | Where to save the calibration. |
-| `--left_channel`, `--right_channel` | Saved settings | CAN interfaces of the arms. |
+| `--left_channel`, `--right_channel` | Panel settings | CAN interfaces of the arms. |
 
 These flags apply with `--hand_guided true` only:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--cameras "{slot: serial}"` | Saved settings | Cameras to calibrate: `overhead`, `left_arm`, `right_arm`. |
+| `--cameras "{slot: serial}"` | Panel settings | Cameras to calibrate: `overhead`, `left_arm`, `right_arm`. |
 | `--from_report DIR` | | Solve a saved hand-guided run again, without the robot. |
 | `--save_from_report` | `false` | With `--from_report`: save the calibration when every camera passes. |
 | `--limits.min_wrist_views` | `10` | Views each wrist camera needs. |

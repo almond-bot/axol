@@ -7,9 +7,9 @@ description: "Every setting for axol replay-dataset, what it does and its defaul
 import Robot from "/snippets/config/robot.mdx";
 import LeRobotRobot from "/snippets/config/lerobot-robot.mdx";
 
-Every setting for `axol replay-dataset`. Add any flag below to the command, or save it once in the shared settings file. See [Command configuration](/cli/configuration) for config files and syntax.
+Every setting for `axol replay-dataset`. Add any flag below to the command, or set it once in the [control panel](/guides/control-panel#settings). See [Command configuration](/cli/configuration) for config files and syntax.
 
-The [shared settings file](/cli/configuration#the-shared-settings-file) (`~/.almond/settings.json`) is read by default. It stores these flags in the sections below.
+The [shared settings file](/guides/control-panel-settings) (`~/.almond/settings.json`) is read by default. It stores these flags in the sections below.
 
 | Flag | Section in the settings file |
 |---|---|
@@ -46,7 +46,7 @@ A contact stop trips when a joint pushes harder than the arm's weight explains, 
 | Flag | Default | Description |
 |---|---|---|
 | `--reset_torque_threshold` | `6.0` | Contact stop during a return to rest (Nm). `0` turns it off. |
-| `--teleop_torque_threshold` | `0` (off) | Contact stop during playback (Nm). A trip stops playback. |
+| `--teleop_torque_threshold` | `0` (off) | Contact stop during playback (Nm). A trip stops playback. The control panel suggests `16`. |
 | `--reset_gravity_comp_kd` | `0.25` | Damping (Nm·s/rad) of the limp hold. |
 | `--park_to_zero` | `true` | On stop, move to rest and then to zero, holding the grasp, before the motors turn off. `false` stops at rest. |
 

@@ -17,10 +17,10 @@ It writes these files to the folder:
 | `episode_000001.mcap` | The left arm moves a blue cup next to the bin. The episode has no camera calibration, so its camera mounts come from CAD. |
 | `camera_calibration.json` | The camera calibration the first episode uses. |
 
-Each episode has the topics, metadata and format of an episode from `collect-data`:
+Each episode has the topics, metadata and format of an episode from Collect data:
 
 - video from the head camera's two eyes and both wrist cameras, rendered from where each camera is and through its lens;
-- joints, commands, the head camera's IMU, Jelly's odometry, wheels and lift, and the controller input;
+- joints, commands, the head camera's IMU, Jelly's odometry, wheels and lift, and the headset input;
 - the transform tree, `camera_info` and calibration metadata.
 
 The cameras, serial numbers and calibration are made up. Each episode's `custom` metadata has `synthetic=true`.

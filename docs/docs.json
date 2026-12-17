@@ -105,11 +105,27 @@
         ]
       },
       {
-        "group": "Guides",
+        "group": "Web interfaces",
         "pages": [
-          "guides/control-panel",
-          "guides/agent",
-          "guides/axol-calibration"
+          {
+            "group": "Control panel",
+            "root": "guides/control-panel",
+            "pages": [
+              "guides/control-panel-settings"
+            ]
+          },
+          "guides/diagnostics-dashboard",
+          "guides/axol-calibration",
+          "guides/vr-interface",
+          "guides/quest-over-usb",
+          "guides/quest-headless",
+          {
+            "group": "Agent page",
+            "root": "guides/agent-page",
+            "pages": [
+              "guides/agent"
+            ]
+          }
         ]
       },
       {
@@ -127,6 +143,7 @@
                   "cli/teleop",
                   "cli/gravity-comp",
                   "cli/waypoints",
+                  "cli/jog",
                   "cli/sensors",
                   "cli/collect-data",
                   "cli/collect-dagger",
@@ -298,8 +315,16 @@
   "navbar": {
     "links": [
       {
-        "label": "Teleop page",
-        "href": "https://axol.almond.bot"
+        "label": "Control panel",
+        "href": "https://axol.almond.bot/control"
+      },
+      {
+        "label": "VR Teleop",
+        "href": "https://axol.almond.bot/vr"
+      },
+      {
+        "label": "Agent page",
+        "href": "https://agent.almond.bot"
       }
     ],
     "primary": {
@@ -309,15 +334,6 @@
     }
   },
   "redirects": [
-    {
-      "source": "/cli/jog",
-      "destination": "/cli/teleop#teleop-page"
-    },
-    { "source": "/guides/control-panel-settings", "destination": "/cli/configuration#the-shared-settings-file" },
-    { "source": "/guides/diagnostics-dashboard", "destination": "/guides/control-panel#motor-health-and-battery" },
-    { "source": "/guides/vr-interface", "destination": "/guides/control-panel" },
-    { "source": "/guides/quest-over-usb", "destination": "/guides/control-panel" },
-    { "source": "/guides/quest-headless", "destination": "/guides/control-panel" },
     { "source": "/cli/diag-rom-enable", "destination": "/cli/diag-arm-cycle" },
     { "source": "/cli/diag-rom-disable", "destination": "/cli/diag-arm-cycle-release" }
   ]

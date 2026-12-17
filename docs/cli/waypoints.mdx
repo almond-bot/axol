@@ -12,7 +12,7 @@ On playback each gripper tip moves in a straight line from waypoint to waypoint,
 - The whole path is planned before the arms move. If a waypoint can't be reached in a straight line, you find out while the robot is still.
 - An arm you didn't move holds still. An arm resting in gravity compensation drifts a millimetre or two between recordings. Below `--min_travel` and `--min_rotation`, playback keeps that arm in place instead of chasing the drift.
 
-Arm stiffness is the same setting every operation uses: **Left arm stiffness** and **Right arm stiffness** on the [**Robot** tab](/guides/control-panel#robot) of **Settings**, or `--axol.left_stiffness` and `--axol.right_stiffness`. A stiffer arm follows the path more closely. A softer one sags a little, but shakes less when bumped and gives way if the path meets an obstacle. Stiffness doesn't affect hand-guiding.
+Arm stiffness is the same setting every operation uses: the control panel's setting, or `--axol.left_stiffness` and `--axol.right_stiffness`. A stiffer arm follows the path more closely. A softer one sags a little, but shakes less when bumped and gives way if the path meets an obstacle. Stiffness doesn't affect hand-guiding.
 
 This command is configured through draccus (see [Command configuration](/cli/configuration)). Arm gains and stiffness are on the nested `axol` config, and IK weights are on `kinematics`. They are the same fields as teleop's [Robot](/operations/teleop-config#robot) and [Kinematics](/operations/teleop-config#kinematics) parameters, with the same `--axol.` and `--kinematics.` prefixes. The command's own flags are listed below.
 
@@ -30,7 +30,9 @@ On the terminal, single keys on stdin:
 | `s` | Stop playback and go back to teaching |
 | `q` | Quit |
 
-Before you start a session, press **Stop Teleop** in the status menu of the [Teleop page](/guides/control-panel#stop-teleop).
+The same actions are buttons in the [control panel](/guides/control-panel), so you can teach and replay a path without a terminal.
+
+If the service keeps Teleop ready, stop it before you run this from a terminal: press **Stop** on **Teleop** in the control panel. See [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
 
 ## Grasping
 
@@ -45,7 +47,7 @@ A gripper is either open or closed. Press `[` for the left gripper and `]` for t
 
 On playback the arms hold still while a gripper moves, so the grasp closes on the object at its waypoint rather than somewhere along the way. Waypoints that don't change a gripper don't pause for it.
 
-Grip force is the gripper's `torque_limit`, the same setting every operation uses. A closed waypoint always commands **fully closed**, not the point where the fingers stopped on the object, so the gripper keeps squeezing. Set the torque to suit the object.
+Grip force is the gripper's `torque_limit`, the same setting every operation uses, and you can set it in the control panel. A closed waypoint always commands **fully closed**, not the point where the fingers stopped on the object, so the gripper keeps squeezing. Set the torque to suit the object.
 
 <Tip>
   Before anything moves, planning logs what each waypoint asks the grippers to do. It warns you when a path never moves the grippers, which can look like a broken gripper.
@@ -61,7 +63,7 @@ Grip force is the gripper's `torque_limit`, the same setting every operation use
 | `--loops INT` | Times to run the path; `0` replays until stopped. Default 1 |
 | `--speed FLOAT` | Average gripper speed (m/s) along each move. The peak mid-move is 1.875 times this. Default 0.25 |
 | `--ang_speed FLOAT` | Speed (rad/s) at which the gripper turns. Default 1.2 |
-| `--speed_scale FLOAT` | Factor in `(0, 1]` that slows every move in the session, including the approach and the return to rest. Default 1.0 |
+| `--speed_scale FLOAT` | Factor in `(0, 1]` that slows every move in the session, including the approach and the return to rest. Control panel: **Speed scale** slider. Default 1.0 |
 | `--dwell FLOAT` | Seconds held still at each waypoint after its grippers have moved. Default 0.5 |
 | `--grip_time FLOAT` | Seconds to open or close the grippers at a waypoint. Skipped when the grippers don't change. Default 0.75 |
 | `--pos_tolerance FLOAT` | Largest allowed distance (m) from the straight line when planning. Default 0.01 |
@@ -91,7 +93,7 @@ axol waypoints --play_only --speed_scale 0.25   # first run of a new path at qua
 
 At the default speed the gripper peaks at about 0.47 m/s mid-move. Lines stay straight at any speed. Acceleration grows with the square of the speed: about 2 m/s² at the default, 8 at `--speed 0.5` and 16 at `--speed 0.7`. Above that, each move takes a fraction of a second and the pause at each waypoint takes most of the cycle.
 
-Lowering `--speed` alone doesn't slow a move that is mostly turning, because `--ang_speed` may set its pace. `--speed_scale` slows both, and the moves to the first waypoint and back to rest. Use it to try a new path slowly.
+Lowering `--speed` alone doesn't slow a move that is mostly turning, because `--ang_speed` may set its pace. `--speed_scale` (the **Speed scale** slider in the control panel) slows both, and the moves to the first waypoint and back to rest. Use it to try a new path slowly.
 
 <Warning>
   A fast move carries real momentum, and a stiff arm won't give way if the path meets something. Raise the speed step by step, with the workspace clear.

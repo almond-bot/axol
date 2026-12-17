@@ -3,13 +3,13 @@ title: "Gravity Compensation"
 description: "Make Axol's arms weightless so you can move them by hand."
 ---
 
-Gravity compensation holds both arms weightless so you can move them by hand. The arms don't sag and don't spring back. Use it to pose the robot, check its range of motion or guide it by hand. Start it with `axol gravity-comp`.
+Gravity compensation holds both arms weightless so you can move them by hand. The arms don't sag and don't spring back. Use it to pose the robot, check its range of motion or guide it by hand. Start it from the web control panel or with `axol gravity-comp`.
 
 ## Before you start
 
 - Install Axol with the [one-command install](/installation) and power on the robot.
-- Before you run the command from a terminal, press **Stop Teleop** in the status menu of the [Teleop page](/guides/control-panel#stop-teleop).
-- Bring up CAN and check the motors. Run [`axol can.setup`](/cli/can-setup) once, then check a motor with [`axol motor.info`](/cli/motor-info).
+- Bring up CAN and check the motors. The control panel does this when it connects. On the CLI, run [`axol can.setup`](/cli/can-setup) once, then check a motor with [`axol motor.info`](/cli/motor-info).
+- If Teleop is running with the arm motors off (see [Keep Teleop ready](/guides/control-panel#keep-teleop-ready)), **Start** in the control panel stops it first. Before you run the command from a terminal, press **Stop** on the running Teleop in the control panel.
 
 <Warning>
   The arms go limp as soon as gravity compensation starts. Be ready to support them so they don't drop.
@@ -17,28 +17,42 @@ Gravity compensation holds both arms weightless so you can move them by hand. Th
 
 ## Run it
 
-On the Host Computer:
+<Tabs>
+  <Tab title="Control Panel">
+    <Steps>
+      <Step title="Connect the robot">
+        Connect the **Host Computer**. The panel connects the robot. If it doesn't, press **Connect** on the **Axol** card. No cameras are needed. See [Connections](/guides/control-panel#connections).
+      </Step>
 
-```bash
-axol gravity-comp                                 # all 7 joints free, both arms
-axol gravity-comp --right_channel null            # left arm only
-axol gravity-comp --kd 1.0                        # heavier damping (less floppy)
-axol gravity-comp --free_joints [WRIST_3]         # only WRIST_3 free; the rest held rigid
-axol gravity-comp --record demo1                  # capture the hand-guided motion
-```
+      <Step title="Select Gravity compensation and Start">
+        Pick **Gravity compensation** from the operation selector and press **Start**. The arms go weightless. Press **Stop** to hold them stiff again.
 
-Press `Ctrl+C` to stop.
+        You can also start it from a running Teleop. Press **Stop** with the arms away from rest and choose **Gravity comp**. The arms stay where they are, then go weightless.
 
-- `--free_joints` frees only the joints you name. The rest of the arm holds its pose, so you can test one joint at a time.
-- `--record` saves the session so [`motion.build`](/cli/motion-build) can turn it into a reference motion.
+        To record what you do by hand, fill in **Record** before you start. The recording is saved when you stop. Press **Build motion** in the diagnostics dashboard to turn it into a [reference motion](/cli/motion-build) you can replay.
+      </Step>
+    </Steps>
+  </Tab>
 
-See [`gravity-comp`](/cli/gravity-comp) for every flag.
+  <Tab title="CLI">
+    On the Host Computer:
 
-## From the Teleop page
+    ```bash
+    axol gravity-comp                                 # all 7 joints free, both arms
+    axol gravity-comp --right_channel null            # left arm only
+    axol gravity-comp --kd 1.0                        # heavier damping (less floppy)
+    axol gravity-comp --free_joints [WRIST_3]         # only WRIST_3 free; the rest held rigid
+    axol gravity-comp --record demo1                  # capture the hand-guided motion
+    ```
 
-When you press **Stop Teleop** with the arms away from rest, the page asks what the arms should do. Choose **Gravity comp**. The arms stay where they are, then go weightless so you can move them by hand.
+    Press `Ctrl+C` to stop.
 
-The status then shows **In use** and the **Motors** switch is on. Turn off **Motors** to end gravity compensation. Teleop then starts again with the arm motors off. See [Motors](/guides/control-panel#motors).
+    - `--free_joints` frees only the joints you name. The rest of the arm holds its pose, so you can test one joint at a time.
+    - `--record` saves the session so [`motion.build`](/cli/motion-build) can turn it into a reference motion.
+
+    See [`gravity-comp`](/cli/gravity-comp) for every flag.
+  </Tab>
+</Tabs>
 
 <Tip>
   If an arm sags or pushes back, adjust the per-joint `mass` and `com` fields on `AxolConfig`. See [Gravity compensation](/api/robot#gravity-compensation).
@@ -51,7 +65,7 @@ The status then shows **In use** and the **Motors** switch is on. Turn off **Mot
     Every setting for gravity comp, with its default.
   </Card>
   <Card title="Teleop" icon="gamepad" href="/operations/teleop">
-    Drive the arms from the Teleop page instead of by hand.
+    Drive the arms from a VR headset instead of by hand.
   </Card>
   <Card title="gravity-comp reference" icon="terminal" href="/cli/gravity-comp">
     Every flag, including free joints, damping and per-arm channels.

@@ -3,7 +3,7 @@ title: "tune.factory"
 description: "Calibrate friction and gravity for all 14 joints in one run, and share the result."
 ---
 
-Calibrates friction ([`tune.friction`](/cli/tune-friction)) and gravity ([`tune.gravity`](/cli/tune-gravity)) for all 14 joints, both arms times seven, in one command. On the Teleop page, open **Settings**, then **Calibration**, and press **Factory calibration (all joints)**. See [Calibration](/guides/control-panel#calibration). For a step-by-step walkthrough, see [Calibrating Axol](/guides/axol-calibration).
+Calibrates friction ([`tune.friction`](/cli/tune-friction)) and gravity ([`tune.gravity`](/cli/tune-gravity)) for all 14 joints, both arms times seven, in one command. You can also run it from the **Factory calibration** card under **Calibration** in the [diagnostics dashboard](/guides/diagnostics-dashboard#calibration). For a step-by-step walkthrough, see [Calibrating Axol](/guides/axol-calibration).
 
 Each joint sweeps back and forth at several speeds. From one sweep the tool fits both the joint's friction and the center of mass of the link it moves.
 
@@ -37,9 +37,12 @@ The upload merges with what is already stored, joint by joint:
 
 The gravity fit keeps each link's mass fixed and fits only its center of mass. The gripper and everything mounted on it count as the `wrist_3` link, including wrist cameras and their brackets. The stock mass, 0.75&nbsp;kg, includes the Camera Kit wrist camera and its mount. With the parcel gripper the default is 0.6&nbsp;kg. If you change the weight on the wrist, give the new `wrist_3` mass before you calibrate. Otherwise the extra weight is spread over the wrong links.
 
-Set the mass on the command line with `--mass wrist_3=<kg>`. The run uses this mass for its fits and saves it with the calibration.
+Set the mass in one of two places:
 
-`--com` optionally sets a starting center of mass, in metres, in that arm's URDF link frame. A center of mass saved in the `axol` section of the [settings file](/cli/configuration#the-shared-settings-file) overrides the fitted one when Axol runs, so the run warns you about it. Remove it from the file, or use [`--keep-gravity`](#keeping-a-hand-tuned-gravity-model).
+- In the control panel, under **General settings → Advanced**, in the `wrist_3` row of each arm's table. The run uses this mass for its fits and saves it with the calibration.
+- On the command line, with `--mass wrist_3=<kg>`. This overrides the panel setting.
+
+`--com` optionally sets a starting center of mass, in metres, in that arm's URDF link frame. A center of mass set in the panel overrides the fitted one when Axol runs, so the run warns you about it. Clear it in the panel, or use [`--keep-gravity`](#keeping-a-hand-tuned-gravity-model).
 
 The mass and center of mass are written to `~/.almond/calibration.json` before the sweeps, so every fit uses them. They are uploaded with the calibration even if a fit fails. To go back to the standard gripper and Camera Kit wrist camera, pass the stock mass (`--mass wrist_3=0.75`) and calibrate again.
 
@@ -56,7 +59,7 @@ A few rejected gravity fits are normal, mostly on `elbow` and `wrist_1`. For a s
 
 ### Keeping a hand-tuned gravity model
 
-If you set link masses or centers of mass by hand in the `axol` section of the [settings file](/cli/configuration#the-shared-settings-file), run with `--keep-gravity`. The run then fits friction against your settings and doesn't fit or save any mass or center of mass. `--mass` and `--com` still take priority over the settings. Without the flag, the run uses the masses from your settings, fits each center of mass, and warns you about any center of mass set in the settings.
+If you set link masses or centers of mass by hand in the control panel (**General settings → Advanced**), run with `--keep-gravity`. The run then fits friction against your settings and doesn't fit or save any mass or center of mass. `--mass` and `--com` still take priority over the settings. Without the flag, the run uses the masses from your settings, fits each center of mass, and warns you about any center of mass set in the settings.
 
 ```bash
 axol tune.factory --keep-gravity
@@ -87,8 +90,8 @@ The saved calibration holds `friction`, `mass` (kg) and `com` for each joint:
 | `--stribeck-gain G` | Share of the extra low-speed friction to cancel, saved for every joint (default: 0.8 on `shoulder_1`, `shoulder_2` and `elbow`, 0 on the other joints and on RMD-X8-P20-150 shoulders) |
 | `--raw-dir DIR` | Save each joint's raw sweep samples to `DIR/<side>-<joint>.csv`. Refit them later with `tune.friction --fit-csv`. |
 | `--hub-serial SERIAL` | Robot identity for the upload (default: the attached hub's USB serial) |
-| `--keep-gravity` | Keep the [hand-tuned gravity model](#keeping-a-hand-tuned-gravity-model) from the settings file. Saves friction only. |
-| `--mass [SIDE.]JOINT=KG` | Link mass for a [custom end-effector or wrist camera](#custom-end-effectors). Overrides a mass in the settings file. Repeatable. |
+| `--keep-gravity` | Keep the [hand-tuned gravity model](#keeping-a-hand-tuned-gravity-model) from the panel settings. Saves friction only. |
+| `--mass [SIDE.]JOINT=KG` | Link mass for a [custom end-effector or wrist camera](#custom-end-effectors). Overrides the mass in the panel settings. Repeatable. |
 | `--com SIDE.JOINT=X,Y,Z` | Starting link center of mass in metres, uploaded as given if the fit is rejected. Repeatable. |
 
 <Note>

@@ -11,10 +11,10 @@ axol lift.goto --percent 30
 axol lift.goto --percent 100 --speed 300
 ```
 
-The lift slows down as it reaches the target and keeps both legs level. The command reports the final height when the move ends. Press Ctrl-C to stop the move right away.
+The lift slows down as it reaches the target and keeps both legs level. The command reports the final height when the move ends. Press Ctrl-C, or **Stop** in the control panel, to stop the move right away.
 
 `--speed` limits the speed in encoder counts/s. Full speed is about 650.
 
 <Note>
-  The lift must be homed. Run [`lift.home`](/cli/lift-home) once first. The lift board keeps its calibration across power cycles.
+  The lift must be homed. Run [`lift.home`](/cli/lift-home) once first. The lift board keeps its calibration across power cycles. You can also run this command from the control panel's [diagnostics dashboard](/guides/diagnostics-dashboard) under **Diagnostics → Raise lift (install height)**.
 </Note>

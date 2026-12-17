@@ -1,0 +1,33 @@
+---
+title: "jog"
+description: "Run Teleop with the flags of the old Jog command, so saved commands keep working."
+---
+
+`axol jog` runs [`axol teleop`](/cli/teleop). Use `axol teleop` for new commands. `axol jog` stays so saved commands and scripts keep working, and it prints `` `axol jog` runs Teleop. Use `axol teleop`. `` when it starts.
+
+To move the grippers, the lift and Jelly from a browser, use the control panel's [**Teleop** operation](/guides/control-panel#teleop) or the [agent page](/guides/agent-page). A run started from a terminal has no page to drive it.
+
+`axol jog` takes every [`teleop`](/cli/teleop) flag. It also takes Jog's speed flags and passes them to Teleop as the `--page.*` flags:
+
+| Flag | Passed to Teleop as | Description |
+|---|---|---|
+| `--arm_speed FLOAT` | `--page.arm_speed` | Average speed (rad/s) of the joint that moves furthest in a planned move. Default `0.6` |
+| `--min_duration FLOAT` | `--page.min_duration` | Shortest planned move, in seconds. Default `1.0` |
+| `--gripper_speed FLOAT` | `--page.gripper_speed` | Gripper jog speed (m/s) at full speed. Default `0.06` |
+| `--gripper_turn_speed FLOAT` | `--page.gripper_turn_speed` | Gripper jog turn rate (rad/s) at full speed. Default `0.5` |
+| `--joint_speed FLOAT` | `--page.joint_speed` | Fastest any arm joint turns while you jog a gripper (rad/s). Default `1.0` |
+
+`axol jog` ignores `--rate_hz` and `--kd`. Teleop sets its own control rate and damping.
+
+The flags Jog shared with Teleop work the same way:
+
+| Flag | Description |
+|---|---|
+| `--sim BOOL` | Run a simulated Axol instead of the robot. Default `false` |
+| `--arms BOOL` | Drive the Axol arms. `false` drives only Jelly. Default `true`. Control panel: **Axol arms** on the **Robot** tab of Axol settings. |
+| `--left_channel <ch\|null>` / `--right_channel <ch\|null>` | CAN channel per arm. `null` turns that arm off. |
+| `--log_level {DEBUG,INFO,WARNING,ERROR}` | Default `INFO` |
+| `--config_path PATH` | Load a whole-config JSON or YAML file. Flags override it. |
+| `--settings_path PATH` / `--no_settings` | Read another [shared settings file](/cli/configuration#the-shared-settings-file), or ignore it. By default `~/.almond/settings.json` applies, beneath `--config_path` and the flags. |
+
+If the robot [keeps Teleop ready](/guides/control-panel#keep-teleop-ready), press **Stop** on the control panel's **Teleop** operation before you run `axol jog` on the robot.

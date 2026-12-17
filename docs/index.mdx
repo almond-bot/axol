@@ -5,20 +5,24 @@ description: "Set up, drive and train the Almond Axol dual-arm robot from a brow
 
 <img src="/assets/axol.png" width="400" alt="Axol dual-arm robot" />
 
-The Axol software runs the Almond Axol dual-arm robot. You use it in two ways:
+The Axol software runs the Almond Axol dual-arm robot. You can run every operation in two ways:
 
-- Drive Axol from the **[Teleop page](/guides/control-panel)** in a browser.
-- Run every operation from the **`axol` command line** in a terminal.
+- From the **[control panel](/guides/control-panel)** in a browser.
+- From the **`axol` command line** in a terminal.
+
+Each operation page below shows both.
+
+On Axol on Jelly v2, the **[agent page](/guides/agent-page)** adds a full-screen 3D view, the lidar map and a chat agent that does tasks you describe in plain words.
 
 <Note>
-  **New here?** Start with [Hardware Setup](/hardware-setup) to mount and power Axol. Then [install the software](/installation) with one command, and open the [Teleop page](/guides/control-panel) to drive the robot.
+  **New here?** Start with [Hardware Setup](/hardware-setup) to mount and power Axol. Then [install the software](/installation) with one command, and go to [Teleop](/operations/teleop) to drive the robot from the control panel or a VR headset.
 </Note>
 
 ## Operations
 
 <CardGroup cols={2}>
   <Card title="Teleop" icon="gamepad" href="/operations/teleop">
-    Drive the robot live from the Teleop page, or try it in simulation.
+    Drive the robot live from the control panel or a VR headset, or try it in simulation.
   </Card>
   <Card title="Gravity Compensation" icon="hand" href="/operations/gravity-comp">
     Hold the arms weightless so you can move them by hand.
@@ -33,7 +37,7 @@ The Axol software runs the Almond Axol dual-arm robot. You use it in two ways:
     Let a trained policy run the robot, on the Host Computer or on a remote server.
   </Card>
   <Card title="DAgger Collection" icon="hand" href="/operations/dagger">
-    Run a policy while you correct it, recording the corrections.
+    Run a policy while correcting it from VR, recording the corrections.
   </Card>
 </CardGroup>
 
@@ -50,13 +54,19 @@ The Axol software runs the Almond Axol dual-arm robot. You use it in two ways:
     Install the software on the Host Computer with one command.
   </Card>
   <Card title="Remote Teleop" icon="globe" href="/guides/remote-teleop">
-    Drive the robot over the internet.
+    Drive the robot over the internet from a Meta Quest.
   </Card>
   <Card title="Mantis" icon="hand" href="/mantis/hardware">
     Set up the handheld rigs that record demonstrations without the robot.
   </Card>
-  <Card title="Teleop page" icon="display" href="/guides/control-panel">
-    Drive Axol from a browser: arms, Jelly, cameras and settings.
+  <Card title="Control panel" icon="display" href="/guides/control-panel">
+    Run every operation from a browser, without a terminal.
+  </Card>
+  <Card title="VR interface" icon="vr-cardboard" href="/guides/vr-interface">
+    The headset app you use to drive Axol from a Meta Quest.
+  </Card>
+  <Card title="Agent page" icon="robot" href="/guides/agent-page">
+    Drive Axol on Jelly v2 from a 3D view, and give the agent tasks in plain words.
   </Card>
   <Card title="CLI Reference" icon="terminal" href="/cli/teleop">
     Every `axol` command and flag, with examples.

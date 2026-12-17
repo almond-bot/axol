@@ -12,9 +12,9 @@ import Kinematics from "/snippets/config/kinematics.mdx";
 import VRServer from "/snippets/config/vr-server.mdx";
 import Jelly from "/snippets/config/jelly.mdx";
 
-Every setting for `axol collect-data`. Add any flag below to the command, or save it once in the shared settings file. See [Command configuration](/cli/configuration) for config files and syntax.
+Every setting for `axol collect-data`. Add any flag below to the command, or set it once in the [control panel](/guides/control-panel#settings). See [Command configuration](/cli/configuration) for config files and syntax.
 
-The [shared settings file](/cli/configuration#the-shared-settings-file) (`~/.almond/settings.json`) is read by default. It stores these flags in the sections below, without this command's prefixes.
+The [shared settings file](/guides/control-panel-settings) (`~/.almond/settings.json`) is read by default. It stores these flags in the sections below, without this command's prefixes.
 
 | Flag | Section in the settings file |
 |---|---|
@@ -54,7 +54,7 @@ axol collect-data --repo_id myorg/pick --task "pick up the cup" \
 | `--fps` | `30` | Recording rate. Cameras capture at 60 and drop frames to match. `60` doubles the recording load on a Jetson. |
 | `--teleop_hz` | `120` | Motor command rate (Hz) while teleoperating, independent of `fps`. |
 | `--dataset_resolution` | `SVGA` | Resolution of the recorded video: `SVGA`, `HD1080` or `HD1200`. It can't be larger than the cameras' capture resolution. |
-| `--stream_resolution` | `null` | Resolution of the live video stream when it is smaller than the capture: `SVGA`, `HD1080` or `HD1200`. `null` streams at the capture resolution. |
+| `--stream_resolution` | `null` | Resolution of the live video stream when it is smaller than the capture: `SVGA`, `HD1080` or `HD1200`. `null` streams at the capture resolution. The control panel sets it from **Streaming resolution**. |
 | `--vcodec` | per platform | Dataset video codec: `h264` on Jetson, `auto` elsewhere. |
 | `--root` | `null` | Local dataset directory. Default is the LeRobot cache, `~/.cache/huggingface/lerobot`. |
 | `--push_to_hub` | `false` | Upload the dataset to the HuggingFace Hub when done. Log in first. See [Upload to the HuggingFace Hub](/operations/data-collection#upload-to-the-huggingface-hub). |
@@ -73,7 +73,7 @@ Only used with `--mantis`.
 | Flag | Default | Description |
 |---|---|---|
 | `--mantis` | `false` | Record with the Mantis rigs instead of the robot: tracked gripper poses plus head and wrist cameras. |
-| `--mantis_source` | `lighthouse` | Pose source: `quest` or `lighthouse`. Defaults to `mantis.source` in the settings file. |
+| `--mantis_source` | `lighthouse` | Pose source: `quest` or `lighthouse`. Defaults to the source chosen in **Mantis settings → Tracking**. |
 | `--mantis_allow_uncalibrated` | `false` | Record without a tracker-to-gripper calibration. For bring-up only. Don't train on the result. |
 | `--mantis_smooth_hz` | `10.0` | Smooths the recorded poses when the take is saved (cutoff in Hz). `0` turns it off. |
 
@@ -107,13 +107,13 @@ The IK solver that turns hand targets into joint angles. A higher weight means t
 
 ## VR server {#vr-server}
 
-The connection the VR controller poses arrive over.
+The connection the headset streams poses over.
 
 <VRServer prefix="teleop_config.vr_server_config." />
 
 ## Jelly {#jelly}
 
-Jelly Mobile, the optional powered base. You drive it from the controller thumbsticks between takes. Jelly isn't recorded unless you turn on `--record_jelly`.
+Jelly Mobile, the optional powered base. You drive it from the headset thumbsticks between takes. Jelly isn't recorded unless you turn on `--record_jelly`.
 
 <Jelly prefix="teleop_config.jelly." />
 

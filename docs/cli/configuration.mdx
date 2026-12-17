@@ -18,92 +18,43 @@ The other commands (`can.*`, `motor.*`, `zed.*`, `gst.*`, `jetson.setup`, `provi
   <Card title="Whole-config file" icon="file-code">
     Load a complete JSON/YAML config with `--config_path run.json`, then layer CLI overrides on top.
   </Card>
-  <Card title="Shared settings file" icon="sliders" href="#the-shared-settings-file">
-    Save a value once in `~/.almond/settings.json`, and the Teleop page, the CLI and the SDK all use it by default.
+  <Card title="Shared settings file" icon="sliders" href="/guides/control-panel-settings">
+    Save a value once in the control panel (`~/.almond/settings.json`), and the panel, the CLI and the SDK all use it by default.
   </Card>
 </CardGroup>
 
 ### The shared settings file
 
-The robot has **one** settings file, `~/.almond/settings.json` (`$ALMOND_HOME/settings.json`), on the Host Computer. Every command on this page and the [SDK constructors](/api/robot#shared-settings) read it **by default**. A value you save once, such as arm stiffness, a joint gain, a gripper limit or a CAN adapter, applies the same way from the browser, the terminal or Python.
+The robot has **one** settings file, `~/.almond/settings.json` (`$ALMOND_HOME/settings.json`), edited by the [control panel](/guides/control-panel#settings). Every command on this page and the [SDK constructors](/api/robot#shared-settings) read it **by default**. A value you save once, such as arm stiffness, a joint gain, a gripper limit or a CAN adapter, applies the same way from the browser, the terminal or Python.
 
-To change a setting:
+The file uses the **same field names as a `--config_path` file**. Its `axol`, `teleop`, `kinematics`, `jelly` and `vr_server` sections match the config sections of the same name. A few more sections hold operation settings, such as `robot` for the CAN channels, `gravity`, `recording` and `inference`. Each command reads the sections it uses. See the [Settings File](/guides/control-panel-settings) page for the layout.
 
-- Use the **Robot** and **Cameras** tabs of **Settings** on the [Teleop page](/guides/control-panel#settings) for the settings they show.
-- Edit the file in a text editor for every other setting. The `axol` commands read the file each time they start. For Teleop on the Teleop page, restart the service after you save the file: `sudo systemctl restart axol`.
-
-The file uses the **same field names as a `--config_path` file**. Its `axol`, `teleop`, `kinematics`, `jelly` and `vr_server` sections match the config sections of the same name. A few more sections hold operation settings, such as `robot` for the CAN channels, `gravity`, `recording` and `inference`. Each command reads the sections it uses. See [Layout](#layout) for every section.
+```json
+{
+  "version": 2,
+  "axol": { "left_stiffness": 0.8, "left": { "elbow": { "kp": 60 } } },
+  "teleop": { "frequency": 240 },
+  "robot": { "left_channel": "can0", "right_channel": "null" }
+}
+```
 
 Two flags control it on every draccus command:
 
 | Flag | Effect |
 |---|---|
-| `--settings_path PATH` | Read another settings file instead of `~/.almond/settings.json`. |
+| `--settings_path PATH` | Read another settings file (the same file the control panel's **Export** writes) instead of `~/.almond/settings.json`. |
 | `--no_settings` | Ignore the settings file; run the built-in (calibrated) defaults plus whatever you pass explicitly. |
 
 ```bash
-axol teleop                                  # saved settings apply
-axol gravity-comp --kd 1.0                   # saved settings, kd overridden
+axol teleop                                  # panel settings apply
+axol gravity-comp --kd 1.0                   # panel settings, kd overridden
 axol teleop --settings_path bench.json       # a different robot's settings
 axol teleop --no_settings --axol.left_stiffness 0.8   # built-in defaults only
 ```
 
 If `~/.almond/settings.json` is missing, the command uses the built-in defaults. If the file exists but can't be read, the command refuses to start. That covers corrupt JSON, a permission problem or a symlink in its path. Fix the file, or pass `--no_settings` to run without it.
 
-The SDK constructors (`Axol()`, `Mantis()`, `Jelly()`, `VRTeleop()`) raise an error in the same case. `axol serve` still starts with an unreadable file.
-
-#### Layout
-
-The file has one object per section. It stores only the values you have changed. Anything missing uses the default.
-
-```json
-{
-  "version": 2,
-  "axol": {
-    "left_stiffness": 0.8,
-    "has_gripper": true,
-    "left": { "elbow": { "kp": 60 }, "gripper": { "torque_limit": 0.4 } }
-  },
-  "teleop": { "frequency": 240, "rest_pose_left": [-0.15, 0, 0, 0.31, 0, 0, -0.15] },
-  "kinematics": { "pos_weight": 100 },
-  "robot": { "left_channel": "can0", "right_channel": "null" },
-  "gravity": { "kd": 0.5 },
-  "recording": { "fps": 30, "root": "/data/lerobot" },
-  "cameras": { "serials": { "overhead": "12345" } }
-}
-```
-
-The `axol`, `teleop`, `kinematics`, `jelly` and `vr_server` sections have the same fields as the matching configs:
-
-- `axol` is the [robot config](/operations/teleop-config#robot).
-- `teleop` is the [teleop session](/operations/teleop-config#teleop).
-- `kinematics` is the [kinematics config](/operations/teleop-config#kinematics).
-- `jelly` is the [Jelly config](/operations/teleop-config#jelly).
-- `vr_server` is the VR server.
-
-You can set any field in these sections. Each value applies to every operation that uses it.
-
-| Section | Contains | Used by |
-|---|---|---|
-| `axol` | Arm stiffness (`left_stiffness`, `right_stiffness`), `has_gripper`, `gripper` (`parallel`, `parcel_v1` or `parcel_v2`), per-joint gains and masses, and gripper limits such as `left.gripper.torque_limit` (at most 5 Nm). | Every operation |
-| `teleop` | `frequency`, `position_multiplier`, `rotation_multiplier`, `hold_to_engage`, `park_to_zero`, the rest pose (`rest_pose_left`, `rest_pose_right`) and the contact thresholds. | Teleop, data collection, DAgger. Some fields also apply to run policy and replay. |
-| `kinematics` | `mount` (`classic`, `standalone`, `ox_cart` or `owl`), `robot_model`, `backend` (the IK solver), `use_calibration` (Teleop only), the IK weights and `max_joint_delta`. | Teleop, data collection, DAgger |
-| `jelly` | `design` (`v1` or `v2`), `wheels` and `lift` (`false` leaves that part of Jelly still), `max_speed` and the other drive settings. | Teleop, data collection, DAgger |
-| `vr_server` | The VR server's `port` and other settings. | Teleop, data collection, DAgger |
-| `lerobot` | LeRobot `robot_config` fields such as `observe_torques`, `observe_cartesian`, `id` and `calibration_dir`. | Data collection, DAgger, run policy, replay |
-| `lerobot_teleop` | LeRobot `teleop_config.id` and `teleop_config.calibration_dir`. | Data collection, DAgger |
-| `robot` | `left_channel` and `right_channel`, the arms' CAN interfaces. `"null"` turns an arm off. | Every operation |
-| `gravity` | `kd` and `rate_hz` of gravity compensation. | Gravity compensation, waypoints |
-| `mantis` | `source` (`lighthouse` or `quest`), `quest_tracker_key`, and the Mantis CAN channels (`can_mantis_l` and `can_mantis_r` by default). | Mantis data collection and teleop |
-| `recording` | `format` (`lerobot` or `mcap`), the MCAP settings (`mcap_topics`, `mcap_frames`, `mcap_video_codec`, `mcap_keyframe_interval` and `allow_failed_camera_calibration`), `fps`, `replay_fps`, `vcodec`, `root`, `push_to_hub`, `record_jelly`, `rerun_ip` and `rerun_port`. | Data collection, DAgger, run policy, replay |
-| `inference` | The [run policy](/operations/run-policy-config) settings, such as `device`, `server_host`, `server_port` and `episode_time_s`. | Run policy |
-| `system` | `hardware_profile` (`axol` or `mantis`) and `log_level`. | Every operation |
-| `nav` | `map_upkeep` (`true` keeps saved maps up to date as the robot drives). See [Keep the map up to date](/guides/navigation#keep-the-map-up-to-date). | The map on the Teleop page, `nav.run` |
-| `cameras` | Which camera sits where, and what each camera streams and records. | Teleop, data collection, DAgger, run policy |
-
-`kinematics.mount` is what Axol is mounted on when Jelly isn't attached. `kinematics.robot_model` forces a version: any `mount` value, or `mobile` for Axol on Jelly. Leave it unset to use Axol on Jelly whenever Jelly is enabled, and `mount` otherwise.
-
-A version 1 file has a flat `values` map with keys such as `robot.left_stiffness`, and an `advanced` map. Axol reads it, and saves it in the layout above the next time a setting is saved.
+The SDK constructors (`Axol()`, `Mantis()`, `Jelly()`, `VRTeleop()`) raise an error in the same case. Only `axol serve` starts with an unreadable file, so you can repair it from the control panel.
 
 ### Dotted overrides
 
@@ -134,7 +85,7 @@ Values are applied in this order, and later ones win:
 3. The `--config_path` file
 4. CLI flags
 
-Teleop on the [Teleop page](/guides/control-panel) uses the same order, so it agrees with a CLI run on every value you don't override.
+Operations launched from the [control panel](/guides/control-panel#settings) and Teleop on the [agent page](/guides/agent-page) use the same order. A CLI run and a panel run agree on every value that neither overrides.
 
 ### Same knob, different path
 

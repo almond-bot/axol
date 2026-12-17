@@ -33,7 +33,7 @@ Every CLI flow uses this class, including `axol teleop`, `axol gravity-comp`, `a
 
 `Axol()` with no arguments runs with the same configuration as the [control panel](/guides/control-panel#settings) and `axol teleop`. It builds `config` from the shared settings file, `~/.almond/settings.json`, on top of the calibrated defaults. The CAN channels come from `robot.left_channel` and `robot.right_channel` in the same file.
 
-The file's `axol` section has the same fields and nesting as `AxolConfig`. Stiffness, per-joint gains, link masses and centres of mass, gripper limits and `has_gripper` saved there apply to SDK sessions too. For example, SDK gravity compensation uses the same gravity model as the panel. `shared_axol_config(load_store())` returns that `AxolConfig`, and [The shared settings file](/cli/configuration#the-shared-settings-file) shows the layout.
+The file's `axol` section has the same fields and nesting as `AxolConfig`. Stiffness, per-joint gains, link masses and centres of mass, gripper limits and `has_gripper` saved there apply to SDK sessions too. For example, SDK gravity compensation uses the same gravity model as the panel. `shared_axol_config(load_store())` returns that `AxolConfig`, and the [Settings File](/guides/control-panel-settings) page shows the layout.
 
 Every argument overrides its setting:
 
@@ -518,7 +518,7 @@ The payload is a point mass fixed to the gripper:
 
 ## Squeeze lean (box mode)
 
-The force control of [box mode](/cli/teleop#box-mode-settings) runs in the IK worker, not on the robot (`almond_axol.teleop.box.squeeze_lean`, see [`box_squeeze_lean`](/api/teleop#box-mode)). The robot provides the model it needs:
+The force control of [box mode](/guides/vr-interface#box-mode) runs in the IK worker, not on the robot (`almond_axol.teleop.box.squeeze_lean`, see [`box_squeeze_lean`](/api/teleop#box-mode)). The robot provides the model it needs:
 
 - `GravityCompensator.mount_jacobian`, described above.
 - `AxolArm.kp`, each arm's impedance stiffness per joint (Nm/rad), after the stiffness blend.

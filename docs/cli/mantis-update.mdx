@@ -22,7 +22,7 @@ If the new firmware is never confirmed, the rig goes back to the previous firmwa
 
 - Keep both triggers released. Each rig learns its trigger's released position when it restarts.
 - Don't run it during teleoperation or data collection. The trigger stops sending readings while the rig restarts.
-- Press Ctrl-C during the transfer to cancel it. Nothing is installed on that rig.
+- Press Ctrl-C, or **Stop** in the control panel, during the transfer to cancel it. Nothing is installed on that rig.
 - If a rig already runs that build, the command says so and skips it. Pass `--force` to install it again.
 - If one rig fails, the command still updates the other, then reports the failure.
 
@@ -31,5 +31,7 @@ If the new firmware is never confirmed, the rig goes back to the previous firmwa
 </Warning>
 
 <Note>
-  The command uses the left and right buses saved as `mantis.left_channel` and `mantis.right_channel` in the [settings file](/cli/configuration#the-shared-settings-file) (`can_mantis_l` and `can_mantis_r` by default). Pass `--channel` to update one rig on a different interface.
+  You can also update from the control panel's [diagnostics dashboard](/guides/diagnostics-dashboard) under **Diagnostics → Helpers → Update Mantis firmware**, with Mantis selected. Choose the `firmware.bin` on your computer, and the dialog uploads it and shows its version and build date. Then press **Run** to install it.
+
+  The command uses the left and right buses in **Mantis settings → CAN** (`can_mantis_l` and `can_mantis_r` by default). Pass `--channel` to update one rig on a different interface.
 </Note>

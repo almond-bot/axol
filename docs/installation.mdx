@@ -1,9 +1,9 @@
 ---
 title: "Installation"
-description: "Install the Axol software on the Host Computer with one command, then open the Teleop page."
+description: "Install the Axol software on the Host Computer with one command, then open the control panel."
 ---
 
-Install the Axol software with one command on the computer connected to Axol. This is usually the Jetson in your Compute Kit. The command installs the `axol` command line and starts the service that serves the [Teleop page](/guides/control-panel). When it finishes, you can drive Axol from a browser.
+Install the Axol software with one command on the computer connected to Axol. This is usually the Jetson in your Compute Kit. The command installs the `axol` command line and starts the web control panel in the background. When it finishes, you can drive Axol from a browser.
 
 <Note>
   To work on the Axol software itself, see [Development install](/advanced/development-install).
@@ -41,31 +41,33 @@ curl https://axol.almond.bot/install -fsS | bash
 The command:
 
 - Installs [`uv`](https://docs.astral.sh/uv/) if it is missing.
-- Installs the latest release of the `axol` command line, with Python 3.12 and [Joint Tracker](/advanced/joint-tracker) included.
-- Installs the camera streaming software, `adb`, and Lighthouse tracking for [Mantis](/mantis/tracking) (see [`axol provision`](/cli/provision)). Steps that need the ZED SDK are skipped when it is not installed.
+- Installs the latest release of the `axol` command line, with Python 3.13 included.
+- Installs the camera streaming software, `adb` for the [Quest-over-USB](/guides/quest-over-usb) link, and Lighthouse tracking for [Mantis](/mantis/tracking) (see [`axol provision`](/cli/provision)). Steps that need the ZED SDK are skipped when it is not installed.
 - Upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)), then an outdated ZED SDK (see [`zed.sdk`](/cli/zed-sdk)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
 - On a Jetson, tunes the system for real-time robot control (see [`jetson.setup`](/cli/jetson-setup)). The tuning is applied again at every boot.
-- Starts a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). It serves the Teleop page at `https://<host-ip>:8001`. The service also starts Teleop, with the arm motors off. They stay off until you turn on **Motors** on the page.
+- Starts the control panel as a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). You can open it at `https://<host-ip>:8001`.
 
-If an optional step fails, such as Lighthouse tracking, the install finishes with a warning that names it. Axol works without it. Fix the problem and run the install command again to add it. If a required step fails, the install stops with an error that names the step. Fix the problem and run the install command again.
+On Axol on Jelly v2, the service also starts Teleop with the arm motors off, so the cameras, the 3D scene and the [agent page](/guides/agent-page) are ready. The arm motors stay off until you turn on **Motors**. To change this, see [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
+
+If an optional step fails, such as Lighthouse tracking, the install finishes with a warning that names it. Axol works without it. Fix the problem and run the install command again to add it. If a required step fails, the install stops with an error. The control panel then shows the failed step, and you can press **Update** to install a fixed release.
 
 <Warning>
   On a Jetson, the installer sets up PyTorch without GPU support. Teleoperation, recording and remote policy inference all work. To run a policy on the Jetson's GPU with `run-policy` or `collect-dagger`, you must install a PyTorch and Torchvision build for your JetPack version yourself. Each update replaces it, so install it again after updating. Until then, use remote inference, or run on the CPU with `--device cpu`.
 </Warning>
 
-When the install finishes, it prints where the Teleop page is. Open the page, turn on **Motors** and drive. See [First connection](#first-connection) below.
+When the install finishes, open [axol.almond.bot](https://axol.almond.bot) and connect to the computer. See [First connection](#first-connection) below. From then on, you can do everything in the browser.
 
 ### Where recordings are saved
 
-Recorded datasets are saved under `~/.cache/huggingface/lerobot` in the home folder of the user who ran the install. To change the folder, pass `--root` to [`collect-data`](/cli/collect-data), or set `recording.root` in the [settings file](/cli/configuration#the-shared-settings-file).
+Recorded datasets are saved under `~/.cache/huggingface/lerobot` in the home folder of the user who ran the install. The control panel and the command line use the same folder, so you see the same recordings from both. You can change the folder with the control panel's **Dataset root** setting.
 
 The service runs as root, but everything it writes in that folder stays readable and writable by your user. You don't need `sudo` to read, copy or upload your recordings. Steps that need root, like starting the CAN bus, run without asking for a password.
 
 ### Staying up to date
 
-Axol updates to each new [release on GitHub](https://github.com/almond-bot/axol/releases). When a new release is out, the **System** tab of **Settings** on the Teleop page shows its version.
+Axol updates to each new [release on GitHub](https://github.com/almond-bot/axol/releases). When a new release is out, the control panel shows a banner with your version and the latest one.
 
-- Press **Update** to install it. The arms move to rest, Teleop stops, and the service restarts on the new release. Teleop starts again with the arm motors off. Turn on **Motors** to drive. See [Update the software](/guides/control-panel#update-the-software).
+- Press **Update** to install it. Axol installs the new release and restarts. **Update** waits until no operation runs. This includes a Teleop the robot [keeps ready](/guides/control-panel#keep-teleop-ready): press **Stop** on **Teleop** first. It starts again after the restart.
 - Axol never updates until you press **Update**.
 - Running the install command again also updates to the latest release.
 - If the Host Computer has no internet access, install each release from its offline bundle. See [Offline updates](/offline-updates).
@@ -79,23 +81,23 @@ sudo systemctl restart axol  # restart the service
 
 ## First connection
 
-1. Turn Axol on.
-2. On any computer on the same network, open `https://<host-ip>:8001`. The Host Computer serves the page, so it works without internet access.
-3. The first time, your browser warns about the robot's security certificate. Accept it.
-4. Turn on **Motors** at the top left of the page.
-5. Wait until the status next to it reads **Ready**, then drive.
+1. On any computer on the same network, open [axol.almond.bot](https://axol.almond.bot).
+2. Enter the IP address of the Host Computer.
+3. The first time, your browser warns about the robot's security certificate. Accept it. You only do this once, for both the control panel and the VR headset link.
 
-You can also open [axol.almond.bot](https://axol.almond.bot) and enter the address of the Host Computer.
+You can also open `https://<host-ip>:8001` on the Host Computer's network. It serves the same control panel from the Host Computer, so it works without internet access.
 
-The service sets up the connection to Axol's arms for you (see [`can.setup`](/cli/can-setup)). See the [Teleop page guide](/guides/control-panel) for the rest.
+On the first connection, the control panel sets up the connection to Axol's arms for you (see [`can.setup`](/cli/can-setup)). See the [control panel guide](/guides/control-panel) for the rest of the steps.
+
+On Axol on Jelly v2, you can also open the agent page at `https://<host-ip>:8001/agent/`, or at [agent.almond.bot](https://agent.almond.bot). See [Agent page](/guides/agent-page).
 
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Teleop page" icon="display" href="/guides/control-panel">
-    Drive Axol from a browser.
-  </Card>
   <Card title="Teleop" icon="gamepad" href="/operations/teleop">
-    How Teleop starts, stops and keeps the arms safe.
+    Drive the robot from a VR headset.
+  </Card>
+  <Card title="Control panel" icon="display" href="/guides/control-panel">
+    Run every operation from a browser.
   </Card>
 </CardGroup>

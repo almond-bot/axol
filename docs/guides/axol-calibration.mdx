@@ -19,16 +19,24 @@ This calibration is about how the arms move. To measure where the cameras sit an
 ## Run the calibration
 
 <Tabs>
-  <Tab title="Teleop page">
-    1. On the [Teleop page](/guides/control-panel), open **Settings**, then **Calibration**.
+  <Tab title="Control panel">
+    1. In the control panel, open **Diagnostics**, then **Calibration**.
+    2. Press **Factory calibration**, then **Run**.
+    3. Follow the panel in the corner until it shows **Finished**.
+
+    See [Calibration](/guides/diagnostics-dashboard#calibration) in the diagnostics dashboard.
+  </Tab>
+
+  <Tab title="Agent page">
+    1. On the [agent page](/guides/agent-page), open **Settings**, then **Calibration**.
     2. Press **Factory calibration (all joints)**, then **Run**. If Teleop is running, it stops and the arms go to rest before the calibration starts.
     3. Follow the panel at the top left until it shows **Finished**. If Teleop was running, it starts again.
 
-    See [Calibration](/guides/control-panel#calibration).
+    See [Calibration](/guides/agent-page#calibration).
   </Tab>
 
   <Tab title="Terminal">
-    Press **Stop Teleop** in the status menu of the [Teleop page](/guides/control-panel#stop-teleop). Then, in a terminal on the Host Computer, run:
+    Stop any operation that uses Axol. If the robot [keeps Teleop ready](/guides/control-panel#keep-teleop-ready), press **Stop** on the control panel's **Teleop** operation first. Then, in a terminal on the Host Computer, run:
 
     ```bash
     axol tune.factory
@@ -56,13 +64,15 @@ The calibration measures where each link's weight sits, but it can't measure how
     A Camera Kit wrist camera counts as stock, so you don't need to change the mass for it.
   </Step>
   <Step title="Enter the mass">
-    Pass the mass to the calibration in the next step: `axol tune.factory --mass wrist_3=0.78`. It is saved with the calibration, and Teleop and data collection use it.
+    In the control panel, open **General settings → Advanced** and search for `wrist_3`. Set **mass** in the `wrist_3` row of both arms' tables, then press **Save**. Teleop, data collection and the calibration all use this value.
+
+    You can also pass the mass to the calibration instead: `axol tune.factory --mass wrist_3=0.78`. It is saved with the calibration.
   </Step>
   <Step title="Route the cables">
     Tie each camera cable to the arm on both sides of the wrist and elbow joints. Leave a loose loop across each joint, so the cable doesn't pull when the joint turns. A cable that pulls on a joint throws off its calibration.
   </Step>
   <Step title="Calibrate">
-    Press **Stop Teleop** in the status menu of the Teleop page, then run `axol tune.factory --mass wrist_3=<mass>` with the mass you worked out.
+    Run the calibration as in [Run the calibration](#run-the-calibration).
   </Step>
 </Steps>
 

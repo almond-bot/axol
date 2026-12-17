@@ -3,24 +3,24 @@ title: "tracker.*"
 description: "Commands and configuration files for Mantis tracking, including Lighthouse validation and recalibration."
 ---
 
-The `axol tracker.*` commands set up and check the trackers for [Mantis Tracking](/mantis/tracking). This page lists their flags and file formats. For the setup walkthrough, see [Mantis Tracking](/mantis/tracking).
+The `axol tracker.*` commands set up and check the trackers for [Mantis Tracking](/mantis/tracking). The **Tracking** section of the control panel's **Mantis settings** runs the same commands. This page lists their flags and file formats. For the setup walkthrough, see [Mantis Tracking](/mantis/tracking).
 
-| Command | Purpose |
-|---|---|
-| [`tracker.bridge`](#axol-trackerbridge) | Stream tracker poses and trigger values to the VR server. A Mantis `collect-data` run starts and stops it. |
-| [`tracker.identify`](#axol-trackeridentify) | Bind the powered trackers to the left and right rig. |
-| [`tracker.pair`](#axol-trackerpair) | Pair a VIVE Tracker 3.0 with its Watchman dongle. |
-| [`tracker.install`](#axol-trackerinstall) | Install libsurvive and the Vive udev rule. |
-| [`tracker.lighthouse.check`](#axol-trackerlighthousecheck) | Check which base stations and trackers are reporting. |
-| [`tracker.lighthouse.validate`](#axol-trackerlighthousevalidate) | Check tracking quality with guided holds and a sweep. |
-| [`tracker.lighthouse.calibrate`](#axol-trackerlighthousecalibrate) | Recalibrate the base stations, then validate. |
+| Command | Purpose | Panel equivalent |
+|---|---|---|
+| [`tracker.bridge`](#axol-trackerbridge) | Stream tracker poses and trigger values to the VR server. | Started and stopped by a Mantis collect-data run. |
+| [`tracker.identify`](#axol-trackeridentify) | Bind the powered trackers to the left and right rig. | **Identify trackers** |
+| [`tracker.pair`](#axol-trackerpair) | Pair a VIVE Tracker 3.0 with its Watchman dongle. | **Pair tracker** |
+| [`tracker.install`](#axol-trackerinstall) | Install libsurvive and the Vive udev rule. | **Install Lighthouse support** |
+| [`tracker.lighthouse.check`](#axol-trackerlighthousecheck) | Check which base stations and trackers are reporting. | **Check base stations** |
+| [`tracker.lighthouse.validate`](#axol-trackerlighthousevalidate) | Check tracking quality with guided holds and a sweep. | **Validate tracking** |
+| [`tracker.lighthouse.calibrate`](#axol-trackerlighthousecalibrate) | Recalibrate the base stations, then validate. | **Recalibrate Lighthouse** |
 
-When you run `axol collect-data --mantis true` from the command line, it uses the tracking source and Quest calibration saved in the [settings file](/cli/configuration#the-shared-settings-file) (`mantis.source`, `mantis.quest_tracker_key`) and the bindings saved by `tracker.identify`. It starts the bridge and runs the readiness checks.
+When you run `axol collect-data --mantis true` from the command line, it uses the tracking source, bindings and Quest calibration saved in the panel. It starts the bridge and runs the same readiness checks as the panel.
 
 - Don't start a second `tracker.bridge` next to a collection run. It can't take control of the poses.
 - `axol teleop --mantis` doesn't use tracking. It drives the grippers from the rig triggers over CAN.
-- Quest uses none of these commands. The headset is the pose source, and its calibration is `mantis.quest_tracker_key` in the settings file.
-- `collect-dagger` and `run-policy` don't support Mantis.
+- Quest uses none of these commands. The headset is the pose source, and you choose its calibration in the panel.
+- Collect DAgger and Run Policy don't support Mantis.
 
 ```bash
 # One-time: bind physical trackers to sides.
@@ -89,9 +89,9 @@ Saves `~/.almond/tracker/config.json`:
 }
 ```
 
-`tracker.lighthouse.check` sets `expected_base_stations` (`--expected_stations`). `lighthouse_quality` is the [Lighthouse tracking policy](#lighthouse-tracking-policy).
+**Check base stations** sets `expected_base_stations` (`--expected_stations`). `lighthouse_quality` is the [Lighthouse tracking policy](#lighthouse-tracking-policy).
 
-Lighthouse trackers are bound by serial number. libsurvive's device names (`WM0`, `WM1`) can swap between runs, so Axol clears a saved binding that uses one. Run `axol tracker.identify` once to bind by serial.
+Lighthouse trackers are bound by serial number. libsurvive's device names (`WM0`, `WM1`) can swap between runs, so Axol clears a saved binding that uses one. Run **Identify trackers** once to bind by serial.
 
 ## `axol tracker.pair`
 
@@ -118,7 +118,7 @@ axol tracker.install
 sudo systemctl restart axol
 ```
 
-If you use the [strict tracking policy](#lighthouse-tracking-policy), run [`tracker.lighthouse.calibrate`](#axol-trackerlighthousecalibrate) and complete its validation before you collect. A libsurvive you build yourself, or separately installed Python bindings, won't work in its place.
+**Install Lighthouse support** in the control panel runs the same installer. If you use the [strict tracking policy](#lighthouse-tracking-policy), run **Recalibrate Lighthouse** and complete its validation before you collect. A libsurvive you build yourself, or separately installed Python bindings, won't work in its place.
 
 <Note>
   Close SteamVR if it is running, because it competes for the trackers.
@@ -126,12 +126,12 @@ If you use the [strict tracking policy](#lighthouse-tracking-policy), run [`trac
 
 ## Lighthouse tracking policy
 
-`lighthouse_quality` in [`~/.almond/tracker/config.json`](#axol-trackeridentify) sets how strictly Axol checks Lighthouse tracking. It applies to collection, the tracker bridge, `tracker.lighthouse.check` and `tracker.identify` on this computer.
+`lighthouse_quality` in [`~/.almond/tracker/config.json`](#axol-trackeridentify) sets how strictly Axol checks Lighthouse tracking. In the control panel it is **Tracking policy**, under **Mantis settings**. It applies to collection, the tracker bridge, **Check base stations** and **Identify trackers** on this computer.
 
 | | `standard` (default) | `strict` |
 | --- | --- | --- |
-| Base station calibration | libsurvive keeps refining it and saves it. A new or moved setup calibrates during `tracker.lighthouse.check` and `tracker.identify`. | Changes only during `tracker.lighthouse.calibrate`. |
-| Before collecting | `tracker.lighthouse.validate` is optional. | A passing validation from the last 12 hours is required. |
+| Base station calibration | libsurvive keeps refining it and saves it. A new or moved setup calibrates during **Check base stations** and **Identify trackers**. | Changes only during **Recalibrate Lighthouse**. |
+| Before collecting | **Validate tracking** is optional. | A passing validation from the last 12 hours is required. |
 | While collecting | The episode QA gate (`--qa_gate`) judges each take. | Axol watches tracking live. Any tracking fault marks the take for a retake, even with `--qa_gate false`. |
 
 Under `standard`, a passed check shows as **Last check passed 10 min ago. Calibration refined since then.**, because libsurvive keeps refining the calibration.
@@ -154,9 +154,9 @@ It prints each base station channel the trackers received, with the station seri
 
 Only base stations heard during the check count. If the station on a channel isn't the one that was there last time, the check says so. With two base stations, that means both are set to that channel.
 
-The result is saved to `~/.almond/tracker/lighthouse_survey.json`.
+The result is saved to `~/.almond/tracker/lighthouse_survey.json`. The panel needs a passing check before the **Trackers** step.
 
-Under the strict policy, the check never calibrates. On a new computer, or after you add or re-channel a base station, run `tracker.lighthouse.calibrate` first.
+Under the strict policy, the check never calibrates. On a new computer, or after you add or re-channel a base station, run **Recalibrate Lighthouse** first.
 
 The base station calibration lives in libsurvive's file `~/.config/libsurvive/config.json`, or under `$XDG_CONFIG_HOME` when that is set. The service, which runs as root, uses `/root/.config/libsurvive/config.json`.
 
@@ -178,9 +178,9 @@ Before the measurements start, the trackers can take **up to two minutes** to pi
 | Flag | Description |
 |---|---|
 | `--expected_stations INT` | Number of base stations, 1 to 4. Saved for future checks. Default: the saved setting. |
-| `--web-prompts` | Print each hands-on step as a `[prompt]` line and wait for a line on standard input, instead of a terminal prompt. |
+| `--web-prompts` | Use the control panel's prompts. The panel passes this for you. |
 
-Under the [strict policy](#lighthouse-tracking-policy), validate before the first session each day. A report expires after **12 hours**, or sooner if the setup changes. If validation fails, fix the visibility, base station or identity problem and run it again. If the report asks for recalibration, run `tracker.lighthouse.calibrate`, because validation alone can't clear that fault. This command never changes the calibration.
+Under the [strict policy](#lighthouse-tracking-policy), validate before the first session each day. A report expires after **12 hours**, or sooner if the setup changes. If validation fails, fix the visibility, base station or identity problem and run it again. If the report asks for recalibration, run **Recalibrate Lighthouse**, because validation alone can't clear that fault. This command never changes the calibration.
 
 ## `axol tracker.lighthouse.calibrate`
 
@@ -195,7 +195,7 @@ Run it after a base station or tripod moves, or when tracking seems wrong. It ta
 
 The new calibration replaces the old one only if the validation passes. If any step fails, the procedure stops, the previous calibration stays, and the error names the failed step. With both sides already identified, a passing recalibration counts as a validation, so you don't need to validate again.
 
-If `tracker.identify` can't finish because tracking is unstable, you can recalibrate before you identify sides. It must find two trackers. Recording stays blocked until `tracker.identify` and `tracker.lighthouse.validate` pass.
+If **Identify trackers** can't finish because tracking is unstable, you can recalibrate before you identify sides. It must find two trackers. When it succeeds, the panel shows **Calibration saved. Identify sides, then validate tracking.** Recording stays blocked until **Identify sides** and **Validate tracking** pass.
 
 Recalibrating changes the base station calibration, not the tracker-to-gripper transform. It doesn't change recordings you already made. Run the dynamic [acceptance checks](/mantis/tracking#acceptance) before your next collection.
 
@@ -216,12 +216,12 @@ Recalibrating changes the base station calibration, not the tracker-to-gripper t
 }
 ```
 
-The values above are placeholders, not a usable calibration. Replace each key with the identifier from `~/.almond/tracker/config.json`, or the Quest key (`quest:<reported-profile>:grip`), and each value with your measurement.
+The values above are placeholders, not a usable calibration. Replace each key with the identifier from `~/.almond/tracker/config.json`, or the Quest key the panel shows, and each value with your measurement.
 
 - `pos` is the gripper TCP origin in the tracker's frame, in **metres**.
 - `quat` is the TCP orientation in the tracker's frame, as **`[qx, qy, qz, qw]`**. It is normalized when loaded.
 
-You can also write the file with `PUT /api/tracker/calibration/<source>`.
+You can also write the file with `PUT /api/tracker/calibration/<source>`. The control panel doesn't edit it.
 
 Rules Axol applies when it loads the file:
 

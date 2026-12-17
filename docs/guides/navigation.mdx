@@ -13,20 +13,22 @@ With a [lidar](/hardware-setup/lidar) on the robot, Axol on Jelly can find its w
 
 - Set up the lidar with [`lidar.setup`](/cli/lidar-setup), including `--measure-mount`.
 - Run navigation on the Compute Kit that Jelly is connected to.
-- To navigate from a terminal, first press **Stop Teleop** in the status menu of the [Teleop page](/guides/control-panel#stop-teleop). Only one program can drive Jelly at a time.
+- To navigate from a terminal, stop Teleop first. Only one program can drive Jelly at a time. If the robot [keeps Teleop ready](/guides/control-panel#keep-teleop-ready), press **Stop** on the control panel's **Teleop** operation, or **Stop Teleop** on the [agent page](/guides/agent-page#stop-teleop).
 
 ## Make a map
 
-You can make a map from the [Teleop page](/guides/control-panel) or from a terminal. Either way, drive the robot from the Teleop page with a game controller, the keyboard or the **Drive** tab.
+You can make a map from the control panel or from a terminal. Either way, drive the robot with [Teleop](/guides/control-panel#teleop): from the page with a game controller, or with the headset.
 
-### From the Teleop page
+On Axol on Jelly v2, the [agent page](/guides/agent-page) has the same **Navigate** tab. Open it and wait for **Motors off** or **Ready** in place of starting Teleop.
+
+### From the control panel
 
 <Steps>
   <Step title="Pick a starting spot">
     Put the robot where the map should start, such as a charging spot or a mark on the floor. This spot becomes the map's origin.
   </Step>
-  <Step title="Turn on Motors">
-    Open the [Teleop page](/guides/control-panel) and wait for **Motors off** or **Ready**. Open the **Navigate** tab, turn on **Map**, choose **Live map** in the **Map** menu, then press **Reset map**.
+  <Step title="Start Teleop">
+    Open [Teleop](/guides/control-panel#teleop) on the **Operations** page and press **Start**. Open the **Navigate** tab, turn on **Map**, choose **Live map** in the **Map** menu, then press **Reset map**.
   </Step>
   <Step title="Drive through the space">
     Drive with a game controller, the keyboard or the **Drive** tab. Go through every area and doorway the robot should reach. Drive slowly and turn slowly. The map grows around the robot as you go. Come back to the starting spot at the end.
@@ -50,7 +52,7 @@ You can make a map from the [Teleop page](/guides/control-panel) or from a termi
     Open `http://<robot>:8010` to watch the map grow.
   </Step>
   <Step title="Drive through the space">
-    On the Teleop page, drive the robot. The page shows the live lidar scan. Drive slowly, turn slowly, and pass through every area and doorway the robot should reach. Come back to the starting spot at the end.
+    Drive the robot with Teleop from the control panel. Its page shows the live lidar scan, and the [Sensors](/guides/control-panel#sensors) page shows the map so far. Drive slowly, turn slowly, and pass through every area and doorway the robot should reach. Come back to the starting spot at the end.
   </Step>
   <Step title="Save it">
     Press **Save map** in the map view, or Ctrl-C in the terminal.
@@ -71,7 +73,7 @@ When furniture moves, update the map instead of making a new one. Its waypoints 
 
 <Steps>
   <Step title="Open the map">
-    Open the [Teleop page](/guides/control-panel) and wait for **Motors off** or **Ready**. Open the **Navigate** tab and choose your map in the **Map** menu. Keep the robot still until the status says **On the map**.
+    Open [Teleop](/guides/control-panel#teleop) on the **Operations** page, turn off **Sim** and press **Start**. Open the **Navigate** tab and choose your map in the **Map** menu. Keep the robot still until the status says **On the map**.
   </Step>
   <Step title="Start the update">
     Press **Update map**. The robot finds itself on the map, plans a tour and starts to drive. The map shows the tour's stops with their numbers, and a dashed line through the stops still to visit.
@@ -120,7 +122,7 @@ When you save, the places you drove by hand during the update join the map's rou
 
 ## Keep the map up to date
 
-Axol can also update a saved map by itself while it drives on the map. Set `nav.map_upkeep` to `true` in the [settings file](/cli/configuration#the-shared-settings-file), then restart the service with `sudo systemctl restart axol`. It is off until you turn it on. It works on the Teleop page and in `nav.run`.
+Axol can also update a saved map by itself while it drives on the map. Turn on **Keep maps up to date** in **General settings → Navigation** of the control panel. It is off until you turn it on. It works in the control panel, on the agent page and in `nav.run`.
 
 The map changes only for things that last, such as moved furniture:
 
@@ -143,7 +145,7 @@ The **Navigate** tab and the `nav.run` map view show the last change, with how m
 
 The last 5 versions of each map are kept.
 
-- On the Teleop page, press **Undo map change** on the **Navigate** tab. Stop the robot first.
+- In the control panel or on the agent page, press **Undo map change** on the **Navigate** tab. Stop the robot first.
 - In a terminal, run `axol nav.history office --undo`. Stop navigation on the map first.
 
 To see every change and put back an older version, see [`nav.history`](/cli/nav-history).
@@ -158,13 +160,13 @@ You can't delete the map the robot is using. Choose **Live map** in **Map** firs
 
 ## Drive to waypoints
 
-You can send the robot to a goal from the Teleop page or from a terminal.
+You can send the robot to a goal from the control panel, the agent page, the headset or a terminal.
 
-### From the Teleop page
+### From the control panel
 
 <Steps>
-  <Step title="Turn on Motors">
-    Open the [Teleop page](/guides/control-panel) and wait for **Motors off** or **Ready**. Open the **Navigate** tab and choose your map in **Map**.
+  <Step title="Start Teleop">
+    Open [Teleop](/guides/control-panel#teleop) on the **Operations** page, turn off **Sim** and press **Start**. Open the **Navigate** tab and choose your map in **Map**. On the agent page, open the **Navigate** tab and wait for **Motors off** or **Ready**.
   </Step>
   <Step title="Let the robot find itself">
     Keep the robot still for a few seconds while it searches the map. The panel says **Finding the robot on the map** while it looks, then **On the map** with how well the scan matches. If it keeps looking, see [When the robot can't find itself](#when-the-robot-cant-find-itself).
@@ -231,9 +233,19 @@ The robot drives around the pink squares on the map. They mark things it saw tha
 The drive stops when any of these happen:
 
 - You move a drive control, press a key or push a game controller stick. You then have control. A stick resting near its centre doesn't stop the drive.
-- You close the page, or you stop Teleop.
+- You close the page and the headset disconnects, or you stop Teleop.
 - You choose another map or press **Find robot**.
 - The robot gets lost on the map.
+
+### From the headset
+
+With a saved map chosen on the control panel's **Teleop** operation, the headset has a map too. See [Map](/guides/vr-interface#map) in the VR interface guide.
+
+1. Hold **B**, or press **Map** on the HUD. A small copy of the map opens in front of you, with the robot, the waypoints and the path.
+2. Point at a waypoint or a spot on the floor and pull the trigger. The map shows the path, with its length and time.
+3. Press **Go**.
+
+Press **Stop** on the map, or **X**, to stop right away. The drive keeps going while the headset is connected, even with no control panel page open.
 
 ### From a terminal
 
@@ -270,7 +282,7 @@ axol nav.goto office bench dock --loop
 - Where it has room, it drives facing forward. When the route sets off in another direction, it turns on the spot first.
 - It turns to the goal's heading in the last half metre, and only where it has room to turn. If the goal is in a narrow spot, it stops lined up with the way in, at the heading closest to the goal's.
 - It drives at up to 0.3 m/s. Change this with `--speed`, up to 0.7 m/s.
-- It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Routes leave about a third of a metre between the robot and them. Where there isn't that much room, it lines up and passes about 10 cm from them. On the Teleop page's map, they show as pink squares.
+- It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Routes leave about a third of a metre between the robot and them. Where there isn't that much room, it lines up and passes about 10 cm from them. On the map in the control panel and on the agent page, they show as pink squares.
 - It keeps clear of a low object it saw on the way in, even once the object is too close or too low for the lidar to see.
 - It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map, press **Find robot** or press **Clear remembered obstacles**. The saved map changes only when you update it, or when **Keep maps up to date** is on. See [Keep the map up to date](#keep-the-map-up-to-date).
 - It plans through an object on the saved map once the lidar sees that the object is gone. The lidar must see through the spot in 3 scans and see nothing there. The spot the base stands on counts as clear. The saved map doesn't change, and the spot is blocked again as soon as the lidar sees something there.
@@ -282,13 +294,13 @@ axol nav.goto office bench dock --loop
 - It stops if it can no longer match its scan to the map.
 - When the match stays under 80% for 5 seconds, it checks the whole map. If it finds itself somewhere else, it stops. Choose where to go again.
 
-To see where the robot is on a saved map without driving it, pick the map in the **Map** menu on the **Navigate** tab.
+To see where the robot is on a saved map without driving it, pick the map on the [Sensors](/guides/control-panel#sensors) page, or in the **Map** menu on the **Navigate** tab.
 
 ## When the robot can't find itself
 
 The robot searches the whole map for itself. This takes a few seconds, so keep it still while it looks. At least 80% of what the lidar sees must be on the map, and no other place on the map may match about as well.
 
-Until it finds such a match, the Teleop page says **Finding the robot on the map** and the robot won't drive to a goal. It searches again by itself, at most 15 seconds after the last search, and stops when it is found. If it loses its place later, the page says **Lost the robot on the map** and it looks again the same way.
+Until it finds such a match, the map says **Finding the robot on the map** and the robot won't drive to a goal. It searches again by itself, at most 15 seconds after the last search, and stops when it is found. If it loses its place later, the map says **Lost the robot on the map** and it looks again the same way.
 
 When the agent moves the base while the robot isn't found, the robot finds itself first:
 
@@ -304,7 +316,7 @@ While it looks:
 - It turns only when nothing is within reach of its corners.
 - Touching a drive control stops it at once. It doesn't start while the arms move, and stops if they start.
 
-The Teleop page shows how far it got, for example "Still looking: moved 2 times, 0.8 m in all, best match 74%, needs 80%." If it gives up, the message says why.
+The map shows how far it got, for example "Still looking: moved 2 times, 0.8 m in all, best match 74%, needs 80%." If it gives up, the message says why.
 
 To help it find itself:
 
