@@ -314,6 +314,8 @@ class Axol(RobotBase):
         self._max_vel = max_vel
         self._max_accel = max_accel
         self._seq = 0
+        # Guards the target numbering and its write (see _make_sink).
+        self._sink_lock = threading.Lock()
         # The seq of the newest target sent to each side (0 = left, 1 = right).
         self._sent_seq: dict[int, int] = {}
         self._limp_announced = False
@@ -1143,9 +1145,13 @@ class Axol(RobotBase):
 
     def _make_sink(self, side: int):
         def sink(cmds: list[tuple[float, ...]]) -> None:
-            self._seq += 1
-            self._link.send_target(side, self._seq, cmds)
-            self._sent_seq[side] = self._seq
+            # Joint Tracker sends from a thread of its own, so the numbering
+            # and the write go together under one lock: targets reach the core
+            # in the order of their numbers.
+            with self._sink_lock:
+                self._seq += 1
+                self._link.send_target(side, self._seq, cmds)
+                self._sent_seq[side] = self._seq
 
         return sink
 

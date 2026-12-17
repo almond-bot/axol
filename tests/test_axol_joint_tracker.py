@@ -9,6 +9,7 @@ reforge_core instead, so the shaper's own worker sends.
 from __future__ import annotations
 
 import asyncio
+import threading
 import sys
 import unittest
 from collections.abc import Callable
@@ -39,10 +40,13 @@ class _FakeShaper:
 
     instances: list[_FakeShaper] = []
 
-    def __init__(self, model_dir, sample_time_s, send, *, label, batch_size) -> None:
+    def __init__(
+        self, model_dir, sample_time_s, send, *, label, batch_size, send_now=None
+    ) -> None:
         self.model_dir = model_dir
         self.sample_time_s = sample_time_s
         self.send = send
+        self.send_now = send_now
         self.label = label
         self.batch_size = batch_size
         self.submitted: list[np.ndarray] = []
@@ -149,6 +153,30 @@ class JointTrackerWiringTest(unittest.IsolatedAsyncioTestCase):
         # goes through the same clip and send as an inline command.
         await shaper.send(_target(0.25))
         self.assertAlmostEqual(_sent_shoulder_1(arm), 0.25)
+
+    async def test_send_now_sends_from_another_thread_only_with_the_core(
+        self,
+    ) -> None:
+        """The shaper's thread sends through the realtime core directly; without
+        the core it hands the target back for the event loop."""
+        arm = _arm(model_dir=_MODEL_DIR)
+        (shaper,) = _FakeShaper.instances
+        self.assertEqual(shaper.send_now, arm._send_motion_target_now)
+
+        # Without the realtime core, sending awaits the motors on the loop.
+        self.assertFalse(await asyncio.to_thread(shaper.send_now, _target(0.25)))
+        arm.motors[Joint.SHOULDER_1].set_impedance.assert_not_awaited()
+
+        sunk: list[tuple[str, list[tuple[float, ...]]]] = []
+        arm._command_sink = lambda cmds: sunk.append(
+            (threading.current_thread().name, cmds)
+        )
+        sent = await asyncio.to_thread(shaper.send_now, _target(0.25))
+        self.assertTrue(sent)
+        ((thread_name, cmds),) = sunk
+        self.assertNotEqual(thread_name, threading.current_thread().name)
+        self.assertAlmostEqual(cmds[_SHOULDER_1][0], 0.25)
+        np.testing.assert_allclose(arm._last_sent_arm[_SHOULDER_1], 0.25)
 
     async def test_the_shaper_gets_the_configured_rate_as_a_time_step_in_seconds(
         self,

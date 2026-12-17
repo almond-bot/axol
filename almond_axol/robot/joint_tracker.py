@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import os
@@ -32,6 +33,24 @@ TRACE_DIR_ENV = "AXOL_JOINT_TRACKER_TRACE_DIR"
 # target that arrives a little late is still there to interpolate. The caller
 # streams at about 120 Hz with gaps up to ~25 ms; at 60 Hz this is 25 ms.
 DELAY_SAMPLES = 1.5
+# Each point moves the reference one sample period of the motion on, the step
+# Joint Tracker's model assumes. When the reference falls behind (targets came
+# late), it makes up this share of the lag per point, and a point never covers
+# more than MAX_STEP_SAMPLES periods: a reference that jumps 2-3 periods in one
+# step reads to the model as a sudden acceleration, and it answers with a kick
+# (traced on the elbow: corrections of 0.1-0.17 rad for one point after a late
+# 40-50 ms slot).
+CATCH_UP_GAIN = 0.2
+MAX_STEP_SAMPLES = 1.5
+# Most a joint's correction (the compensated point minus its reference) may
+# change from one point to the next [rad]. A guard against the rare kick:
+# corrections drift by about 1 mrad a point in normal motion.
+CORRECTION_STEP_RAD = 0.01
+# SCHED_FIFO priority of batch 1's worker thread: above camera capture (5) and
+# its daemon (6), below the control thread (10) (see utils.affinity).
+WORKER_FIFO_PRIORITY = 7
+# How long the idle worker thread sleeps between looks at its stop flag [s].
+_IDLE_POLL_S = 0.05
 # A target that comes this many sample periods (and at least PAUSE_MIN_S) after
 # the one before it starts a new stream: it goes out at once, as the first target
 # after a pause, instead of being reached by interpolation.
@@ -45,8 +64,10 @@ _MAX_SAMPLES = 256
 class _Trace:
     """CSV of every target in and every compensated point out, for one arm.
 
-    Rows are ``wall_time_s,event,q0..q7`` with ``event`` ``in`` (a submit) or
-    ``out`` (a send to the arm), in the order they happen. Wall time lines the
+    Rows are ``wall_time_s,event,q0..q7`` with ``event`` ``in`` (a submit),
+    ``ref`` (batch 1: the interpolated point about to be solved) or ``out`` (a
+    send to the arm), in the order they happen. ``out`` minus the ``ref`` before
+    it is Joint Tracker's correction. Wall time lines the
     rows up with other recordings, such as a CAN trace. Submits and sends come
     from different threads, so writes take a lock.
     """
@@ -75,19 +96,20 @@ class _Trace:
 class JointTrackerShaper:
     """Shape one arm's position targets with Joint Tracker in a worker.
 
-    With the default batch size of 1, the worker solves one point every
-    `sample_time_s`, the time step Joint Tracker's model assumes between commands,
-    on a fixed schedule, and sends the compensated point. Each point is the
-    submitted motion interpolated at `DELAY_SAMPLES` sample periods before its
-    slot, so consecutive points are exactly one sample period of the motion
-    apart however unevenly the targets arrived. Taking the newest raw target at
-    each slot instead made steps of one to three caller periods at uneven times,
-    and the realtime core, which follows each target as it lands, jittered. The
-    first target after a pause goes out at once. When the stream ends, the worker
-    reaches its last target, never past it, and then sends nothing until the next
-    submit; the realtime core holds the last target. Pacing also leaves the CPU
-    to the caller: a solve takes about 6 ms per arm on an Orin NX, and solving
-    at the caller's rate slowed teleop's IK and VR input.
+    With the default batch size of 1, a thread of the shaper's own solves one
+    point every `sample_time_s`, the time step Joint Tracker's model assumes
+    between commands, and sends it. Each point is the submitted motion
+    interpolated one sample period on from the last, so the model sees the
+    steps it assumes however unevenly the targets arrived; the reference trails
+    the targets by `DELAY_SAMPLES` periods so a late target is still there to
+    interpolate. The thread keeps time and, given `send_now`, sends without the
+    event loop: serve's loop also runs the agent, the 3D scene, the cameras and
+    the web, and paced on it the points came 20-50 ms apart, which the realtime
+    core and the model both turned into jitter. The first target after a pause
+    goes out at once. When the stream ends, the worker reaches its last target,
+    never past it, and then sends nothing until the next submit; the realtime
+    core holds the last target. A correction may change by at most
+    `CORRECTION_STEP_RAD` from one point to the next.
 
     With a batch size N above 1, the worker waits for N targets, solves them in
     one call and sends the N compensated points one `sample_time_s` apart. Only
@@ -109,6 +131,7 @@ class JointTrackerShaper:
         *,
         label: str,
         batch_size: int = 1,
+        send_now: Callable[[np.ndarray], bool] | None = None,
     ) -> None:
         """Load the Joint Tracker models for one arm and open its stream.
 
@@ -125,6 +148,9 @@ class JointTrackerShaper:
             batch_size: Compensated points that Joint Tracker solves and sends
                 together. Fixed for the life of the shaper. It must not exceed the
                 model horizon.
+            send_now: Batch 1: sends a compensated target from the worker thread
+                and returns True, or returns False when it can't, and the target
+                then goes through `send` on the event loop. Must be thread-safe.
         Raises:
             ValueError: If `batch_size` is not an integer of 1 or more, or is larger
                 than the model horizon.
@@ -183,6 +209,7 @@ class JointTrackerShaper:
         self._tracker: Any = open_tracker(n_apply_scale)
         self._buffer: Any = self._tracker.process_trajectory_stream_mode()
         self._send = send
+        self._send_now = send_now
         self._label = label
         self._sample_time_s = sample_time_s
         self._batch_size = batch_size
@@ -193,11 +220,18 @@ class JointTrackerShaper:
         self._generation = 0
         # True once the current stream holds a point, so reset() must replace it.
         self._stream_used = False
-        # Batch 1: recent targets and when they were submitted (event-loop time),
+        # Batch 1: recent targets and when they were submitted (time.monotonic),
         # oldest first, for the worker to interpolate. Guarded by `_pending_lock`.
         self._samples: deque[tuple[float, np.ndarray]] = deque(maxlen=_MAX_SAMPLES)
         self._delay_s = DELAY_SAMPLES * sample_time_s
         self._pause_s = max(PAUSE_SAMPLES * sample_time_s, PAUSE_MIN_S)
+        # Batch 1: the worker thread, what stops it, and what wakes it when idle.
+        self._thread: threading.Thread | None = None
+        self._thread_stop = threading.Event()
+        self._thread_wake = threading.Event()
+        # Batch 1: the correction of the last point sent, which bounds the next
+        # one's. None after a reset: the first correction is taken as it is.
+        self._correction: np.ndarray | None = None
         # Batch mode: the newest `batch_size` targets not taken yet. A full deque
         # drops its oldest target on each submit.
         self._pending: deque[np.ndarray] = deque(maxlen=batch_size)
@@ -225,9 +259,10 @@ class JointTrackerShaper:
 
         With batch size 1, the target joins the stream the worker interpolates,
         stamped with the time of the submit. With a larger batch size, it joins
-        the pending targets, and only the newest ones are solved. The first submit on an event loop starts the worker there. A submit
-        from another loop replaces the worker and its Event, which cannot be used on
-        a second loop.
+        the pending targets, and only the newest ones are solved. The first
+        submit on an event loop starts the worker there. A submit from another
+        loop replaces the worker and its Event, which cannot be used on a second
+        loop.
 
         Args:
             q: Arm target [rad], shape `(8,)`: seven arm joints in the joint
@@ -260,8 +295,9 @@ class JointTrackerShaper:
             if self._batch_size > 1:
                 self._pending.append(target)
             else:
-                self._samples.append((loop.time(), target))
+                self._samples.append((time.monotonic(), target))
         self._wake.set()
+        self._thread_wake.set()
 
     def reset(self) -> None:
         """Drop the held, unread and pending targets, in-flight results and the error.
@@ -284,6 +320,7 @@ class JointTrackerShaper:
                 self._pending.clear()
                 self._samples.clear()
             self._generation += 1
+            self._correction = None
             if self._stream_used:
                 self._buffer.close()
                 self._buffer = self._tracker.process_trajectory_stream_mode()
@@ -304,113 +341,181 @@ class JointTrackerShaper:
             worker.cancel()
             await asyncio.wait({worker})
         self._worker = None
+        thread = self._thread
+        if thread is not None:
+            self._thread_stop.set()
+            self._thread_wake.set()
+            if thread is not threading.current_thread():
+                await asyncio.to_thread(thread.join, 5.0)
         with self._lock:
             self._buffer.close()
         if self._trace is not None:
             self._trace.close()
 
     async def _run(self) -> None:
-        """Solve one point per sample period on a fixed schedule until stopped.
+        """Run batch 1's worker thread and carry what it can't send itself.
 
-        Joint Tracker's model steps `sample_time_s` between commands, so the worker
-        solves on that schedule. At each slot it interpolates the submitted
-        motion at `DELAY_SAMPLES` sample periods before the slot, solves that
-        point in a thread and sends the result. A point is never past the newest
-        target, so a stream that ends is reached and held, not overshot. A slot
-        that comes late moves the schedule rather than being made up in a burst,
-        and its point is taken at the time it actually runs, so every point is
-        where the motion was at its own time.
-
-        With no target newer than the last point, the worker waits for a submit
-        and sends nothing. The first target after a pause (no worker, an idle
-        worker, or a gap of `PAUSE_SAMPLES` sample periods in the targets) is
-        solved and sent at once. A failure resets the stream, is logged and kept
-        for the next submit, and the worker returns.
-
-        The worker runs on the caller's event loop: the targets come from that
-        loop and every send goes back through it, so a thread of its own would
-        not send any steadier when the loop is late.
+        The thread (`_thread_main`) keeps the schedule, solves and sends each
+        point through `send_now`. A point `send_now` can't take comes back here
+        and goes out through `send` on this loop; when several are waiting, only
+        the newest goes out, since an older position sent late would only pull
+        the arm back. A failure, from the thread or from a send here, resets the
+        stream, is logged and kept for the next submit, and the worker returns.
+        Cancelling this task stops the thread.
         """
         loop = asyncio.get_running_loop()
-        generation = self._generation
-        # Submit time of the motion the last sent point stands for.
-        playhead_s = -math.inf
-        # The slot of the last send, or None while the worker is idle.
-        slot_s: float | None = None
-        # The slot of the last send, kept while idle: no two sends come closer
-        # than one sample period.
-        last_slot_s = -math.inf
-        while True:
-            if generation != self._generation:  # reset() ran: forget the stream
-                generation = self._generation
-                playhead_s, slot_s = -math.inf, None
-            if slot_s is None:
-                with self._pending_lock:
-                    newest = self._samples[-1] if self._samples else None
-                if newest is None or newest[0] <= playhead_s:
-                    # submit() runs on this loop, so none can land between the check
-                    # and this clear: a wake-up set before the check is stale.
-                    self._wake.clear()
-                    await self._wake.wait()
+        outbox: asyncio.Queue[tuple[np.ndarray, int]] = asyncio.Queue()
+        failed: asyncio.Future[Exception] = loop.create_future()
+        stop = threading.Event()
+        self._thread_stop = stop
+        thread = threading.Thread(
+            target=self._thread_main,
+            args=(loop, outbox, failed, stop),
+            name=f"joint-tracker-{self._label}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        take: asyncio.Future[tuple[np.ndarray, int]] | None = None
+        try:
+            while True:
+                take = asyncio.ensure_future(outbox.get())
+                await asyncio.wait({take, failed}, return_when=asyncio.FIRST_COMPLETED)
+                if failed.done():
+                    take.cancel()
+                    self._stop_after_error(failed.result())
+                    return
+                target, generation = take.result()
+                while not outbox.empty():  # only the newest of a backlog
+                    target, generation = outbox.get_nowait()
+                if generation != self._generation:  # reset() ran since
                     continue
-                spacing_s = last_slot_s + self._sample_time_s - loop.time()
-                if spacing_s > 0.0:
-                    await asyncio.sleep(spacing_s)
-                    continue  # look again: reset() may have run, or newer came
-                playhead_s, target = newest  # the first target after a pause
-                slot_s = loop.time()
-            else:
-                await asyncio.sleep(
-                    max(0.0, slot_s + self._sample_time_s - loop.time())
-                )
-                if generation != self._generation:
-                    continue
-                # A late slot moves the schedule: the next one is a full period on.
-                slot_s = max(slot_s + self._sample_time_s, loop.time())
-                step = self._next_point(playhead_s, slot_s)
-                if step is None:  # the motion has not moved on since the last point
-                    with self._pending_lock:
-                        last_s = self._samples[-1][0] if self._samples else -math.inf
-                    if slot_s - last_s > self._pause_s:
-                        slot_s = None  # the stream has paused: wait for the next
-                    continue
-                playhead_s, target = step
-            last_slot_s = slot_s
-            try:
-                compensated = await loop.run_in_executor(
-                    None, self._solve, generation, target
-                )
-                # reset() ran during the solve, so this result must not be sent.
-                if compensated is not None and generation == self._generation:
+                try:
                     if self._trace is not None:
-                        self._trace.write("out", compensated)
-                    await self._send(compensated)
-            except Exception as exc:
-                self._stop_after_error(exc)
-                return
-            done_s = loop.time()
-            if slot_s is not None and done_s - slot_s >= self._sample_time_s:
-                # The solve or send ran past the next slot (the loop was held up):
-                # the next point is a full period after this one, not at once.
-                slot_s = last_slot_s = done_s
-            # An instant solve can finish before the await, and then the await does
-            # not yield. Yield here so other tasks run between cycles.
-            await asyncio.sleep(0)
+                        self._trace.write("out", target)
+                    await self._send(target)
+                except Exception as exc:
+                    self._stop_after_error(exc)
+                    return
+                # An instant send does not yield. Yield so other tasks run.
+                await asyncio.sleep(0)
+        finally:
+            if take is not None:
+                take.cancel()
+            stop.set()
+            self._thread_wake.set()
 
-    def _next_point(
-        self, playhead_s: float, slot_s: float
-    ) -> tuple[float, np.ndarray] | None:
-        """The point the slot at `slot_s` sends, and the submit time it stands for.
+    def _thread_main(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        outbox: asyncio.Queue[tuple[np.ndarray, int]],
+        failed: asyncio.Future[Exception],
+        stop: threading.Event,
+    ) -> None:
+        """Batch 1's worker: one point per sample period, on time, until stopped.
+
+        Runs ``SCHED_FIFO`` at `WORKER_FIFO_PRIORITY` where the host allows it.
+        At each slot it takes the next point (`_next_point`), solves it, bounds
+        its correction (`_limit_correction`) and sends it. A slot that comes a
+        full period late moves the schedule rather than being made up in a
+        burst. With nothing newer than the last point for `PAUSE_SAMPLES`
+        periods the thread idles until a submit; the first target after that
+        goes out at once, but never sooner than a period after the last point.
 
         Args:
-            playhead_s: Submit time of the motion the last sent point stands for.
-            slot_s: Time of this slot, on the event loop's clock.
-        Returns:
-            ``(time, target)``: the motion interpolated at `DELAY_SAMPLES` sample
-            periods before the slot, no earlier than the last point and no later
-            than the newest target. After a pause in the targets, the newest
-            target. `None` when there is nothing newer than the last point.
+            loop: The event loop of `_run`, for points `send_now` can't send
+                and for reporting a failure.
+            outbox: Where a point `send_now` can't send goes, with the
+                generation it was solved in.
+            failed: Set with the error that stops the thread.
+            stop: Set to stop the thread.
         """
+        _enter_realtime_thread()
+        period_s = self._sample_time_s
+        generation = self._generation
+        # Submit time of the motion the last point stands for.
+        playhead_s = -math.inf
+        # When the next slot is due, or None while idle.
+        due_s: float | None = None
+        last_sent_s = -math.inf
+        try:
+            while not stop.is_set():
+                if generation != self._generation:  # reset() ran: forget the stream
+                    generation = self._generation
+                    playhead_s, due_s = -math.inf, None
+                if due_s is None:
+                    with self._pending_lock:
+                        newest = self._samples[-1] if self._samples else None
+                    if newest is None or newest[0] <= playhead_s:
+                        self._thread_wake.clear()
+                        with self._pending_lock:  # a submit between look and clear
+                            fresh = bool(self._samples) and (
+                                self._samples[-1][0] > playhead_s
+                            )
+                        if not fresh:
+                            self._thread_wake.wait(_IDLE_POLL_S)
+                        continue
+                    if _sleep_until(last_sent_s + period_s, stop):
+                        continue  # look again: reset() may have run, or newer came
+                    playhead_s, reference = newest[0], newest[1].copy()
+                    due_s = time.monotonic()
+                else:
+                    if _sleep_until(due_s, stop):
+                        continue
+                    if generation != self._generation:
+                        continue
+                    now_s = time.monotonic()
+                    if now_s - due_s >= period_s:
+                        due_s = now_s  # a full period late: move the schedule
+                    step = self._next_point(playhead_s, now_s)
+                    if step is None:  # nothing to move on to yet
+                        with self._pending_lock:
+                            last_s = self._samples[-1][0] if self._samples else 0.0
+                        due_s = None if now_s - last_s > self._pause_s else due_s
+                        if due_s is not None:
+                            due_s += period_s
+                        continue
+                    playhead_s, reference = step
+                last_sent_s = due_s
+                due_s += period_s
+                if self._trace is not None:
+                    self._trace.write("ref", reference)
+                compensated = self._solve(generation, reference)
+                # reset() ran during the solve, so this result must not be sent.
+                if compensated is None or generation != self._generation:
+                    continue
+                compensated = self._limit_correction(reference, compensated)
+                if self._send_now is not None and self._send_now(compensated):
+                    if self._trace is not None:
+                        self._trace.write("out", compensated)
+                else:
+                    loop.call_soon_threadsafe(
+                        outbox.put_nowait, (compensated, generation)
+                    )
+        except Exception as exc:  # noqa: BLE001 - handed to the loop to report
+            with contextlib.suppress(RuntimeError):  # the loop has closed
+                loop.call_soon_threadsafe(_set_failure, failed, exc)
+
+    def _next_point(
+        self, playhead_s: float, now_s: float
+    ) -> tuple[float, np.ndarray] | None:
+        """The next point to solve, and the submit time it stands for.
+
+        The reference moves one sample period of the motion on from the last
+        point. It trails the targets by `DELAY_SAMPLES` periods; when it falls
+        further behind, it makes up `CATCH_UP_GAIN` of the lag per point, up to
+        `MAX_STEP_SAMPLES` periods in one step, and when it runs ahead it waits.
+        It never passes the newest target.
+
+        Args:
+            playhead_s: Submit time of the motion the last point stands for.
+            now_s: This slot's time, on the time.monotonic clock.
+        Returns:
+            ``(time, target)``, interpolated between the submitted targets.
+            After a pause in the targets, the newest target. `None` when the
+            reference has nothing to move on to.
+        """
+        period_s = self._sample_time_s
         with self._pending_lock:
             samples = list(self._samples)
             if not samples or samples[-1][0] <= playhead_s:
@@ -422,11 +527,39 @@ class JointTrackerShaper:
                 # The targets stopped and started again: the newest goes out now.
                 self._prune(samples[-1][0])
                 return samples[-1][0], samples[-1][1].copy()
-            want_s = min(max(slot_s - self._delay_s, playhead_s), samples[-1][0])
+            lag_s = (now_s - self._delay_s) - (playhead_s + period_s)
+            step_s = min(
+                max(period_s + CATCH_UP_GAIN * lag_s, 0.0),
+                MAX_STEP_SAMPLES * period_s,
+            )
+            want_s = min(playhead_s + step_s, samples[-1][0])
             if want_s <= playhead_s:
                 return None
             self._prune(want_s)
         return want_s, _interpolate(samples, want_s)
+
+    def _limit_correction(
+        self, reference: np.ndarray, compensated: np.ndarray
+    ) -> np.ndarray:
+        """`compensated` with its correction changed by at most
+        `CORRECTION_STEP_RAD` per joint from the last point's.
+
+        Args:
+            reference: The point that was solved.
+            compensated: Joint Tracker's result for it.
+        Returns:
+            The point to send. The first after a reset is `compensated` as is.
+        """
+        correction = compensated[:_N_ARM_JOINTS] - reference[:_N_ARM_JOINTS]
+        last = self._correction
+        if last is not None:
+            correction = np.clip(
+                correction, last - CORRECTION_STEP_RAD, last + CORRECTION_STEP_RAD
+            )
+        self._correction = correction
+        out = compensated.copy()
+        out[:_N_ARM_JOINTS] = reference[:_N_ARM_JOINTS] + correction
+        return out
 
     def _prune(self, until_s: float) -> None:
         """Drop the targets before `until_s`, keeping the last one at or before it.
@@ -591,6 +724,40 @@ class JointTrackerShaper:
             )
         raw[:, :_N_ARM_JOINTS] = payload.positions
         return raw
+
+
+def _sleep_until(deadline_s: float, stop: threading.Event) -> bool:
+    """Sleep until `deadline_s` on the time.monotonic clock, or until `stop`.
+
+    Returns:
+        True when `stop` was set.
+    """
+    remaining_s = deadline_s - time.monotonic()
+    if remaining_s > 0.0:
+        return stop.wait(remaining_s)
+    return stop.is_set()
+
+
+def _set_failure(failed: asyncio.Future[Exception], exc: Exception) -> None:
+    """Report the worker thread's failure to `_run`, once."""
+    if not failed.done():
+        failed.set_result(exc)
+
+
+def _enter_realtime_thread() -> None:
+    """Run the calling thread ``SCHED_FIFO`` at `WORKER_FIFO_PRIORITY`, if allowed.
+
+    Best effort: a host without real-time scheduling, or a process without the
+    right to it, keeps the thread as it is. Threads it starts begin as normal
+    threads (``SCHED_RESET_ON_FORK``).
+    """
+    if not hasattr(os, "sched_setscheduler") or not hasattr(os, "SCHED_FIFO"):
+        return
+    policy = os.SCHED_FIFO | getattr(os, "SCHED_RESET_ON_FORK", 0)
+    try:
+        os.sched_setscheduler(0, policy, os.sched_param(WORKER_FIFO_PRIORITY))
+    except OSError as exc:
+        _logger.debug("Joint Tracker worker stays SCHED_OTHER: %s", exc)
 
 
 def _interpolate(samples: list[tuple[float, np.ndarray]], at_s: float) -> np.ndarray:

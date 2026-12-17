@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -2080,6 +2081,7 @@ class AppliedTargetTest(unittest.TestCase):
         fake = SimpleNamespace(
             _seq=0,
             _sent_seq={},
+            _sink_lock=threading.Lock(),
             _link=SimpleNamespace(
                 send_target=lambda side, seq, cmds: sent.append((side, seq))
             ),
