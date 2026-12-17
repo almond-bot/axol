@@ -318,3 +318,48 @@ def test_the_command_reads_inputs_as_json_or_text() -> None:
     }
     with pytest.raises(SystemExit, match="key=value"):
         parse_inputs(["nothing"])
+
+
+def test_the_page_starts_a_script_as_its_own_turn_and_stop_ends_it(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from almond_axol.agent.chat import server_tools
+    from tests.test_agent_memory import _chat
+
+    chat = _chat(tmp_path)
+    store = scripts.store_for(chat)
+    # Every chat tool is on robot; robot_state answers without a robot.
+    store.save(
+        "state",
+        "def run(robot):\n    robot.robot_state()\n    robot.say('Checked.')\n",
+    )
+    store.save("slow", "def run(robot):\n    robot.wait(60)\n")
+    assert "write_script" in {t.name for t in server_tools(chat)}
+
+    async def go() -> None:
+        with pytest.raises(ScriptProblem, match="isn't approved"):
+            await chat.start_script("state", None)
+        store.approve("state")
+        store.approve("slow")
+        await chat.start_script("state", None)
+        with pytest.raises(ScriptProblem, match="busy"):
+            await chat.start_script("state", None)
+        await chat._run.task  # noqa: SLF001
+        assert not chat._busy  # noqa: SLF001
+        await chat.start_script("slow", None)
+        await asyncio.sleep(0.3)
+        started = time.monotonic()
+        await chat.stop()
+        await chat._run.task  # noqa: SLF001
+        assert time.monotonic() - started < 5.0
+
+    asyncio.run(go())
+    texts = [str(i.get("text") or i.get("label") or "") for i in chat._items]  # noqa: SLF001
+    assert "Run the script state" in texts
+    assert any(t.startswith("state: ") for t in texts)
+    assert store.get("state").runs == 1
+    last = store.get("slow").last
+    assert last is not None and last["why"] == "Stopped by the operator."
+    assert any("stopped" in t and "slow" in t for t in texts)

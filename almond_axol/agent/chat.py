@@ -53,6 +53,7 @@ from . import (
     flow,
     handling,
     realsim_tools,
+    scripts,
     servoing,
     sight,
     station_tools,
@@ -475,6 +476,7 @@ SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
     + handling.PROMPT
     + vision_tools.PROMPT
     + realsim_tools.PROMPT
+    + scripts.PROMPT
     + "- Every wrist image has guides.",
     1,
 )
@@ -840,6 +842,7 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
         or handling.label(name, args)
         or vision_tools.label(name, args)
         or realsim_tools.label(name, args)
+        or scripts.label(name, args)
         or _memory_label(name, args)
     )
     if line is not None:
@@ -1133,6 +1136,14 @@ class AgentChat:
         self._run = _Run(turn=f"{time.time():.3f}", request=text)
         self.transcript.user(self._run.turn, text)
         self._run.task = asyncio.create_task(self._reply(text))
+
+    async def start_script(self, name: str, inputs: dict[str, Any] | None) -> None:
+        """Run the approved script ``name`` from the page, as its own turn
+        (:mod:`.scripts`). Raises :class:`.scripts.ScriptProblem` when the
+        chat is busy or the script may not run."""
+        await scripts.start(
+            self, name, inputs, tool_label, lambda: server_tools(self), _Run
+        )
 
     async def stop(self) -> None:
         """End the reply and stop whatever moves."""
@@ -4356,6 +4367,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         return {name: by_name[name].handler for name in specs}, specs
 
     every += station_tools.make_tools(chat, chat.stations, station_steps)
+    every += scripts.chat_tools(chat, tool, schema, station_steps, tool_label)
     by_name = {t.name: t for t in every}
 
     def routine_specs() -> dict[str, dict[str, Any]]:
