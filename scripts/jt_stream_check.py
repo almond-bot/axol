@@ -8,8 +8,9 @@ reorder points.
 
 Without ``--skip-motion`` the run is:
 
-1. Play the CSV in a Viser preview (``http://localhost:<--viser-port>``).
-2. Wait for the operator to type ``MOVE``. Anything else stops with nothing moved.
+1. Show the CSV's first point in a Viser preview (``http://<host>:<--viser-port>``).
+   Each press of Enter plays the CSV there.
+2. Wait for the operator to type ``MOVE``. Any other text stops with nothing moved.
 3. Bring up both arms with the panel settings and the given Joint Tracker models,
    move to the CSV's first point, and check that the arms arrived.
 4. Stream the CSV through ``Axol.motion_control``, so every point goes through
@@ -55,6 +56,7 @@ import json
 import logging
 import math
 import os
+import socket
 import sys
 import time
 from collections.abc import Callable
@@ -385,7 +387,11 @@ async def stream(
 
 
 async def preview(points: np.ndarray, args: argparse.Namespace) -> bool:
-    """Play the CSV in a Viser preview, then ask the operator to type MOVE.
+    """Play the CSV in a Viser preview on request, then ask the operator for MOVE.
+
+    The viewer loads its model in the background and shows only what happens
+    while a browser is connected, so playback waits for the operator: Enter
+    plays the CSV, as often as wanted.
 
     Returns:
         Whether the operator typed MOVE.
@@ -395,17 +401,23 @@ async def preview(points: np.ndarray, args: argparse.Namespace) -> bool:
     sim = Sim(port=args.viser_port)
     await sim.enable()
     try:
-        print(f"Preview at http://localhost:{args.viser_port} ...")
-        period_s = 1.0 / args.input_hz
-        for left, right in points:
-            await sim.motion_control(left=left, right=right)
-            await asyncio.sleep(period_s)
-        answer = await asyncio.to_thread(
-            input, "Type MOVE to run this on the robot (anything else stops): "
-        )
+        await sim.motion_control(left=points[0][0], right=points[0][1])
+        print(f"Preview at http://{socket.gethostname()}:{args.viser_port}")
+        prompt = "Open the preview, then press Enter to play the CSV: "
+        while True:
+            answer = (await asyncio.to_thread(input, prompt)).strip()
+            if answer:
+                return answer == "MOVE"
+            period_s = 1.0 / args.input_hz
+            for left, right in points:
+                await sim.motion_control(left=left, right=right)
+                await asyncio.sleep(period_s)
+            prompt = (
+                "Type MOVE to run this on the robot, press Enter to play it "
+                "again, or type anything else to stop: "
+            )
     finally:
         await sim.disable()
-    return answer.strip() == "MOVE"
 
 
 async def run_skip_motion(
