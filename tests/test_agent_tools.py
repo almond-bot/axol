@@ -423,17 +423,21 @@ def test_servo_gpu_builds_the_environment_at_the_tool_environments_versions(
     fetched: list[Path] = []
     monkeypatch.setattr(servo_gpu, "fetch_weights", fetched.append)
     monkeypatch.setattr(servo_gpu, "build_engine", lambda env: None)
+    vision: list[Path] = []
+    monkeypatch.setattr(servo_gpu, "install_vision", vision.append)
     servo_gpu.run()
     venv, install = ran[1], ran[2]
     assert venv[:3] == ["uv", "venv", "--clear"] and venv[-1] == str(tmp_path / "env")
     assert "torch==2.10.0+cu130" in install and "torchvision==0.25.0+cu130" in install
     assert servo_gpu._CUDA_INDEX in install and servo_gpu._TRANSFORMERS in install
     assert fetched == [tmp_path / "env"]
-    # Already current: nothing is installed.
+    assert vision == [tmp_path / "env"]
+    # Already current: nothing is installed (the vision packages are checked).
     ran.clear()
     monkeypatch.setattr(servo_gpu, "current", lambda env, torch: True)
     servo_gpu.run()
     assert ran == []
+    assert vision == [tmp_path / "env"] * 2
     # Installed but CUDA doesn't work there: the step fails.
     monkeypatch.setattr(servo_gpu, "current", lambda env, torch: False)
     with pytest.raises(RuntimeError, match="can't use the GPU"):

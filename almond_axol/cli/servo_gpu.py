@@ -22,6 +22,11 @@ environment).
   which makes it about twice as fast: two minutes the first time and whenever
   JetPack or the weights changed. Without it SAM 3 runs in PyTorch, so a build
   that fails is only a warning.
+* The vision models' packages go in too (:mod:`almond_axol.vision`: OCR
+  through RapidOCR on ONNX Runtime with CUDA, and RF-DETR), at
+  :data:`VISION`, with their weights (PP-OCR's and RF-DETR Medium's COCO
+  checkpoint). Without them ``read_text`` and ``detect`` can't run, so a
+  failed install is only a warning.
 * Skipped for an offline bundle: the wheels come from the internet.
 """
 
@@ -59,6 +64,19 @@ _FETCH_TIMEOUT_S = 5 * 60.0
 _ENGINE_TIMEOUT_S = 30 * 60.0
 # What exports the encoder. TensorRT's bindings come at JetPack's version.
 _EXPORT = ("onnx", "onnxscript")
+# The vision models' packages (almond_axol.vision), at versions run on a
+# Jetson Thor. All Apache 2.0, ONNX Runtime MIT. RF-DETR goes in without its
+# dependencies (the rest of them are here): through torch they would pull
+# torch's CUDA libraries in again, from PyPI's wheels in place of the ones
+# installed (uv takes the installed cuSPARSELt's sbsa tag for another platform).
+VISION = (
+    "rapidocr==3.10.1",
+    "onnxruntime-gpu==1.32.0",
+    "supervision==0.34.0",
+    "pydeprecate==0.16.0",
+)
+VISION_NO_DEPS = ("rfdetr==1.13.2",)
+_VISION_TIMEOUT_S = 15 * 60.0
 FALLBACK = str(Sam3Segmenter.fallback)
 
 
@@ -137,11 +155,13 @@ def current(env: Path, torch: str) -> bool:
     return result.returncode == 0
 
 
-def constraints() -> str:
+def constraints(python: str | None = None, *, own: bool = False) -> str:
     """The tool environment's packages, pinned, less the ones the GPU
-    environment takes its own builds of."""
+    environment takes its own builds of. With ``python`` (an environment's
+    interpreter) and ``own``, that environment's packages instead, all of
+    them, so an install keeps them as they are."""
     result = subprocess.run(
-        ["uv", "pip", "freeze", "--python", sys.executable],
+        ["uv", "pip", "freeze", "--python", python or sys.executable],
         capture_output=True,
         text=True,
         timeout=_CHECK_TIMEOUT_S,
@@ -158,7 +178,7 @@ def constraints() -> str:
         ):
             continue
         name = line.split("==", 1)[0].strip().lower().replace("_", "-")
-        if not _OWN.match(name):
+        if own or not _OWN.match(name):
             lines.append(line)
     return "\n".join(lines) + "\n"
 
@@ -230,6 +250,39 @@ def build_engine(env: Path) -> None:
     share_tree(env)
 
 
+def install_vision(env: Path) -> None:
+    """Install the vision models' packages (:data:`VISION`) and fetch their
+    weights, unless they are there. A process of its own for the fetch, so a
+    crash in a model's loader ends neither this nor the update. Never raises."""
+    python = str(_python(env))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = Path(tmp) / "constraints.txt"
+            pins.write_text(constraints())
+            # What the environment has stays as it is (torch, SAM 3's packages).
+            own = Path(tmp) / "own.txt"
+            own.write_text(constraints(python, own=True))
+            # Nothing to do when they are there.
+            subprocess.run(
+                ["uv", "pip", "install", "-q", "--python", python,
+                 "-c", str(pins), "-c", str(own), *VISION],
+                timeout=_INSTALL_TIMEOUT_S, check=True,
+            )  # fmt: skip
+            subprocess.run(
+                ["uv", "pip", "install", "-q", "--no-deps", "--python", python,
+                 *VISION_NO_DEPS],
+                timeout=_INSTALL_TIMEOUT_S, check=True,
+            )  # fmt: skip
+        subprocess.run(
+            [sys.executable, "-m", "almond_axol.vision.fetch"],
+            timeout=_VISION_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Vision models: not installed, so read_text and detect can't run. {exc}")
+    share_tree(env)
+
+
 def run() -> None:
     """Build or check the servo's GPU environment (see the module docs)."""
     why = supported()
@@ -247,6 +300,7 @@ def run() -> None:
         share_tree(env)
         fetch_weights(env)
         build_engine(env)
+        install_vision(env)
         print(f"Servo GPU environment: current (torch {torch}) at {env}.")
         return
     if shutil.which("uv") is None:
@@ -267,4 +321,5 @@ def run() -> None:
         )
     fetch_weights(env)
     build_engine(env)
+    install_vision(env)
     print(f"Servo GPU environment: ready (torch {torch}).")
