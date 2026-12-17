@@ -1,34 +1,40 @@
-"""Scan to twin, and the twin's edits: what the agent's tools and the CLI run.
+"""Scan to twin: the agent's loop, and a plain build without the agent.
 
-:func:`build` reconstructs a twin from a scan, polishes it and checks it
-against the scan, in rounds: each round reconstructs with finer or coarser
-settings (:data:`ROUNDS`), and the best check is kept. It stops at the first
-round that passes, or when a round is no better than the best before.
-The twin is saved with its MJCF, its randomization ranges and its check::
+:func:`agent` runs the robot's chat agent (its configured provider, model and
+key, :class:`~almond_axol.agent.chat.AgentChat`) on one request: make a
+faithful twin of a scan with the twin tools, and report what is measured and
+what was inferred. It prints the agent's progress as it goes. Nothing moves:
+without a robot session the moving tools refuse, and ``scan_scene`` is left
+out of the request.
 
-    <root>/twins/<name>/twin.json, scene.xml, randomize.json, check.json
-
-:func:`edit` applies edits to a saved twin and checks it again; :func:`info`
-reads one.
+:func:`make` is the deterministic baseline: register, fuse, the first guess
+at items, export and check, with no judgment and nothing inferred.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
 from typing import Any
 
-from . import export, polish, randomize, reconstruct, root, validate
-from .model import Capture, Twin
+from . import root
 
-# Each round's reconstruction settings: voxel (m), cluster cell (m), the
-# fewest points of a piece.
-ROUNDS: tuple[dict[str, Any], ...] = (
-    {"voxel": 0.005, "cell": 0.01, "min_voxels": 40},
-    {"voxel": 0.004, "cell": 0.008, "min_voxels": 60},
-    {"voxel": 0.006, "cell": 0.012, "min_voxels": 30},
-)
+AGENT_REQUEST = """\
+Make a simulator twin of the scan {scan!r}, named {twin!r}, that looks and \
+behaves like the real place. Use make_twin, then look at the views \
+(twin_view) and decide what each thing is: separate every movable item from \
+the map (shelf frame, boards, walls, floor) with twin_segment and name it, \
+with its kind and material. Infer what no view saw with twin_infer (the back \
+of a box against the shelf, a board continuing behind things, contents), \
+each with a reason and a confidence, and set physical properties. Run \
+twin_check, look at the difference images, fix what doesn't match, and \
+repeat until it passes and you judge the twin faithful. If a part can't be \
+right without more views, list the views you'd need (camera, where, looking \
+at what). Nothing may move: don't use scan_scene or any tool that moves the \
+robot. End with a report: each item, what is measured and what you \
+inferred, and the check's numbers."""
 
 
 def capture_folder(name: str) -> Path:
@@ -38,129 +44,89 @@ def capture_folder(name: str) -> Path:
     return root() / "captures" / name
 
 
-def twin_folder(name: str) -> Path:
-    p = Path(name)
-    if (p / "twin.json").exists():
-        return p
-    return root() / "twins" / name
-
-
-def _summary(
-    twin: Twin, report: dict[str, Any], folder: Path, took: dict[str, float]
+def make(
+    scan: str, twin: str | None = None, *, views: tuple[int, ...] = (0,)
 ) -> dict[str, Any]:
+    """The plain build (module docs): its summary, export and check."""
+    from . import build  # noqa: PLC0415
+    from .model import Capture  # noqa: PLC0415
+    from .twin import Work  # noqa: PLC0415
+
+    t0 = time.monotonic()
+    work = Work.create(Capture.load(capture_folder(scan)), twin or scan)
+    work.save()
+    t1 = time.monotonic()
+    exported = build.export(work)
+    t2 = time.monotonic()
+    report = build.check(work, save_views=views)
+    t3 = time.monotonic()
     return {
-        "twin": twin.name,
-        "folder": str(folder),
-        "passed": report["passed"],
-        "check": {k: v for k, v in report.items() if k not in ("objects", "passed")},
-        "objects": [
-            {**o_sum, **{k: v for k, v in r.items() if k != "name"}}
-            for o_sum, r in zip(
-                twin.summary()["objects"], report["objects"], strict=True
-            )
-        ],
-        "planes": twin.summary()["planes"],
-        "seconds": {k: round(v, 2) for k, v in took.items()},
-        "simulator": f"python -m almond_axol.simlab start twin --set twin={twin.name}",
+        "twin": work.name,
+        "summary": work.summary(),
+        "exported": exported,
+        "check": report,
+        "seconds": {
+            "make": round(t1 - t0, 1),
+            "export": round(t2 - t1, 1),
+            "check": round(t3 - t2, 1),
+        },  # fmt: skip
     }
 
 
-def build(
-    scan: str, *, twin: str | None = None, rounds: int = len(ROUNDS)
-) -> dict[str, Any]:
-    """Build and check a twin of the scan ``scan`` (module docs)."""
-    t0 = time.monotonic()
-    capture = Capture.load(capture_folder(scan))
-    took = {"load": time.monotonic() - t0}
-    best: tuple[float, Twin, dict[str, Any], list[str]] | None = None
-    tried = []
-    for settings in ROUNDS[:rounds]:
-        t1 = time.monotonic()
-        draft, _cloud = reconstruct.reconstruct(
-            capture, name=twin or capture.name, **settings
+def agent(
+    scan: str, twin: str | None = None, *, printer: Any = print,
+    timeout_s: float = 3600.0, **chat_kw: Any,
+) -> dict[str, Any]:  # fmt: skip
+    """Run the agent's twin loop on ``scan`` (module docs); the conversation
+    items and the twin's last summary."""
+    from ..agent.chat import AgentChat  # noqa: PLC0415
+    from ..agent.robot import RobotTools  # noqa: PLC0415
+
+    twin = twin or f"{Path(scan).name}_twin"
+    # chat_kw: the chat's own keys, settings and client (tests pass fakes).
+    chat = AgentChat(RobotTools(lambda: None, None), **chat_kw)
+
+    async def main() -> list[dict[str, Any]]:
+        queue = chat.subscribe()
+        await chat.handle(
+            {"type": "send", "text": AGENT_REQUEST.format(scan=scan, twin=twin)}
         )
-        t2 = time.monotonic()
-        clean, log = polish.polish(draft)
-        t3 = time.monotonic()
-        report = validate.check(clean, capture)
-        t4 = time.monotonic()
-        took["reconstruct"] = took.get("reconstruct", 0.0) + t2 - t1
-        took["polish"] = took.get("polish", 0.0) + t3 - t2
-        took["check"] = took.get("check", 0.0) + t4 - t3
-        s = validate.score(report)
-        tried.append(
-            {"settings": settings, "score": round(s, 3), "passed": report["passed"]}
-        )
-        # The lower score wins; a round that passes beats one that doesn't
-        # only when it kept as many objects (leaving one out isn't a fix).
-        free = sum(o.free for o in clean.objects)
-        if (
-            best is None
-            or s < best[0]
-            or (report["passed"] and not best[2]["passed"]
-                and free >= sum(o.free for o in best[1].objects))
-        ):  # fmt: skip
-            best = (s, clean, report, log)
-        elif not report["passed"]:
-            break  # no better than the best: stop
-        if report["passed"]:
-            break
-    assert best is not None
-    _s, clean, report, log = best
-    folder = twin_folder(clean.name)
-    t5 = time.monotonic()
-    clean.save(folder / "twin.json")
-    export.write(clean, folder)
-    randomize.Spec.for_robot().save(folder)
-    (folder / "check.json").write_text(
-        json.dumps({"check": report, "rounds": tried, "polish": log}, indent=1)
-    )
-    took["save"] = time.monotonic() - t5
-    took["total"] = time.monotonic() - t0
-    out = _summary(clean, report, folder, took)
-    out["rounds"] = tried
+        items: dict[Any, dict[str, Any]] = {}
+        end = time.monotonic() + timeout_s
+        busy_seen = False
+        while time.monotonic() < end:
+            try:
+                msg = await asyncio.wait_for(queue.get(), 1.0)
+            except asyncio.TimeoutError:
+                continue
+            if msg.get("type") == "status":
+                busy_seen = busy_seen or bool(msg.get("busy"))
+                if busy_seen and not msg.get("busy"):
+                    break
+            if msg.get("type") == "item":
+                it = msg["item"]
+                if it.get("status") in ("running", "streaming"):
+                    continue
+                if it["id"] not in items:
+                    printer(_line(it))
+                items[it["id"]] = it
+        return list(items.values())
+
+    items = asyncio.run(main())
+    out: dict[str, Any] = {"twin": twin, "items": len(items)}
+    try:
+        from .twin import Work  # noqa: PLC0415
+
+        out["summary"] = Work.load(twin).summary()
+    except FileNotFoundError:
+        out["summary"] = None
     return out
 
 
-def edit(name: str, edits: list[dict[str, Any]]) -> dict[str, Any]:
-    """Apply ``edits`` (:func:`.polish.edit`) to the twin ``name``, check it
-    again and save it."""
-    folder = twin_folder(name)
-    twin = Twin.load(folder / "twin.json")
-    done = [polish.edit(twin, e) for e in edits]
-    twin, _log = polish.polish(twin, ("stand", "under"))
-    report = check_saved(twin)
-    twin.save(folder / "twin.json")
-    export.write(twin, folder)
-    (folder / "check.json").write_text(
-        json.dumps({"check": report, "edits": done}, indent=1)
-    )
-    out = _summary(twin, report, folder, {})
-    out["done"] = done
-    return out
-
-
-def check_saved(twin: Twin) -> dict[str, Any]:
-    if not twin.capture:
-        return {
-            "passed": False,
-            "objects": [
-                {"name": o.name, "iou": 0.0, "issues": []} for o in twin.objects
-            ],
-        }
-    capture = Capture.load(capture_folder(twin.capture))
-    return validate.check(twin, capture)
-
-
-def info(name: str) -> dict[str, Any]:
-    folder = twin_folder(name)
-    twin = Twin.load(folder / "twin.json")
-    out: dict[str, Any] = {"twin": twin.name, "scan": twin.capture, **twin.summary()}
-    check = folder / "check.json"
-    if check.exists():
-        c = json.loads(check.read_text()).get("check", {})
-        out["check"] = {k: v for k, v in c.items() if k != "objects"}
-        out["issues"] = {
-            o["name"]: o["issues"] for o in c.get("objects", []) if o.get("issues")
-        }
-    return out
+def _line(it: dict[str, Any]) -> str:
+    kind = it.get("kind")
+    if kind == "tool":
+        return f"[tool] {it.get('label') or it.get('name')}: {str(it.get('result', ''))[:300]}"
+    if kind in ("assistant", "user", "error"):
+        return f"[{kind}] {it.get('text', '')}"
+    return json.dumps(it)[:300]

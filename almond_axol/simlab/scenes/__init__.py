@@ -23,6 +23,7 @@ SCENES: dict[str, tuple[str, str]] = {
     "carton": ("carton", "Carton"),
     "shelf_box": ("shelf_box", "ShelfBox"),
     "tray": ("shelf_box", "Tray"),
+    "shelf_label": ("shelf_label", "ShelfLabel"),
     "solder": ("solder", "Solder"),
     "twin": ("twin", "TwinScene"),
 }

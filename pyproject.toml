@@ -117,6 +117,11 @@ tracker = ["websockets>=12,<16"]
 # installer and Update include this extra. reforge-core has no wheels past 3.12,
 # so a 3.13 environment skips it.
 joint-tracker = ["reforge-core>=3.1.2,<4; python_version < '3.13'"]
+# Real to sim (almond_axol/realsim): TSDF fusion, UV atlas and registration
+# (Open3D, MIT), convex decomposition for collision (CoACD, MIT) and the
+# photometric check's SSIM (scikit-image, BSD-3). Imported lazily: only
+# building a twin needs them.
+realsim = ["open3d==0.20.0", "coacd>=1.0.14,<2", "scikit-image>=0.26,<0.27"]
 
 [project.scripts]
 axol = "almond_axol.cli:main"

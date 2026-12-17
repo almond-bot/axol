@@ -262,6 +262,8 @@ def run(
     things: list[str] | None = None,
     arms: tuple[str, ...] = ("left", "right"),
     standoff: float = STANDOFF_M,
+    elevations: tuple[float, ...] = ELEVATIONS_DEG,
+    azimuths: tuple[float, ...] = AZIMUTHS_DEG,
     map_snapshot: Callable[[], dict[str, Any] | None] | None = None,
     rest_after: bool = True,
     folder: Path | None = None,
@@ -290,7 +292,9 @@ def run(
             continue
         p = scan.torso_to_base(np.asarray(top, np.float64) / 100.0)
         names[thing] = [round(float(v), 4) for v in p]
-    plans = plan_views(centre, arms=arms, standoff=standoff)
+    plans = plan_views(
+        centre, arms=arms, standoff=standoff, elevations=elevations, azimuths=azimuths
+    )
     reached = skipped = 0
     stopped: Exception | None = None
     try:

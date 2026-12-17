@@ -3,9 +3,9 @@
 A :class:`Spec` is kept next to the twin (``randomize.json``). It holds the
 ranges a policy trained in the twin should not depend on:
 
-- **objects**: where the free ones are (``pose_m``, ``yaw_deg``), their
-  mass and friction (each object's own ``mass_range`` and
-  ``friction_range``), their colour (``colour``);
+- **items**: where they are (``pose_m``, ``yaw_deg``), their mass
+  (``mass_scale`` of the twin's) and friction (``friction``), their colour
+  (``colour``);
 - **light**: how bright the scene's lights are (``light``);
 - **depth**: the ZED's noise, grown with the square of the range
   (``depth_noise``: the spread at 1 m), cells lost at depth edges
@@ -16,16 +16,15 @@ ranges a policy trained in the twin should not depend on:
   the joints' gains, between the factory defaults and the tuned ones
   (``gains``) and scaled within ``gain_scale``.
 
-:func:`sample_twin` draws a varied copy of a twin (what the simlab scene
-``twin`` builds with ``--set variant=N``); :func:`randomize_model` varies a
-compiled MuJoCo model in place, faster, for many episodes on one model;
+The simlab scene ``twin`` builds a varied copy with ``--set variant=N``;
+:func:`randomize_model` varies a compiled MuJoCo model in place, faster, for
+many episodes on one model;
 :func:`noisy_depth`, :func:`jitter_pose`, :func:`latency` and :func:`gains`
 vary what a policy sees and how its commands land.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 import math
 from dataclasses import asdict, dataclass, field
@@ -34,7 +33,6 @@ from typing import Any
 
 import numpy as np
 
-from .model import Twin
 
 JOINTS = (
     "shoulder_1",
@@ -86,6 +84,8 @@ class Spec:
 
     pose_m: float = 0.01
     yaw_deg: float = 3.0
+    mass_scale: list[float] = field(default_factory=lambda: [0.6, 1.5])
+    friction: list[float] = field(default_factory=lambda: [0.3, 0.9])
     colour: float = 0.08
     light: list[float] = field(default_factory=lambda: [0.6, 1.4])
     depth_noise: float = 0.004
@@ -129,58 +129,33 @@ def _rng(seed: int | np.random.Generator) -> np.random.Generator:
     )
 
 
-def sample_twin(twin: Twin, spec: Spec, seed: int | np.random.Generator) -> Twin:
-    """A copy of ``twin`` with its free objects moved, turned, weighed,
-    rubbed and coloured within ``spec`` (module docs)."""
-    rng = _rng(seed)
-    t = copy.deepcopy(twin)
-    for o in t.objects:
-        if not o.free:
-            continue
-        dx, dy = rng.uniform(-spec.pose_m, spec.pose_m, 2)
-        o.centre[0] += float(dx)
-        o.centre[1] += float(dy)
-        if o.hull:
-            o.hull = [[p[0] + float(dx), p[1] + float(dy), p[2]] for p in o.hull]
-        o.yaw += math.radians(float(rng.uniform(-spec.yaw_deg, spec.yaw_deg)))
-        lo, hi = o.mass_range
-        o.mass = float(rng.uniform(lo, hi))
-        mu = float(rng.uniform(*o.friction_range))
-        o.friction_range = [mu, mu]
-        o.colour = [
-            float(min(1.0, max(0.0, c + rng.uniform(-spec.colour, spec.colour))))
-            for c in o.colour
-        ]
-    return t
-
-
 def randomize_model(
-    model: Any, twin: Twin, spec: Spec, seed: int | np.random.Generator
+    model: Any, items: list[str], spec: Spec, seed: int | np.random.Generator
 ) -> dict[str, Any]:
-    """Vary a compiled MuJoCo model of ``twin`` in place: each free object's
-    mass and friction, and the lights. What was drawn."""
+    """Vary a compiled MuJoCo model of a twin in place: each item's mass
+    (scaled within ``mass_scale``) and friction (within ``friction``), and
+    the lights. What was drawn."""
     rng = _rng(seed)
     import mujoco  # noqa: PLC0415
 
     drawn: dict[str, Any] = {}
-    for o in twin.objects:
-        if not o.free:
-            continue
-        b = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, o.name)
+    for name in items:
+        b = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
         if b < 0:
             continue
         old = float(model.body_mass[b])
-        mass = float(rng.uniform(*o.mass_range))
+        mass = old * float(rng.uniform(*spec.mass_scale))
         if old > 0:
             model.body_mass[b] = mass
             model.body_inertia[b] *= mass / old
-        mu = float(rng.uniform(*o.friction_range))
+        mu = float(rng.uniform(*spec.friction))
         geoms = np.nonzero(model.geom_bodyid == b)[0]
         model.geom_friction[geoms, 0] = mu
-        drawn[o.name] = {"mass": round(mass, 3), "friction": round(mu, 3)}
-    scale = float(rng.uniform(*spec.light))
-    model.light_diffuse[:] = np.clip(model.light_diffuse * scale, 0.0, 1.0)
-    drawn["light"] = round(scale, 3)
+        drawn[name] = {"mass": round(mass, 3), "friction": round(mu, 3)}
+    if model.nlight:
+        scale = float(rng.uniform(*spec.light))
+        model.light_diffuse[:] = np.clip(model.light_diffuse * scale, 0.0, 1.0)
+        drawn["light"] = round(scale, 3)
     return drawn
 
 

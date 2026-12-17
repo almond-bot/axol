@@ -1,29 +1,33 @@
 """Real to sim: a MuJoCo twin of a work area, built from the robot's sensors.
 
-The steps, each a module:
+The twin is the real place: every view's depth fused into one surface,
+textured from the images, with the movable items separated from the fixed
+map and the parts no camera saw inferred and flagged. The robot's chat agent
+makes it (:mod:`almond_axol.agent.realsim_tools`): the deterministic stages
+below are its tools, and it judges what things are, separates them, infers
+what is missing and checks the result.
 
 1. :mod:`.capture` looks at a region with the wrist cameras from several arm
    poses and with the head camera, through the agent's guarded moves, and
-   keeps every view's image, depth, intrinsics and camera pose (a capture
-   folder, :class:`~.model.Capture`). It runs the same on the robot and in the
-   simulator (``almond_axol.simlab``), since both publish their cameras the
-   same way.
-2. :mod:`.reconstruct` fuses the views into points in the robot's base frame,
-   finds the support planes (floor, shelf boards, table tops) and splits what
-   stands on them into objects, each fitted with a box or a cylinder, or kept
-   as a convex hull.
-3. :mod:`.polish` snaps and cleans that draft (:class:`~.model.Twin`):
-   planes level, objects standing on their supports, tiny pieces gone, mass
-   and friction ranges from size and material, plus the edits an agent makes
-   (:func:`.polish.edit`).
-4. :mod:`.export` writes the twin as MJCF and as a simlab scene (``twin``),
-   and :mod:`.validate` renders its depth from every captured camera pose and
-   compares it with the captured depth (and, in the simulator, with where
-   things really are). :func:`.pipeline.build` runs reconstruct, polish and
-   validate until it passes or stops getting better.
-5. :mod:`.randomize` keeps the ranges a twin is varied over for training
-   (poses, masses, friction, lighting, depth noise, camera pose, latency,
-   gains) and samples variants of it.
+   keeps every view (:class:`~.model.Capture`). It runs the same on the robot
+   and in the simulator (``almond_axol.simlab``).
+2. :mod:`.register` makes the views agree with each other (pairwise ICP and a
+   pose graph): the robot's camera poses are off by millimetres to
+   centimetres, differently for each camera.
+3. :mod:`.mesh` fuses the views into one coloured mesh (TSDF) and takes a
+   first guess at what is map and what are items; :mod:`.twin` keeps the
+   twin while it is made, with the segment operations; :mod:`.infer` adds
+   what no view saw, flagged with a reason and a confidence.
+4. :mod:`.build` textures each segment (:mod:`.texture`), splits it into
+   convex pieces (CoACD), writes the MJCF, renders every captured pose and
+   compares (PSNR, SSIM, depth). :mod:`.truth` compares a twin with a simlab
+   scene's true surfaces (the simulator's proof).
+5. :mod:`.randomize` keeps the ranges a twin is varied over for training.
+
+:mod:`.reconstruct` finds the support planes and the pieces standing on them,
+for the first guess. :mod:`.pipeline` runs the agent's loop from a shell, or
+a plain build without it. Building a twin needs the ``realsim`` extra
+(Open3D, CoACD, scikit-image).
 
 Everything is in the *base frame*: the floor under the robot's base where it
 stood for the capture, ``+x`` ahead, ``+y`` to its left, metres. A simlab

@@ -419,8 +419,6 @@ def _rejoin(pieces: list[np.ndarray], objs: list[Obj], fit: Any) -> list[Obj]:
     """Pieces of one thing seen in parts (a tray's low rim): on the same
     support, as high, alike in colour and close, they are fitted again as
     one."""
-    from .polish import footprint_gap  # noqa: PLC0415
-
     joined = True
     while joined:
         joined = False
@@ -520,3 +518,46 @@ def reconstruct(
         capture=capture.name,
     )  # fmt: skip
     return twin, cloud
+
+
+def _local(o: Obj, p: np.ndarray) -> np.ndarray:
+    c, s = math.cos(-o.yaw), math.sin(-o.yaw)
+    d = np.atleast_2d(p)[:, :2] - np.asarray(o.centre[:2])
+    return np.stack([d[:, 0] * c - d[:, 1] * s, d[:, 0] * s + d[:, 1] * c], axis=1)
+
+
+def _corners(o: Obj) -> np.ndarray:
+    c, s = math.cos(o.yaw), math.sin(o.yaw)
+    hx, hy = o.size[0] / 2, o.size[1] / 2
+    pts = np.array([[hx, hy], [-hx, hy], [-hx, -hy], [hx, -hy]])
+    R = np.array([[c, -s], [s, c]])
+    return pts @ R.T + np.asarray(o.centre[:2])
+
+
+def inside_share(inner: Obj, outer: Obj) -> float:
+    """How much of ``inner``'s footprint (its corners and middle) is inside
+    ``outer``'s."""
+    pts = np.vstack([_corners(inner), [inner.centre[:2]]])
+    loc = _local(outer, pts)
+    ok = (np.abs(loc[:, 0]) <= outer.size[0] / 2 + 0.005) & (
+        np.abs(loc[:, 1]) <= outer.size[1] / 2 + 0.005
+    )
+    return float(ok.mean())
+
+
+def _perimeter(o: Obj, n: int = 12) -> np.ndarray:
+    c = _corners(o)
+    out = []
+    for k in range(4):
+        a, b = c[k], c[(k + 1) % 4]
+        for f in np.linspace(0.0, 1.0, n, endpoint=False):
+            out.append(a + (b - a) * f)
+    return np.asarray(out)
+
+
+def footprint_gap(a: Obj, b: Obj) -> float:
+    """How far apart two footprints are (m); 0 when they overlap."""
+    if inside_share(a, b) > 0 or inside_share(b, a) > 0:
+        return 0.0
+    pa, pb = _perimeter(a), _perimeter(b)
+    return float(np.min(np.linalg.norm(pa[:, None] - pb[None], axis=2)))

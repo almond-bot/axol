@@ -1,18 +1,24 @@
 """
-axol realsim.build / realsim.check / realsim.info / realsim.edit / realsim.truth
+axol realsim.agent / realsim.make / realsim.check / realsim.info / realsim.truth
 
-Turn a scan of a work area into a simulator twin, and check it. A scan is
-taken by the chat agent's ``scan_scene`` tool (the arms move), on the robot or
-in the simulator; these commands move nothing.
+Turn a scan of a work area into a simulator twin that looks and behaves like
+the real place. A scan is taken by the chat agent's ``scan_scene`` tool (the
+arms move), on the robot or in the simulator; these commands move nothing.
 
-    axol realsim.build SCAN [--twin NAME]   build, check and save a twin
-    axol realsim.check TWIN                 check a saved twin against its scan
-    axol realsim.info TWIN                  its planes, objects and last check
-    axol realsim.edit TWIN EDITS            apply edits (JSON list), check again
-    axol realsim.truth TWIN SCENE [--seed]  compare with a simlab scene's truth
+    axol realsim.agent SCAN [--twin NAME]   the chat agent makes the twin: it
+                                            separates and names the items,
+                                            infers what no view saw, checks
+                                            and fixes it, and reports what is
+                                            measured and what it inferred
+    axol realsim.make SCAN [--twin NAME]    the plain build, no agent: fused,
+                                            textured and checked as scanned
+    axol realsim.check TWIN                 export and check a twin again
+    axol realsim.info TWIN                  its segments, measured and inferred
+    axol realsim.truth TWIN SCENE [--seed]  a twin against a simlab scene's truth
 
-Scans and twins are kept under ~/.almond/realsim (AXOL_REALSIM_DIR moves
-them). A twin loads in the simulator as the scene ``twin``:
+The agent uses the model and API key the Teleop page's chat is set to.
+Scans and twins are kept under ~/.almond/realsim (AXOL_REALSIM_DIR moves them).
+Building a twin needs the realsim extra. A twin loads in the simulator:
 
     python -m almond_axol.simlab start twin --set twin=NAME
 """
@@ -25,46 +31,43 @@ from typing import Any
 
 
 def _print(out: Any) -> None:
-    print(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1, default=str))
 
 
-def _build(a: argparse.Namespace) -> None:
+def _agent(a: argparse.Namespace) -> None:
     from ..realsim import pipeline  # noqa: PLC0415
 
-    _print(pipeline.build(a.scan, twin=a.twin))
+    _print(pipeline.agent(a.scan, a.twin))
+
+
+def _make(a: argparse.Namespace) -> None:
+    from ..realsim import pipeline  # noqa: PLC0415
+
+    _print(pipeline.make(a.scan, a.twin))
 
 
 def _check(a: argparse.Namespace) -> None:
-    from ..realsim import pipeline  # noqa: PLC0415
-    from ..realsim.model import Twin  # noqa: PLC0415
+    from ..realsim import build  # noqa: PLC0415
+    from ..realsim.twin import Work  # noqa: PLC0415
 
-    twin = Twin.load(pipeline.twin_folder(a.twin) / "twin.json")
-    _print(pipeline.check_saved(twin))
+    work = Work.load(a.twin)
+    build.export(work)
+    _print(build.check(work, save_views=(0,)))
 
 
 def _info(a: argparse.Namespace) -> None:
-    from ..realsim import pipeline  # noqa: PLC0415
+    from ..realsim.twin import Work  # noqa: PLC0415
 
-    _print(pipeline.info(a.twin))
-
-
-def _edit(a: argparse.Namespace) -> None:
-    from ..realsim import pipeline  # noqa: PLC0415
-
-    edits = json.loads(a.edits)
-    if isinstance(edits, dict):
-        edits = [edits]
-    _print(pipeline.edit(a.twin, edits))
+    _print(Work.load(a.twin).summary())
 
 
 def _truth(a: argparse.Namespace) -> None:
-    from ..realsim import pipeline, validate  # noqa: PLC0415
-    from ..realsim.model import Capture, Twin  # noqa: PLC0415
+    from ..realsim import truth  # noqa: PLC0415
+    from ..realsim.twin import Work  # noqa: PLC0415
 
-    twin = Twin.load(pipeline.twin_folder(a.twin) / "twin.json")
-    capture = Capture.load(pipeline.capture_folder(twin.capture or a.twin))
-    truth = validate.scene_truth(a.scene, a.seed)
-    _print(validate.against_truth(twin, truth, capture.T_scene_base))
+    work = Work.load(a.twin)
+    surfaces = truth.scene_surfaces(a.scene, a.seed)
+    _print(truth.compare(work, surfaces, work.capture.T_scene_base))
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -78,23 +81,27 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         p.set_defaults(func=func)
         return p
 
+    for name, help_, func in (
+        (
+            "realsim.agent",
+            "Have the chat agent make a simulator twin of a scan. Nothing moves.",
+            _agent,
+        ),
+        (
+            "realsim.make",
+            "Build a simulator twin of a scan without the agent. Nothing moves.",
+            _make,
+        ),
+    ):
+        p = cmd(name, help_, func)
+        p.add_argument("scan", help="The scan's name (scan_scene) or its folder.")
+        p.add_argument("--twin", default=None, help="A name for the twin.")
     p = cmd(
-        "realsim.build",
-        "Build a simulator twin from a scan and check it. Nothing moves.",
-        _build,
+        "realsim.check", "Export a twin and check it against its scan again.", _check
     )
-    p.add_argument("scan", help="The scan's name (scan_scene) or its folder.")
-    p.add_argument(
-        "--twin", default=None, help="A name for the twin. Default: the scan's."
-    )
-    p = cmd("realsim.check", "Check a twin against its scan.", _check)
     p.add_argument("twin")
-    p = cmd("realsim.info", "Show a twin's planes, objects and last check.", _info)
+    p = cmd("realsim.info", "Show a twin's segments, measured and inferred.", _info)
     p.add_argument("twin")
-    p = cmd("realsim.edit", "Edit a twin's objects and check it again.", _edit)
-    p.add_argument("twin")
-    p.add_argument("edits", help='A JSON list of edits, such as \'[{"op": "rename", '
-                   '"object": "object 2", "to": "yellow bin"}]\'.')  # fmt: skip
     p = cmd(
         "realsim.truth",
         "Compare a twin with where a simulator scene put things.",
