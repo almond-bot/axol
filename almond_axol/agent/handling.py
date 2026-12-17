@@ -135,12 +135,13 @@ the room over, beside and under the object, so you plan with numbers. hook_edge 
 puts fingertips behind a wall or lip (it picks a level or a top-down entry from \
 the room); drag slides it toward you until it stands out past the edge \
 (overhang_cm); unhook; pinch_edge takes the edge that now stands out; drag again \
-with the jaws to bring its middle to the edge; support_under puts the other \
-gripper flat under it; move_both lifts it (dz_cm 2); carry_out backs the base \
+with the jaws until its middle stands at least 5 cm past the edge \
+(overhang_cm = half its depth + 5), so the other gripper fits under its middle \
+clear of the shelf; support_under puts the other gripper flat under it; move_both lifts it (dz_cm 2); carry_out backs the base \
 away. take_from_shelf runs that chain for a box on a shelf in one call.
 - Another chain: a tray or a printer plate far back on a desk: hook_edge its \
 near lip from above, drag it toward you until it overhangs the desk's edge by \
-half its depth less 2 cm, unhook, pinch_edge the lip, support_under from the \
+half its depth + 5 cm, unhook, pinch_edge the lip, support_under from the \
 side, move_both up, carry_out.
 - Sizes are the object's own: depth_cm is its size front to back, not how far \
 to pull it. Leave depth_cm out when its back is hidden.
@@ -249,6 +250,21 @@ def _nearer(session: Any, arm: str, quaternion: list[float]) -> list[float]:
     return quaternion
 
 
+# A move that may touch keeps only this much (m) from what the cameras see:
+# the contact guard stops it at a real touch, and the full margin refuses
+# going in under a held box past the edge it stands on.
+TOUCH_MARGIN_M = 0.01
+
+
+def _touch_scene(scene: Any, touch: bool) -> Any:
+    """``scene`` with :data:`TOUCH_MARGIN_M` for a move that may touch."""
+    if not touch or scene is None or not hasattr(scene, "with_margin"):
+        return scene
+    if float(scene.margin) <= TOUCH_MARGIN_M:
+        return scene
+    return scene.with_margin(TOUCH_MARGIN_M, getattr(scene, "target_m", None))
+
+
 def _play(
     tools: RobotTools,
     rows: list[np.ndarray],
@@ -267,7 +283,10 @@ def _play(
     play = getattr(session, "play_joints", None)
     if play is None:
         raise AgentError("This robot can't move its arms along a line.")
-    scene = bh._without(tools._obstacles(), region, 0.0)  # noqa: SLF001
+    scene = _touch_scene(
+        bh._without(tools._obstacles(), region, 0.0),
+        touch,  # noqa: SLF001
+    )
     way = [np.stack([np.r_[r[:7], r[7:14]] for r in rows])]
     try:
         move = play("both", way, speeds=speed, touch=touch, obstacles=scene)
@@ -1026,7 +1045,10 @@ def support_under(
     try:
         _play(tools, rows, bh.PRESS_RAD_S, region, touch=True)
     except AgentError as exc:
-        raise AgentError(f"{exc} (Going in under it.)") from None
+        raise AgentError(
+            f"{exc} (Going in under it. If its middle isn't at least 5 cm past "
+            "the edge it stands on, drag it further out first.)"
+        ) from None
     _line(tools, (arm,), np.array([0.0, 0.0, thing.bottom - below + PRESS_M]),
           bh.PRESS_RAD_S, region, touch=True)  # fmt: skip
     pressed = _short(session, arm, np.array([0.0, 0.0, 1.0]))
