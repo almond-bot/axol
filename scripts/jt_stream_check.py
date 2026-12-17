@@ -1,10 +1,11 @@
 """Stream a CSV through motion_control and Joint Tracker over a noisy link and time it.
 
-Each CSV row is resampled to ``--input-hz`` and delivered one point at a time,
-the way a teleop link delivers targets. The link adds a half-normal delay per
-point (``--jitter-ms``), drops points at random (``--drop-rate``) and goes
-silent for ``--stall-ms`` every ``--stall-every-s`` seconds. Delays never
-reorder points.
+Each CSV row is resampled to ``--input-hz`` (120 Hz by default) and delivered one
+point at a time, the way a teleop link delivers targets, to Joint Tracker at
+``--jt-hz`` (30 Hz by default). The link can add a half-normal delay per point
+(``--jitter-ms``), drop points at random (``--drop-rate``) and go silent for
+``--stall-ms`` every ``--stall-every-s`` seconds. All three are off by default.
+Delays never reorder points.
 
 Without ``--skip-motion`` the run is:
 
@@ -17,8 +18,9 @@ Without ``--skip-motion`` the run is:
    ``AxolArm.motion_control``, ``JointTrackerShaper`` and out to the robot.
 5. Return to rest, whatever happened, then disable.
 
-With ``--compare-baseline``, step 4 first runs a baseline pass with Joint
-Tracker paused: the same noisy stream, with the same seed, goes through
+By default (``--compare-baseline``; ``--no-compare-baseline`` turns it off),
+step 4 first runs a baseline pass with Joint Tracker paused: the same stream,
+with the same noise seed, goes through
 ``motion_control`` straight to the robot. The arms then move back to the first
 point, Joint Tracker resumes (its models stay loaded), and the Joint Tracker
 pass runs. The report adds the baseline's send spacing, latency and per-joint
@@ -26,6 +28,7 @@ error, and a per-joint error comparison of the two passes.
 
 With ``--skip-motion`` nothing connects to the robot: the same noisy stream
 drives one ``JointTrackerShaper`` per arm, whose send only records each point.
+There is no baseline pass without the robot.
 
 Only the CSV streams are measured, not the moves to the start and back to rest.
 Per arm, the report gives:
@@ -75,7 +78,6 @@ from typing import Any
 import numpy as np
 
 from almond_axol.constants import ARM_JOINTS
-from almond_axol.robot.config import ArmConfig
 
 SIDES = ("left", "right")
 ARM_WIDTH = len(ARM_JOINTS) + 1  # seven arm joints, then the gripper
@@ -700,19 +702,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--left-model-dir", help="left arm Joint Tracker model folder")
     p.add_argument("--right-model-dir", help="right arm Joint Tracker model folder")
-    p.add_argument("--jt-hz", type=float, default=ArmConfig().joint_tracker_hz)
+    p.add_argument("--jt-hz", type=float, default=30.0, help="Joint Tracker rate")
     p.add_argument("--input-hz", type=float, default=120.0, help="nominal link rate")
-    p.add_argument("--jitter-ms", type=float, default=2.0, help="delay std per point")
-    p.add_argument("--drop-rate", type=float, default=0.02, help="fraction dropped")
+    p.add_argument("--jitter-ms", type=float, default=0.0, help="delay std per point")
+    p.add_argument("--drop-rate", type=float, default=0.0, help="fraction dropped")
     p.add_argument(
-        "--stall-every-s", type=float, default=3.0, help="0 turns stalls off"
+        "--stall-every-s", type=float, default=0.0, help="0 turns stalls off"
     )
     p.add_argument("--stall-ms", type=float, default=150.0, help="length of each stall")
     p.add_argument("--seed", type=int, default=0, help="seed for the link noise")
     p.add_argument("--skip-motion", action="store_true", help="never touch the robot")
     p.add_argument(
         "--compare-baseline",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="on the robot, run the stream without Joint Tracker first, then with it",
     )
     p.add_argument("--viser-port", type=int, default=8012)
@@ -733,13 +736,11 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"--{name.replace('_', '-')} must be above zero")
     if not 0.0 <= args.drop_rate < 1.0 or args.jitter_ms < 0.0:
         raise SystemExit("--drop-rate must be in [0, 1) and --jitter-ms at least 0")
-    if args.compare_baseline and args.skip_motion:
-        raise SystemExit("--compare-baseline needs the robot; drop --skip-motion.")
     points = load_csv(args.csv, args.input_hz)
     traces = {side: ArmTrace(side) for side in SIDES}
     baseline_traces = (
         {side: ArmTrace(side, baseline=True) for side in SIDES}
-        if args.compare_baseline
+        if args.compare_baseline and not args.skip_motion
         else None
     )
     logging.basicConfig(level=logging.INFO)
