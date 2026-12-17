@@ -1064,8 +1064,8 @@ class CollectDataConfig:
     # recorded too. The take is not trimmed: it keeps the frames up to the
     # discard. Automatic rejections (empty take, capture failure, contact, a
     # stop mid-take) still leave nothing behind. LeRobot datasets have no
-    # outcome field and always delete discards. A per-run switch on the
-    # panel's Collect data card.
+    # outcome field and always delete discards. Set robot-wide by the
+    # panel's Recording setting (recording.save_discards_as_failure).
     save_discards_as_failure: bool = False
     """Save each take you discard as an MCAP episode marked as a failure."""
     episode_metadata: str = ""
@@ -1921,8 +1921,8 @@ def _run_session(
     from ..recording.mcap.rings import pack_tick
 
     # Discards kept as ``outcome: failure`` episodes need MCAP's outcome
-    # field (see CollectDataConfig.save_discards_as_failure). The panel hides
-    # the switch for LeRobot runs; a CLI run gets told it does nothing.
+    # field (see CollectDataConfig.save_discards_as_failure). The switch is a
+    # robot-wide setting, so a LeRobot run can have it on: say it does nothing.
     keep_discards = mcap_mode and bool(getattr(cfg, "save_discards_as_failure", False))
     if getattr(cfg, "save_discards_as_failure", False) and not mcap_mode:
         _logger.warning(

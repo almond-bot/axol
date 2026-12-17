@@ -1917,27 +1917,38 @@ class CollectDataSetupTest(unittest.TestCase):
             CollectDataConfig(repo_id="a/b", task="t").mcap_keyframe_interval, 1
         )
 
-    def test_save_discarded_takes_is_an_off_by_default_run_switch(self) -> None:
+    def test_save_discarded_takes_is_an_off_by_default_robot_setting(self) -> None:
         from almond_axol.cli.collect_data import CollectDataConfig
-        from almond_axol.serve.commands import COMMANDS
-        from almond_axol.serve.introspect import build_schema
+        from almond_axol.serve.commands import COMMANDS, build_argv
+        from almond_axol.serve.settings import SettingsStore, settings_schema
 
-        self.assertIn(
+        # A robot-wide Recording setting, not a field of the Collect data form.
+        self.assertNotIn(
             "save_discards_as_failure", COMMANDS["collect-data"].per_run_fields
         )
-        schema = build_schema(CollectDataConfig)
-        (node,) = [n for n in schema.nodes if n["key"] == "save_discards_as_failure"]
-        self.assertEqual(node["label"], "Save discarded takes")
-        self.assertEqual(node["type"], "boolean")
-        self.assertIs(node["default"], False)
-        self.assertEqual(
-            node["help"],
-            "Save each take you discard as an MCAP episode marked as a failure.",
-        )
-        self.assertEqual(
-            schema.emit["save_discards_as_failure"]["flag"],
-            "--save_discards_as_failure",
-        )
+        (entry,) = [
+            setting
+            for category in settings_schema()
+            if category["key"] == "recording"
+            for setting in category["settings"]
+            if setting["key"] == "recording.save_discards_as_failure"
+        ]
+        self.assertEqual(entry["label"], "Save discarded takes")
+        self.assertEqual(entry["type"], "boolean")
+        self.assertIs(entry["default"], False)
+        self.assertIs(CollectDataConfig.save_discards_as_failure, False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = SettingsStore(Path(directory) / "settings.json")
+            self.assertNotIn(
+                "save_discards_as_failure", store.merged_args("collect-data", {})
+            )
+            store.update(values={"recording.save_discards_as_failure": True})
+            args = store.merged_args("collect-data", {})
+            self.assertIs(args["save_discards_as_failure"], True)
+            argv = build_argv("collect-data", {**args, "repo_id": "a/b", "task": "t"})
+            flag = argv.index("--save_discards_as_failure")
+            self.assertEqual(argv[flag + 1].lower(), "true")
 
 
 class StateListenerTest(unittest.TestCase):

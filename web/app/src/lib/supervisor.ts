@@ -2562,7 +2562,7 @@ export function applyPolicyTypeRules(fields: SchemaField[], custom: boolean): Sc
 export const RECORDING_FORMAT_SETTING = "recording.format"
 
 /** Collect data's per-run fields that only apply to MCAP episodes. */
-const MCAP_ONLY_RUN_FIELDS = new Set(["operator", "episode_metadata", "save_discards_as_failure"])
+const MCAP_ONLY_RUN_FIELDS = new Set(["operator", "episode_metadata"])
 
 /**
  * Whether this run records MCAP episodes: the run's own `format` arg, else the
