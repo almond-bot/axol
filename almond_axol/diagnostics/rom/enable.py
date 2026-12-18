@@ -77,7 +77,10 @@ restarts the camera service, streams every connected camera for the whole run
 (:mod:`almond_axol.diagnostics.zed.stream_check`), and prints a camera report
 when the test ends, however it ends. A GMSL cable pinched or pulled at a wrist
 stops the stream only at some poses, so the report tags each stop with the
-sweep that was running.
+sweep that was running. The first camera stop fails the test: the soak stops,
+the report prints, the arms return home and the process exits with an error.
+A run whose camera check failed always exits with an error, also when the
+operator stopped it, so the dashboard's run history never shows it as passed.
 
 Run via the CLI or directly:
     axol diag.arm-cycle
@@ -215,6 +218,13 @@ GRIP_WATCH_PERIOD = 0.1  # s — poll period of the watch
 GRIP_HOLD_SAMPLE_SECONDS = 1.0  # s — how long the hold torque is sampled
 
 
+class CameraStopped(RuntimeError):
+    """A camera stopped streaming during the soak (see the camera check)."""
+
+
+CAMERA_WATCH_PERIOD = 0.2  # s — poll period of the camera watch
+
+
 class GripLost(RuntimeError):
     """A clamped gripper stopped holding during the soak."""
 
@@ -309,6 +319,28 @@ async def watch_grips(robot: Axol | Mantis, watch: GripWatch) -> None:
         for side, torque in (await _gripper_torques(robot)).items():
             watch.update(side, torque, now)
         await asyncio.sleep(GRIP_WATCH_PERIOD)
+
+
+async def watch_cameras(cameras: "CameraStreamCheck") -> None:
+    """Poll the camera check until it fails (raises :class:`CameraStopped`)."""
+    while True:
+        failure = cameras.failure
+        if failure is not None:
+            raise CameraStopped(failure)
+        await asyncio.sleep(CAMERA_WATCH_PERIOD)
+
+
+async def watch_all(watches: list[Awaitable[None]]) -> None:
+    """Run several watches; the first error cancels the rest and is raised."""
+    tasks = [asyncio.ensure_future(w) for w in watches]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def run_watched(soak: Awaitable[T], watch: Awaitable[None] | None) -> T:
@@ -966,9 +998,12 @@ async def run_axol(
     """Run the ROM soak; with ``camera_check``, stream the cameras throughout.
 
     The camera report is printed on every way out: the soak finishing, a stop
-    (Ctrl-C, or the control panel's SIGINT), and any error. The normal and
-    interrupted paths report before returning home, so the panel's stop grace
-    period never cuts the report off.
+    (Ctrl-C, or the control panel's SIGINT), a camera stop, and any error. The
+    normal, interrupted and camera-stop paths report before returning home, so
+    the panel's stop grace period never cuts the report off.
+
+    Raises:
+        SystemExit: The camera check failed, however the run ended.
     """
     cameras = None
     if camera_check:
@@ -992,6 +1027,12 @@ async def run_axol(
     finally:
         if cameras is not None:
             await asyncio.to_thread(cameras.finish)
+    failure = cameras.failure if cameras is not None else None
+    if failure is not None:
+        raise SystemExit(
+            f"Test failed: {failure} Check the camera cables at the wrists, then "
+            "run the test again."
+        )
 
 
 async def _run_axol(
@@ -1255,11 +1296,13 @@ async def _run_axol(
                     await hold_pose(robot, left_q, right_q, CYCLE_PAUSE)
             return left_q, right_q, cycle
 
+        watches: list[Awaitable[None]] = []
+        if grip_watch is not None and grip_watch.watching:
+            watches.append(watch_grips(robot, grip_watch))
+        if cameras is not None and cameras.running:
+            watches.append(watch_cameras(cameras))
         left_q, right_q, cycle = await run_watched(
-            soak_cycles(),
-            watch_grips(robot, grip_watch)
-            if grip_watch is not None and grip_watch.watching
-            else None,
+            soak_cycles(), watch_all(watches) if watches else None
         )
 
         print(f"\n2-hour soak complete — {cycle} cycle(s) finished.")
@@ -1299,6 +1342,18 @@ async def _run_axol(
             f"\nRealtime core went limp ({exc}) — the arms are in gravity comp "
             "and will not track. Hand-guide them to rest; the run is over."
         )
+
+    except CameraStopped:
+        # The camera check already printed which camera stopped.
+        print("\nA camera stopped streaming. Stopping the test.")
+        await report_cameras()
+        if robot.limp is None:
+            if grasp:
+                print("Returning home, keeping the item gripped ...")
+            else:
+                print("Returning home ...")
+            await return_home(robot)
+            keep_enabled = grasp
 
     except GripLost as exc:
         grip_lost = exc
@@ -1399,7 +1454,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Don't stream the cameras during the test. By default the test "
         "restarts the camera service, streams every connected camera while "
-        "the arms move, and reports any camera that stops.",
+        "the arms move, and fails as soon as a camera stops.",
     )
 
 
