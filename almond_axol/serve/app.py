@@ -70,6 +70,7 @@ from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
 from .runner import OperationRunner, prove_motors_torque_free
 from .safety_link import SafetyLink
 from .settings import SettingsStore, advanced_schema, settings_schema
+from .state_log import StateRecorder
 from .telemetry import DiagnosticsRunStore, TelemetryHub
 from .update import SelfUpdater
 
@@ -1028,6 +1029,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     # work most of all while something is running.
     safety = SafetyLink()
     runner = OperationRunner(robot, settings=settings, jelly_link=jelly)
+    # Appends each change of the robot's operating state (an operation, idle,
+    # powered off, disconnected, ...) to ~/.almond/logs/states/<date>.jsonl.
+    # Its thread starts with the server, like the battery link's.
+    state_recorder = StateRecorder(robot, runner, manager)
     # Jelly's LiTime packs over Bluetooth. On a Jelly with nothing paired it
     # finds and pairs them by itself once the robot is idle; elsewhere it sends
     # nothing over the air until packs are paired. The find-packs test loads
@@ -3833,9 +3838,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     async def _start_battery_link() -> None:
         # Poll the paired packs and, on a Jelly, pair them by itself.
         battery.start()
+        state_recorder.start()
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        # First, so the last entry records the state the robot was really in
+        # and not the teardown below.
+        await asyncio.to_thread(state_recorder.shutdown)
         if can_discovery_task is not None and not can_discovery_task.done():
             try:
                 await asyncio.wait_for(

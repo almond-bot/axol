@@ -25,6 +25,14 @@ def _isolated_joint_zero_record(tmp_path, monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_state_log(tmp_path, monkeypatch) -> None:
+    """Keep apps started by tests from writing ~/.almond/logs/states."""
+    from almond_axol.serve import state_log
+
+    monkeypatch.setattr(state_log, "states_dir", lambda: tmp_path / "states")
+
+
+@pytest.fixture(autouse=True)
 def _no_live_safety_link(monkeypatch) -> None:
     """Keep apps built by tests off the real lift bus.
 
