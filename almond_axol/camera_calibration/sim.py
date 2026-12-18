@@ -10,6 +10,11 @@ ChArUco board lies on a table in front of it. Each recording:
    head camera, then moves each arm in turn through generated wrist camera
    poses around it, pausing at each. Recording A uses two board placements,
    B one, all different.
+3. **Wall phase** (``SimOptions.wall``). A wall stands on the far half of the
+   table, and the board hangs flat on it, a different spot in A and B. The
+   head camera finds it, then each arm moves its wrist camera through poses
+   that face it, reaching forward. The wall is in the scene only with the
+   wall step.
 
 The recordings are rendered through each camera's factory lens model and
 written by the MCAP recorder, then go through :mod:`.procedure` exactly as a
@@ -49,7 +54,7 @@ from .board import Board
 from .clearance import TableClearance
 from .file import VALID_DAYS
 from .optics import Lens
-from .poses import head_board_poses, route, wrist_poses
+from .poses import head_board_poses, route, upright_hint, wrist_poses
 
 _SIDES = ("left", "right")
 # Move and hold times (s).
@@ -58,6 +63,10 @@ _ARM_HOLD = 0.5
 _BOARD_MOVE = 0.6
 _BOARD_HOLD = 0.5
 _PLACE_MOVE = 1.5
+# The wall of the wall step: where its face meets root's x axis (m), and how
+# far it turns from square to the robot (degrees).
+_WALL_X = 0.80
+_WALL_YAW_DEG = 4.0
 
 
 @dataclass
@@ -84,6 +93,11 @@ class SimOptions:
     # Wrist poses per arm per placement.
     wrist_a: int = 11
     wrist_b: int = 16
+    # The wall step: a placement of the board on a wall in each recording,
+    # with these wrist poses per arm.
+    wall: bool = False
+    wall_a: int = 12
+    wall_b: int = 10
 
 
 def _lens(spec: Any) -> Lens:
@@ -210,6 +224,12 @@ class CalibrationSim:
             if p.name.startswith("table")
         ]
         self.props = [*table, self.prop]
+        # The wall of the wall step, as the board on it at its centre: its
+        # plane is what the arms keep clear of.
+        self.walls: list[np.ndarray] = []
+        if self.options.wall:
+            self.walls = [self.board_on_wall(0.0, self.table_z + 0.3)]
+            self.props.append(self._wall_prop())
         self.lenses = {src: _lens(spec) for src, spec in self.rig.lens.items()}
         self.head_in_root = self.tree.fk("root", "head_camera_left_optical", {})
         # The head camera's right eye in its left eye (CAD), for planning.
@@ -257,6 +277,48 @@ class CalibrationSim:
             [w / 2, h / 2, 0.0]
         )
         return out
+
+    def board_on_wall(
+        self, along: float, z: float, roll_deg: float = 0.0
+    ) -> np.ndarray:
+        """The board hanging flat on the wall, its printed side to the robot,
+        centred ``along`` (m) to the robot's left of where the wall meets
+        root's x axis, ``z`` (m) high in root, and turned ``roll_deg`` in the
+        wall's plane."""
+        yaw = math.radians(_WALL_YAW_DEG)
+        into = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+        left = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
+        down = np.array([0.0, 0.0, -1.0])
+        r = np.column_stack([-left, down, into])
+        a = math.radians(roll_deg)
+        k = np.array(
+            [[0.0, -into[2], into[1]], [into[2], 0.0, -into[0]], [-into[1], into[0], 0]]
+        )
+        roll = np.eye(3) + math.sin(a) * k + (1.0 - math.cos(a)) * (k @ k)
+        out = np.eye(4)
+        out[:3, :3] = roll @ r
+        w, h = self.board.size_m
+        centre = np.array([_WALL_X, 0.0, z]) + along * left
+        out[:3, 3] = centre - out[:3, :3] @ np.array([w / 2, h / 2, 0.0])
+        return out
+
+    def _wall_prop(self) -> Prop:
+        """The wall: a panel standing on the table behind the board's plane,
+        its face just behind the board."""
+        yaw = math.radians(_WALL_YAW_DEG)
+        into = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+        half = (0.01, 0.75, 0.30)
+        behind = self.prop.size[2] + 0.0005 + half[0]
+        pose = np.eye(4)
+        pose[:3, :3] = np.array(
+            [
+                [math.cos(yaw), -math.sin(yaw), 0.0],
+                [math.sin(yaw), math.cos(yaw), 0.0],
+                [0, 0, 1.0],
+            ]
+        )
+        pose[:3, 3] = np.array([_WALL_X, 0.0, TABLE_TOP + half[2]]) + behind * into
+        return Prop("wall", "box", half, (0.82, 0.81, 0.78, 1.0), pose)
 
     def _world(self, board_in_root: np.ndarray) -> np.ndarray:
         """The board prop's world pose for a board pose in root."""
@@ -333,10 +395,17 @@ class CalibrationSim:
     def plan(
         self,
         placements: Sequence[np.ndarray],
-        estimates: Sequence[np.ndarray],
+        estimates: Sequence[np.ndarray | None],
         head_poses: int,
         wrist_poses_each: int,
+        *,
+        walls: Sequence[np.ndarray] = (),
+        wall_estimates: Sequence[np.ndarray | None] = (),
+        wall_poses_each: int = 0,
     ) -> tuple[_Plan, np.ndarray]:
+        """A recording's moves: the head phase, a table phase per placement,
+        then a wall phase per board on the wall (``walls``, numbered after
+        the table placements)."""
         head = head_board_poses(
             self.lenses["overhead_left"],
             self.head_in_root,
@@ -354,11 +423,18 @@ class CalibrationSim:
         for pose in head:
             plan.move_board(pose, _BOARD_MOVE, _BOARD_HOLD)
         plan.phases.append(("head", begin, plan.t, 0, ""))
-        for number, (placement, estimate) in enumerate(
-            zip(placements, estimates, strict=True), start=1
-        ):
+        clear = TableClearance(self.kin, self.table_z, walls=self.walls)
+        stops = [
+            ("table", placement, estimate, wrist_poses_each)
+            for placement, estimate in zip(placements, estimates, strict=True)
+        ] + [
+            ("wall", placement, estimate, wall_poses_each)
+            for placement, estimate in zip(walls, wall_estimates, strict=True)
+        ]
+        for number, (kind, placement, estimate, count) in enumerate(stops, start=1):
             plan.move_board(placement, _PLACE_MOVE, 0.5)
             aim = estimate if estimate is not None else placement
+            on_wall = kind == "wall"
             for side in _SIDES:
                 found = wrist_poses(
                     self.kin,
@@ -370,11 +446,13 @@ class CalibrationSim:
                     camera_in_gripper=self.camera_in_gripper[side],
                     table_z=self.table_z,
                     seed=dict(zip(self.kin.joints[side], READY[side], strict=True)),
-                    count=wrist_poses_each,
+                    count=count,
                     rng=self.rng,
+                    clearance=clear if self.walls else None,
+                    x_hint=upright_hint(aim) if on_wall else None,
                 )
                 self.progress(
-                    f"placement {number}, {side} arm: {len(found)} wrist poses"
+                    f"placement {number} ({kind}), {side} arm: {len(found)} wrist poses"
                 )
                 begin = plan.t
                 for pose in found:
@@ -383,7 +461,7 @@ class CalibrationSim:
                         side,
                         plan.arm_now[side],
                         target,
-                        clearance=TableClearance(self.kin, self.table_z),
+                        clearance=clear,
                         via=self.tuck[side],
                     )
                     if steps is None:
@@ -392,7 +470,7 @@ class CalibrationSim:
                         plan.move_arm(side, step, hold=0.0)
                     plan.move_arm(side, steps[-1])
                 plan.move_arm(side, self.tuck[side], hold=0.2)
-                plan.phases.append(("table", begin, plan.t, number, side))
+                plan.phases.append((kind, begin, plan.t, number, side))
         return plan, start
 
     def record(self, label: str, plan: _Plan, start_board: np.ndarray) -> Path:
@@ -505,11 +583,32 @@ def run_session(
         sim.board_on_table(0.54, -0.07, -14.0),
     ]
     places_b = [sim.board_on_table(0.57, 0.0, 3.0)]
+    # The wall step: the board on the wall, a different spot in A and B.
+    walls_a = [sim.board_on_wall(0.06, sim.table_z + 0.155)] if o.wall else []
+    walls_b = [sim.board_on_wall(-0.07, sim.table_z + 0.165, 6.0)] if o.wall else []
     progress("Finding the board with the head camera")
-    estimates = sim.locate([*places_a, *places_b])
-    plan_a, start_a = sim.plan(places_a, estimates[:2], o.head_a, o.wrist_a)
+    estimates = sim.locate([*places_a, *places_b, *walls_a, *walls_b])
+    found_a, found_b = estimates[:2], estimates[2:3]
+    found_walls = estimates[3:]
+    plan_a, start_a = sim.plan(
+        places_a,
+        found_a,
+        o.head_a,
+        o.wrist_a,
+        walls=walls_a,
+        wall_estimates=found_walls[: len(walls_a)],
+        wall_poses_each=o.wall_a,
+    )
     path_a = sim.record("A", plan_a, start_a)
-    plan_b, start_b = sim.plan(places_b, estimates[2:], o.head_b, o.wrist_b)
+    plan_b, start_b = sim.plan(
+        places_b,
+        found_b,
+        o.head_b,
+        o.wrist_b,
+        walls=walls_b,
+        wall_estimates=found_walls[len(walls_a) :],
+        wall_poses_each=o.wall_b,
+    )
     path_b = sim.record("B", plan_b, start_b)
     arm_joints = {side: sim.kin.joints[side] for side in _SIDES}
     return run(

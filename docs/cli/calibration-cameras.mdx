@@ -24,6 +24,7 @@ The cameras, image mode and encoder come from Collect data's settings, and the a
 | `--sim` | `false` | Run the two-recording calibration procedure on the sim's robot. See [Try the procedure in the sim](/operations/camera-calibration#try-the-procedure-in-the-sim). |
 | `--sim_workers` | `4` | With `--sim`: processes that render video. |
 | `--hand_guided` | `false` | A quick session where you move the arms by hand, without the two recordings or an evidence package. |
+| `--wall` | `false` | Add the wall step to each recording: the board taped flat on a wall in front of the robot, for arms that work reaching forward. With `--sim`, the sim's robot does it too. See [The wall step](/operations/camera-calibration#the-wall-step). |
 | `--recordings DIR` | | Check a run's two saved recordings again, without the robot. Give the same board settings as the run. |
 | `--packages DIR` | `~/.almond/camera_calibration` | Folder for the evidence packages. |
 | `--checks.<name>` | | The procedure's limits, such as `--checks.median_px 0.5`. |

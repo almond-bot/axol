@@ -8,10 +8,11 @@ factory); the fit finds where each camera sits on the robot.
 On Recording B, every corner's error is the distance (native image pixels)
 between where it was found and where the locked values put it:
 
-- a view of the board lying on the table: the board's place on the table is
-  found from B's wrist views with A's camera mounts held fixed, then every
-  camera's view of it is predicted through the robot's joints and A's
-  mounts (the head's right eye through the factory stereo transform);
+- a view of the board lying on the table (or taped on the wall, with the
+  wall step): the board's place is found from B's wrist views with A's
+  camera mounts held fixed, then every camera's view of it is predicted
+  through the robot's joints and A's mounts (the head's right eye through
+  the factory stereo transform);
 - a view of the board held in front of the head: the board's pose is found
   from that one image with the factory lens, so the error tests the lens.
 
@@ -44,7 +45,7 @@ import numpy as np
 from .board import Board
 from .optics import Lens
 from .poses import Coverage, distinct, in_edge, tilted_views
-from .recording import Frame, Recording
+from .recording import PLACED, Frame, Recording
 
 # The cameras on the arms: their views are predicted through the joints.
 WRIST_CAMERAS = ("left_wrist", "right_wrist")
@@ -253,8 +254,9 @@ def placements(
     board: Board,
     cameras: Iterable[str] = ("left_wrist", "right_wrist"),
 ) -> dict[int, np.ndarray]:
-    """Each table placement's board pose in root, from ``cameras``' views
-    with the locked values (refined by least squares over all their corners).
+    """Each placement's board pose in root (on the table or the wall), from
+    ``cameras``' views with the locked values (refined by least squares over
+    all their corners).
 
     The default, the wrist views, places the board through the arms. The
     head's two eyes place it with no arm involved.
@@ -267,7 +269,7 @@ def placements(
     groups: dict[int, list[Frame]] = {}
     for key in cameras:
         for frame in recording.frames.get(key, []):
-            if frame.phase == "table":
+            if frame.phase in PLACED:
                 groups.setdefault(frame.placement, []).append(frame)
     for placement, seen in groups.items():
         # A view whose camera pose isn't finite (a joint reading missing)
@@ -317,7 +319,8 @@ def camera_errors(
     """Per camera: corner errors on this recording with the locked values,
     over all its views and, under ``by_phase``, over each kind of view
     (``table``: the board on the table; ``head``: the board held in front of
-    the head)."""
+    the head; ``wall``: the board on the wall, only when there are such
+    views)."""
     out: dict[str, dict[str, Any]] = {}
     for key, frames in recording.frames.items():
         lens = recording.lenses.get(key)
@@ -325,12 +328,12 @@ def camera_errors(
             continue
         errors: list[np.ndarray] = []
         edge: list[np.ndarray] = []
-        kinds = {"table": 0, "head": 0}
-        phase_errors: dict[str, list[np.ndarray]] = {"table": [], "head": []}
-        phase_edge: dict[str, list[np.ndarray]] = {"table": [], "head": []}
+        kinds = {"table": 0, "head": 0, "wall": 0}
+        phase_errors: dict[str, list[np.ndarray]] = {k: [] for k in kinds}
+        phase_edge: dict[str, list[np.ndarray]] = {k: [] for k in kinds}
         for frame in frames:
             pts = board.points[frame.detection.ids]
-            if frame.phase == "table":
+            if frame.phase in PLACED:
                 place = places.get(frame.placement)
                 if place is None:
                     continue
@@ -350,12 +353,16 @@ def camera_errors(
         stats = _error_stats(errors, edge)
         stats["table_views"] = kinds["table"]
         stats["head_views"] = kinds["head"]
+        # A recording without the wall step reads as it always has.
+        shown = ("head", "table", "wall") if kinds["wall"] else ("head", "table")
+        if kinds["wall"]:
+            stats["wall_views"] = kinds["wall"]
         stats["by_phase"] = {
             phase: {
                 **_error_stats(phase_errors[phase], phase_edge[phase]),
                 "views": kinds[phase],
             }
-            for phase in ("head", "table")
+            for phase in shown
         }
         out[key] = stats
     return out
@@ -708,17 +715,18 @@ def judge(
             else bool(judged.get("edge_corners")) and edge <= L.edge_p95_px,
         )
         out.add("reprojection RMS", key, f"{rms:.3f} px", "report", None)
-        table = phases.get("table", {})
-        if held_only and table.get("views"):
-            out.add(
-                "reprojection on the table, through the arms",
-                key,
-                f"median {_num(table.get('median_px')):.3f} px, "
-                f"p95 {_num(table.get('p95_px')):.3f} px "
-                f"({table['views']} views)",
-                "report",
-                None,
-            )
+        for phase, where in (("table", "on the table"), ("wall", "on the wall")):
+            placed = phases.get(phase, {})
+            if held_only and placed.get("views"):
+                out.add(
+                    f"reprojection {where}, through the arms",
+                    key,
+                    f"median {_num(placed.get('median_px')):.3f} px, "
+                    f"p95 {_num(placed.get('p95_px')):.3f} px "
+                    f"({placed['views']} views)",
+                    "report",
+                    None,
+                )
         da, db = int(a.get("distinct_poses", 0)), int(b.get("distinct_poses", 0))
         out.add(
             "distinct poses A / B",
@@ -1100,14 +1108,17 @@ def arm_accuracy(
     """Each arm's tool point from its joints against where it is measured,
     on Recording B with A's values held fixed.
 
-    The head camera's two eyes place the board on the table, with no arm
-    involved (:func:`placements`). Each wrist view's board pose, fitted with
-    the factory lens alone (:func:`view_pose`), then gives where the wrist
-    camera is, and the camera's fitted mount carries that to the tool point.
-    The joints give the other tool pose: the readings plus the joint offsets,
-    through the URDF. ``tools`` is ``{side: (frame name, tool point in
-    <side>_w2)}``. Returns the per-arm checks and the block saved with the
-    calibration (:func:`arm_accuracy_report`).
+    The head camera's two eyes place the board on the table, and on the wall
+    when the recording has the wall step and the head camera sees it there,
+    with no arm involved (:func:`placements`). Each wrist view's board pose,
+    fitted with the factory lens alone (:func:`view_pose`), then gives where
+    the wrist camera is, and the camera's fitted mount carries that to the
+    tool point. The joints give the other tool pose: the readings plus the
+    joint offsets, through the URDF. ``tools`` is ``{side: (frame name, tool
+    point in <side>_w2)}``. Every view counts toward the judged numbers; the
+    views of the board on the wall (the arm reaching forward) are also given
+    on their own, as ``wall``. Returns the per-arm checks and the block saved
+    with the calibration (:func:`arm_accuracy_report`).
     """
     places = placements(rig, recording, board, cameras=("head_left", "head_right"))
     stats: dict[str, dict[str, Any]] = {}
@@ -1121,9 +1132,11 @@ def arm_accuracy(
         in_camera = np.linalg.inv(mount) @ tool
         mm: list[float] = []
         deg: list[float] = []
+        wall_mm: list[float] = []
+        wall_deg: list[float] = []
         for frame in recording.frames.get(key, []):
             place = places.get(frame.placement)
-            if frame.phase != "table" or place is None:
+            if frame.phase not in PLACED or place is None:
                 continue
             seen = view_pose(
                 lens, board.points[frame.detection.ids], frame.detection.pixels
@@ -1135,7 +1148,12 @@ def arm_accuracy(
             d_mm, d_deg = change(predicted, measured)
             mm.append(d_mm)
             deg.append(d_deg)
+            if frame.phase == "wall":
+                wall_mm.append(d_mm)
+                wall_deg.append(d_deg)
         stats[side] = arm_stats(point, mm, deg)
+        if wall_mm:
+            stats[side]["wall"] = arm_stats(point, wall_mm, wall_deg)
     return arm_accuracy_report(limits, stats)
 
 
@@ -1214,12 +1232,28 @@ def arm_accuracy_report(
             ),
         ]
         checks += own
+        wall = s.get("wall")
+        if wall:
+            checks.append(
+                Check(
+                    "arm accuracy on the wall: translation RMSE",
+                    f"{side} arm",
+                    f"{float(wall['translation_rmse_mm']):.2f} mm, "
+                    f"{float(wall['rotation_rmse_deg']):.3f} deg over "
+                    f"{int(wall['sample_count'])} views",
+                    "report",
+                    None,
+                )
+            )
         results[side] = {
             "coordinate_frame": "root",
             "measurement_point": s["measurement_point"],
             "reference": (
                 "The calibration board on the table, placed by the head camera's "
                 "two eyes and seen by the wrist camera."
+                if not wall
+                else "The calibration board on the table and on the wall, placed "
+                "by the head camera's two eyes and seen by the wrist camera."
             ),
             "sample_count": n,
             "translation_rmse_mm": _finite(t_rmse, 3),
@@ -1229,6 +1263,15 @@ def arm_accuracy_report(
             "rotation_max_deg": _finite(s.get("rotation_max_deg"), 3),
             "result": _result(own),
         }
+        if wall:
+            # The views of the board on the wall alone: the arm reaching
+            # forward. Reported, not judged.
+            results[side]["wall"] = {
+                "sample_count": int(wall["sample_count"]),
+                "translation_rmse_mm": _finite(wall["translation_rmse_mm"], 3),
+                "rotation_rmse_deg": _finite(wall["rotation_rmse_deg"], 3),
+                "translation_max_mm": _finite(wall.get("translation_max_mm"), 3),
+            }
     block: dict[str, Any] = {
         # No arm measured: a set limit fails; with none there is no result.
         "result": _result(checks)
@@ -1408,7 +1451,7 @@ def level_and_reach(
         return [
             (f, f.up)
             for f in recording.frames.get(key, [])
-            if f.phase == "table" and f.up is not None
+            if f.phase in PLACED and f.up is not None
         ]
 
     head = rig.mounts.get("head")

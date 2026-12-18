@@ -5,7 +5,9 @@ camera through generated poses around it: near and far, straight down and
 tilted from every side, turned about the lens, and aimed so the board lands
 in every part of the image. Each pose is checked with the arm's inverse
 kinematics (reachable, away from joint limits, every link above the table)
-before it is used.
+before it is used. The same poses look at a board taped on a wall: the
+camera then faces the wall, with the arm reaching forward, and keeps the
+image upright (:func:`upright_hint`) give or take the turn about the lens.
 
 Head camera. The board moves in front of the head (by hand, or the sim's
 stand-in for a hand) through poses that put it in every part of the image,
@@ -58,6 +60,32 @@ def look_at(
     out[:3, 0], out[:3, 1], out[:3, 2] = x, y, z
     out[:3, 3] = position
     return out
+
+
+def upright_deg(board_in_root: np.ndarray) -> float:
+    """How far (degrees) the board's face is from upright: about 0 for a
+    board on a wall, 90 for one lying flat on the table."""
+    face = np.asarray(board_in_root, float)[:3, 2]
+    return math.degrees(math.asin(min(1.0, abs(float(face[2])))))
+
+
+def upright_hint(board_in_root: np.ndarray) -> np.ndarray:
+    """The image's +x (its right) for a camera that faces an upright board
+    with its image upright: level, square to the board's face. For a board
+    lying flat, the board's own +x."""
+    into = np.asarray(board_in_root, float)[:3, 2]
+    right = np.cross([0.0, 0.0, -1.0], into)
+    norm = float(np.linalg.norm(right))
+    if norm < 0.3:
+        return np.asarray(board_in_root, float)[:3, 0].copy()
+    return right / norm
+
+
+def board_corners(board_in_root: np.ndarray, size: tuple[float, float]) -> np.ndarray:
+    """The board's four outer corners in root (4 x 3)."""
+    w, h = size
+    local = np.array([[0, 0, 0, 1], [w, 0, 0, 1], [0, h, 0, 1], [w, h, 0, 1]], float)
+    return (local @ np.asarray(board_in_root, float).T)[:, :3]
 
 
 def tilt(camera_in_board: np.ndarray) -> tuple[float, float, float]:
@@ -308,6 +336,7 @@ def wrist_poses(
     clearance: object | None = None,
     limit_pad: float = 0.08,
     max_shoulder_2: float = MAX_SHOULDER_2_RAD,
+    x_hint: np.ndarray | None = None,
 ) -> list[WristPose]:
     """``count`` reachable, varied wrist camera poses around the board.
 
@@ -331,10 +360,14 @@ def wrist_poses(
 
     ``max_shoulder_2``: the largest shoulder 2 angle (rad, either sign) a
     pose may use; see :data:`MAX_SHOULDER_2_RAD`.
+
+    ``x_hint``: the image's +x (in root) before each pose's turn about the
+    lens; the board's +x by default. For a board on a wall,
+    :func:`upright_hint` keeps the image upright.
     """
     covered = set(covered)
     width, height = board_size
-    board_x = board_in_root[:3, 0]
+    board_x = board_in_root[:3, 0] if x_hint is None else np.asarray(x_hint, float)
     square = float(np.min(np.linalg.norm(points[1:] - points[0], axis=1)))
     gripper_in_camera = np.linalg.inv(camera_in_gripper)
     tool = kin.tool  # type: ignore[attr-defined]

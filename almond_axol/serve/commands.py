@@ -963,6 +963,11 @@ COMMANDS: dict[str, CommandDef] = {
                 "help": "One marker's side, measured on the board.",
                 "showWhen": _OTHER_BOARD,
             },
+            "wall": {
+                "label": "Wall step",
+                "help": "Adds a step with the board taped flat on a wall or shelf "
+                "front, for arms that work reaching forward.",
+            },
             # Form-only: shows the limits below. The command never sees it.
             "pass_limits": {
                 "formOnly": True,

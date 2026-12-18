@@ -15,7 +15,10 @@
    the factory intrinsics check's and the arm accuracy check's numbers and
    their PASS or FAIL.
 
-The same code runs on recordings from a robot and from the sim.
+The same code runs on recordings from a robot and from the sim, and on
+recordings with or without the wall step (views of the board taped on a wall
+in front of the robot): a wall placement enters the fit and the checks as one
+more board placement, so the fit sees the arms reaching forward too.
 """
 
 from __future__ import annotations
@@ -53,7 +56,7 @@ from .checks import (
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
-from .recording import Frame, Recording, read
+from .recording import PLACED, Frame, Recording, read
 from .solve import CameraSpec, JointFit, Limits, View, solve
 
 _logger = logging.getLogger(__name__)
@@ -98,7 +101,8 @@ _SHOULDER_1 = 0
 # of shoulder 1's shared offset (it holds that offset, and the two other ways
 # the arm can sit turned), and the axes of the joints with offsets are tilted
 # a little: see solve.py. The level is the head camera's IMU when the head
-# camera has this many table views with an IMU reading ...
+# camera has this many views of the board lying still (on the table or the
+# wall) with an IMU reading ...
 _MIN_HEAD_LEVEL_VIEWS = 3
 # A head camera IMU whose up is this far (degrees) from the drawing's head
 # camera is read in the wrong frame (or the robot stands on a slope), so it
@@ -253,7 +257,7 @@ def head_imu_usable(recording: Recording, tree: Any) -> bool:
     ups = [
         f.up
         for f in recording.frames.get("head_left", [])
-        if f.phase == "table" and f.up is not None
+        if f.phase in PLACED and f.up is not None
     ]
     if len(ups) < _MIN_HEAD_LEVEL_VIEWS:
         return False
@@ -276,7 +280,9 @@ def fit(
     tree: Any,
     arm_joints: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[dict[str, np.ndarray], Any]:
-    """Each camera's pose in its mount from one recording's table views.
+    """Each camera's pose in its mount from one recording's views of the
+    board lying still: on the table, and on the wall when the recording has
+    the wall step. Each placement is a board pose of its own in the fit.
 
     With ``arm_joints``, the joint offsets of each arm with a wrist camera are
     fitted too (``solution.joint_offsets``).
@@ -291,7 +297,7 @@ def fit(
             return sum(
                 1
                 for f in recording.frames.get(camera, [])
-                if f.phase == "table" and f.up is not None
+                if f.phase in PLACED and f.up is not None
             )
 
         leveled = len(sides) == 2 and (
@@ -312,9 +318,9 @@ def fit(
         if key not in specs:
             continue
         mount = _MOUNTS[key]
-        table = [f for f in recording.frames.get(camera, []) if f.phase == "table"]
+        still = [f for f in recording.frames.get(camera, []) if f.phase in PLACED]
         if mount == "root":
-            for frame in _spread_views(table):
+            for frame in _spread_views(still):
                 views.append(
                     View(
                         key,
@@ -325,7 +331,7 @@ def fit(
                     )
                 )
             continue
-        for frame in table:
+        for frame in still:
             pose = tree.fk("root", mount, frame.joints)
             views.append(
                 View(
@@ -353,6 +359,17 @@ def fit(
         if result.transform is not None
     }
     return mounts, solution
+
+
+def board_places(recording: Recording) -> dict[str, int]:
+    """``{"table": n, "wall": m}``: how many board placements of each kind
+    a recording's views saw (``wall`` only when it has the wall step)."""
+    seen: dict[str, set[int]] = {}
+    for frames in recording.frames.values():
+        for frame in frames:
+            if frame.phase in PLACED:
+                seen.setdefault(frame.phase, set()).add(frame.placement)
+    return {kind: len(seen[kind]) for kind in PLACED if kind in seen}
 
 
 def board_size_check(recording: Recording) -> dict[str, Any] | None:
@@ -583,6 +600,12 @@ def run(
             f"{size_check['measured_square_mm']:g} mm. The operator checked the "
             f"board and kept {size_check['square_mm']:g} mm."
         )
+    walls = (board_places(rec_a).get("wall", 0), board_places(rec_b).get("wall", 0))
+    if any(walls):
+        notes.append(
+            f"Board places on the wall: {walls[0]} in Recording A, {walls[1]} in "
+            "Recording B."
+        )
     changed = changed_limits(limits)
     if changed:
         notes.append(
@@ -702,6 +725,8 @@ def run(
             "lens_only_B": lens_b,
             "views_A": counts_a,
             "views_B": counts_b,
+            "board_places_A": board_places(rec_a),
+            "board_places_B": board_places(rec_b),
             "level_and_reach_B": level,
             "head_pair_A": cross_a,
             "head_pair_B": cross_b,

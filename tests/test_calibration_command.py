@@ -144,11 +144,15 @@ class CommandTest(unittest.TestCase):
                 "board.squares_y",
                 "board.square_mm",
                 "board.marker_mm",
+                "wall",
                 *_LIMIT_FIELDS,
                 "web_prompts",
             ],
         )
         self.assertEqual(nodes["board.id"]["label"], "Board ID")
+        # The wall step is a switch, off unless the operator turns it on.
+        self.assertEqual(nodes["wall"]["label"], "Wall step")
+        self.assertIs(nodes["wall"]["default"], False)
         self.assertTrue(nodes["board.id"]["required"])
         self.assertIsNone(nodes["board.id"]["default"])
         self.assertEqual(schema.required, ["board.id"])
@@ -184,6 +188,16 @@ class CommandTest(unittest.TestCase):
                 "--web_prompts", "true",
             ],
         )  # fmt: skip
+
+    def test_the_wall_step_reaches_the_command_line(self) -> None:
+        argv = commands.build_argv(
+            "calibration.cameras", {"board.id": "A3-01", "wall": True}
+        )
+        self.assertEqual(argv, ["--board.id", "A3-01", "--wall", "true"])
+        self.assertTrue(parse(CameraCalibrationCmdConfig, argv).wall)
+        self.assertFalse(parse(CameraCalibrationCmdConfig, argv[:2]).wall)
+        # A run records the wall step only when it is on.
+        self.assertFalse(robot_mod.RobotPlan().wall)
 
     def test_it_is_a_calibration_card_that_owns_the_arms_and_cameras(self) -> None:
         cmd = commands.COMMANDS["calibration.cameras"]

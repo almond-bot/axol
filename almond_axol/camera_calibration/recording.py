@@ -7,7 +7,12 @@ clock. The recording's ``episode`` metadata lists its **phases** (JSON in
 
 - ``head``: the board moves in front of the head camera;
 - ``table``: the board lies still on the table (``placement`` numbers it)
-  while one arm (``arm``) moves its wrist camera around it.
+  while one arm (``arm``) moves its wrist camera around it;
+- ``wall``: the same, with the board taped flat on a wall or the front of a
+  shelf in front of the robot (a recording made with the wall step).
+
+A ``wall`` placement is a fixed board placement like a ``table`` one
+(:data:`PLACED`): only where the wrist cameras look from differs.
 
 This module finds the moments each camera held still relative to the board,
 decodes those frames, finds the board, and returns one :class:`Frame` per
@@ -39,6 +44,10 @@ import numpy as np
 from .board import Board, Detection
 from .optics import Lens
 
+# The phases where the board stays still while an arm moves around it. Each
+# placement is numbered across them, so a wall placement never shares a
+# number with a table one.
+PLACED = ("table", "wall")
 # Topics a calibration recording uses (the recorder's defaults).
 CAMERAS = {
     "head_left": "/head/left",
@@ -72,7 +81,7 @@ _PICK_BEFORE_END_S = 0.15
 
 @dataclass
 class Phase:
-    kind: str  # "head" or "table"
+    kind: str  # "head", "table" or "wall"
     start_ns: int
     end_ns: int
     placement: int = 0
@@ -351,17 +360,17 @@ def read(
         row = (1 - w) * q[i - 1] + w * q[i]
         return {n: float(row[c]) for n, c in column.items()}
 
-    # Moments to look at: the arm's still spans in a table phase (for every
-    # camera), and every frame of a head phase (the board moves by hand).
+    # Moments to look at: the arm's still spans in a table or wall phase (for
+    # every camera), and every frame of a head phase (the board moves by hand).
     wanted: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
     for phase in phases:
-        if phase.kind == "table":
+        if phase.kind in PLACED:
             cols = [column[n] for n in arm_joints.get(phase.arm, []) if n in column]
             inside = (times >= phase.start_ns) & (times <= phase.end_ns)
             for start, end in _still_windows(times[inside], q[inside][:, cols]):
                 moment = max((start + end) // 2, end - int(_PICK_BEFORE_END_S * 1e9))
                 for key in CAMERAS:
-                    wanted[key].append((moment, "table", phase.placement))
+                    wanted[key].append((moment, phase.kind, phase.placement))
     # Each camera's frames (by their index in its stream) at those moments,
     # and the frames either side, to check the board held still in the image.
     picks: dict[str, dict[int, tuple[str, int]]] = {}

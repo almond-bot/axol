@@ -17,7 +17,8 @@ Each calibration records which [joint zeroing](/cli/motor-set-zero-pos#zeroing-r
 - Axol with the Camera Kit, with the head and wrist cameras assigned in the control panel's [camera layout](/guides/control-panel#cameras).
 - A calibration board (see below).
 - A clear table in front of Axol, in view of the head camera.
-- About 30 minutes.
+- For the [wall step](#the-wall-step): a flat wall or shelf front 60 to 90 cm in front of Axol, and tape that holds the board flat on it.
+- About 30 minutes, or 40 with the wall step.
 
 ## The board
 
@@ -53,12 +54,12 @@ The session makes two separate recordings, both recorded like `collect-data`, wi
 - **Recording A** is for fitting.
 - **Recording B** is for testing. It repeats the same kinds of motion with different poses and a different board placement.
 
-Each recording has two parts. First you move the board in front of the head camera. Then the board lies on the table while each arm moves its wrist camera around it on its own.
+Each recording has two parts. First you move the board in front of the head camera. Then the board lies on the table while each arm moves its wrist camera around it on its own. The [wall step](#the-wall-step) adds a third part: the board is taped on a wall and each arm moves its wrist camera in front of it.
 
 The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. In between, every part of each arm keeps at least 10 cm from the table and from the robot's head. Between views, an arm goes up, across and down. The run doesn't know about other objects, so keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
 1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session. On Jelly, the run holds the wheels in place from start to finish. If Jelly's wheels don't start, the run stops before the arms move.
-2. In the [control panel](/guides/diagnostics-dashboard#calibration), open **Diagnostics**, then **Calibration**, and click **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**. If the page says Teleop is running with the arm motors off, press **Stop Teleop** first. On the [agent page](/guides/agent-page#calibration), the same calibration is under **Settings**, then **Calibration**.
+2. In the [control panel](/guides/diagnostics-dashboard#calibration), open **Diagnostics**, then **Calibration**, and click **Calibrate cameras**. Type the board's ID in **Board ID** and pick the board in **Board**. Turn on **Wall step** if the arms work reaching forward, then press **Run**. If the page says Teleop is running with the arm motors off, press **Stop Teleop** first. On the [agent page](/guides/agent-page#calibration), the same calibration is under **Settings**, then **Calibration**.
 3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
    - If the board measures a little off its size, the run asks you to measure it. Measure across the long side with a ruler. If it matches the board picked in **Board**, press **Keep 30 mm** (the button shows the square size you picked). If it doesn't, press **Stop** and pick the right board. The result notes the size the head camera measured.
    - If the board measures far off its size, the run stops before the arms move.
@@ -75,10 +76,33 @@ The arms only move on their own above the table. You lift them above it by hand 
    - The left arm, then the right arm, moves through its poses. It holds each pose for about a second.
    - If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
 7. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
-8. Recording B repeats steps 5 and 6 with one board spot.
-9. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.
+8. With **Wall step** on, the run then asks you to tape the board on the wall. See [The wall step](#the-wall-step).
+9. Recording B repeats steps 5 and 6 with one board spot, and the wall step with another spot on the wall.
+10. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.
 
 Keep your hands and body out of the head camera's view of the board while the arms move.
+
+### The wall step
+
+The table views show the arms looking down. If the arms work reaching forward, for example at shelves, turn on **Wall step** before you press **Run**. On the command line, add `--wall true`. Each recording then ends with the board on a wall, and the calibration measures the arms reaching forward too.
+
+1. When the run asks, tape the board flat on a wall or the front of a shelf, straight in front of the robot and 60 to 90 cm from it. Put it at about the height the arms work at, with its long side level. If the table stays in front of the robot, put the board's lower edge at least 20 cm above the table top. Press **Continue**.
+2. The run finds the board with the head camera. If the head camera can't see it, a wrist camera turns to look ahead from the raised pose and finds it.
+3. The run plans poses in front of the board for both arms. The left arm, then the right arm, moves through its poses, with the wrist camera facing the board. It holds each pose for about a second.
+4. In Recording B, tape the board at another spot on the wall.
+
+Every part of each arm keeps at least 10 cm from the wall, as it does from the table. The run treats the wall as flat, so remove anything in front of the board that sticks out of the wall. The arms keep clear of the wall for the rest of the run.
+
+The run asks again when the board isn't where it can use it:
+
+| What the run finds | What it asks |
+|---|---|
+| The board isn't upright | Tape it flat on the wall, facing the robot. |
+| The board is too close to the robot | Tape it 60 to 90 cm in front of the robot. |
+| An arm can reach fewer than half of its poses | Tape the board closer to the robot, where both arms reach it. It asks up to twice. |
+| The board's lower edge is less than 15 cm above the table top | Tape the board higher, or move the table away from the front of the robot. |
+
+If you move the table away, leave the board where it is and press **Continue**. The arms then go below the table's height in front of the board, down to 10 cm below the board's lower edge. Before the next table step, the run asks you to put the table back at the same height.
 
 When the run stops early, the arms float before they turn off:
 
@@ -136,7 +160,8 @@ Some camera positions are found through the arm's joint angles: each wrist camer
 - the head camera's reprojection error on the board lying on the table;
 - repeatability between A and B for each camera's position on the robot;
 - how far the transform between the head camera's eyes, fitted on A, is from the factory value;
-- each wrist camera's level and how far its view moves against the head camera's (see the [level and reach check](#level-and-reach-check)).
+- each wrist camera's level and how far its view moves against the head camera's (see the [level and reach check](#level-and-reach-check));
+- with the wall step, the head camera's reprojection error on the board on the wall, and each arm's accuracy over its views of the board on the wall.
 
 To change the limits in the control panel or on the agent page, set **Pass limits** to **Custom** before you press **Run**. You can then change these limits for that run:
 
@@ -235,13 +260,15 @@ A head camera tilted more than the limit puts everything it sees tilted against 
 
 Each calibration checks how well the joints place each gripper's tool point (`left_tcp` and `right_tcp`). It uses Recording B, with the values from Recording A held fixed:
 
-- The head camera's two eyes find where the board lies on the table. The arms play no part in this.
+- The head camera's two eyes find where the board lies on the table, and where it hangs on the wall with the wall step. The arms play no part in this.
 - Each wrist camera's view of the board gives where that camera is. The camera's fitted mount then gives where the tool point is.
 - The joints give the tool point too: the joint readings plus the joint offsets, through the URDF.
 
 The check compares the two tool poses in the `root` frame, over every wrist view in Recording B. It fails a calibration when an arm's tool point is more than 10 mm or 5 degrees RMS off, or has fewer than 10 wrist views. Change these with `--checks.arm_translation_rmse_mm`, `--checks.arm_rotation_rmse_deg` and `--checks.arm_samples`. Set a limit to `null` to report that error without judging it.
 
-The numbers are saved as `arm_accuracy` in `package.json` and in the calibration file. Each arm's entry lists the frame, the tool point, the number of views, and the RMS, 95th percentile and largest errors. The result is `PASS` or `FAIL`, or `MEASURED` when both limits are `null`. Episodes record the result in their `calibration` metadata.
+With the wall step, the check also uses the views of the board on the wall that the head camera sees. The result lists each arm's error over those views alone, as **arm accuracy on the wall**. That number is reported, not judged.
+
+The numbers are saved as `arm_accuracy` in `package.json` and in the calibration file. Each arm's entry lists the frame, the tool point, the number of views, and the RMS, 95th percentile and largest errors. With the wall step, its `wall` entry gives the views of the board on the wall alone. The result is `PASS` or `FAIL`, or `MEASURED` when both limits are `null`. Episodes record the result in their `calibration` metadata.
 
 Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `E66138528F2B3F2A-20261201-01`. Its evidence package is a folder named by the ID, in `~/.almond/camera_calibration/`. The package is kept whether the calibration passed or failed. It holds:
 
@@ -306,7 +333,7 @@ The episode's `calibration` metadata says which calibration was used and where e
 
 `axol calibration.cameras --sim true` runs the whole procedure on the sim's robot, with no robot attached. The sim's cameras sit a few millimetres from CAD, and the result says how close the calibration came to their true positions. Its packages are in `~/.almond/camera_calibration/sim/`. Nothing is saved as this robot's calibration.
 
-The sim run takes about 40 minutes on an 8-core computer, most of it rendering video. `--sim_workers` sets how many processes render.
+The sim run takes about 40 minutes on an 8-core computer, most of it rendering video. `--sim_workers` sets how many processes render. Add `--wall true` to run the wall step too: a wall stands on the far half of the sim's table, and the board hangs on it.
 
 ## Quick check by hand
 

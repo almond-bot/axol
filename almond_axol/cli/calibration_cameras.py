@@ -90,6 +90,11 @@ class CameraCalibrationCmdConfig:
     """Folder for the evidence packages (one per calibration ID)."""
     checks: ProcedureLimits = field(default_factory=ProcedureLimits)
     """The procedure's pass/fail limits."""
+    wall: bool = False
+    """Add the wall step to each recording: tape the board flat on a wall or
+    the front of a shelf in front of the robot, and the wrist cameras look at
+    it with the arms reaching forward. Use it when the arms work reaching
+    forward, at shelves. Adds about 10 minutes."""
     valid_days: float = VALID_DAYS
     """Days until a calibration expires (0: never)."""
     sim_workers: int = 4
@@ -324,7 +329,7 @@ def _run_sim(cfg: CameraCalibrationCmdConfig) -> None:
     result = run_session(
         Path(cfg.packages).expanduser() / "sim",
         board,
-        options=SimOptions(workers=max(1, cfg.sim_workers)),
+        options=SimOptions(workers=max(1, cfg.sim_workers), wall=cfg.wall),
         limits=cfg.checks,
         calibration_path=None,
         valid_days=cfg.valid_days,

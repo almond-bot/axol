@@ -21,8 +21,18 @@ so the calibration sees exactly the images episodes get. Each recording:
    a recording's last placement leaves a wrist camera short of 12 image
    cells or 4 quadrants, it adds poses aimed at the cells still missing.
 
-Recording A uses two board placements, Recording B one. At the end the arms
-float again and the operator lowers them before they turn off. Then
+3. **Wall phase** (the wall step, ``RobotPlan.wall``). The operator tapes
+   the board flat on a wall or the front of a shelf in front of the robot.
+   The head camera finds it, or else a wrist camera turned to look ahead
+   from the raised pose. Each arm then moves its wrist camera through poses
+   that face the board, reaching forward, as in a table phase. The wall's
+   plane joins the clearance for the rest of the run. A board lower than
+   the table top means the table is out of the way: the operator says so,
+   and the arms may go below the table's height in front of the board.
+
+Recording A uses two board placements on the table, Recording B one, and
+each one more on the wall with the wall step. At the end the arms float
+again and the operator lowers them before they turn off. Then
 :mod:`.procedure` fits A, locks it, checks B and writes the package.
 
 Safety. Every move is a straight line in joint space, so the path checked is
@@ -66,10 +76,14 @@ from .optics import Lens
 from .poses import (
     GRID,
     Coverage,
+    board_corners,
     distinct,
+    look_at,
     path_margin,
     route,
     tilted_views,
+    upright_deg,
+    upright_hint,
     wrist_poses,
 )
 from .recording import Phase, phases_json
@@ -167,6 +181,39 @@ def _move_board_text(short: dict[str, int], count: int) -> str:
         "the middle of the table, straight in front of the robot, where both "
         "arms reach it. Then press Continue."
     )
+
+
+def _move_wall_text(short: dict[str, int], count: int) -> str:
+    """What the operator reads when an arm reaches too few views in front of
+    the board on the wall."""
+    (first, n), *rest = sorted(short.items())
+    reach = f"The {first} arm can reach only {n}"
+    reach += "".join(f" and the {side} arm only {m}" for side, m in rest)
+    return (
+        f"{reach} of the {count} views in front of the board here. Tape the "
+        "board closer to the robot, straight in front of it, where both arms "
+        "reach it. Then press Continue."
+    )
+
+
+# A board on a wall stands within this many degrees of upright.
+WALL_UPRIGHT_DEG = 20.0
+# Nearest (m, ahead of root's z axis) the board on the wall may be: the arms
+# need room in front of it.
+WALL_NEAREST_M = 0.45
+# A board on the wall whose lowest corner is less than this (m) above the
+# table top asks for it higher or for the table out of the way: reaching
+# forward that low, the elbows come down near the table.
+WALL_ABOVE_TABLE_M = 0.15
+# With the table out of the way, the arms keep this far (m) above the board's
+# lowest corner in front of the wall.
+WALL_BELOW_M = 0.10
+# The board found again within this (m) of where it was has not moved.
+_SAME_PLACE_M = 0.05
+# Where a wrist camera looks for the board on the wall when the head camera
+# can't see it: from where the raised pose holds it, turned to look ahead and
+# down by these angles (degrees), the first the arm reaches clear.
+_LOOK_DOWN_DEG = (15.0, 30.0, 0.0)
 
 
 def _plural(n: int, word: str) -> str:
@@ -407,6 +454,12 @@ class RobotPlan:
     # Longest the head phase waits for enough views (s); the checks then say
     # what is missing.
     head_timeout_s: float = 300.0
+    # The wall step: after the table, each recording adds one placement of
+    # the board taped on a wall in front of the robot, with this many wrist
+    # poses per arm.
+    wall: bool = False
+    wall_a: int = 12
+    wall_b: int = 10
 
 
 def smooth_path(
@@ -666,6 +719,15 @@ async def _ask_web(text: str, button: str) -> str:
 class RobotSession:
     """Records the two calibration recordings on the robot."""
 
+    # The wall step's state, set by :meth:`_wall_phase`: the board on the
+    # wall the arms keep clear of, the height they keep above in place of the
+    # table while it is away, and whether the next table phase asks for the
+    # table back.
+    walls: list[np.ndarray] = []  # replaced, never changed in place
+    floor_z: float | None = None
+    _table_away: bool = False
+    _clearance_key: tuple[float, tuple[int, ...]] | None = None
+
     def __init__(
         self,
         *,
@@ -707,6 +769,7 @@ class RobotSession:
         # The recording in progress ("A", "B"), for the recorder checks.
         self._recording: str | None = None
         self._clearance: Clearance | None = None
+        self._clearance_key: tuple[float, tuple[int, ...]] | None = None
         # The wrist cameras (``board_pixels()``); without them the coverage
         # isn't followed and nothing is added.
         self.wrist = wrist or {}
@@ -730,6 +793,15 @@ class RobotSession:
         }
         self.raised: dict[str, np.ndarray] = {}
         self.table_z = plan.table_z
+        # Boards found on a wall (in root): their planes stay in the
+        # clearance for the rest of the run.
+        self.walls: list[np.ndarray] = []
+        # While the board on the wall is lower than the table top (the table
+        # moved out of the way): how low the arms may go. None: the table.
+        self.floor_z: float | None = None
+        # The operator moved the table away for the wall phase: the next
+        # table phase asks for it back.
+        self._table_away = False
         self.rng = np.random.default_rng(int(time.time()))
 
     async def ask(self, text: str, button: str = "Continue") -> None:
@@ -748,12 +820,15 @@ class RobotSession:
 
     @property
     def clearance(self) -> Clearance | None:
-        """The table and body gaps the arms keep (``None`` until the table is
-        measured)."""
+        """The table, body and wall gaps the arms keep (``None`` until the
+        table is measured)."""
         if self.table_z is None:
             return None
-        if self._clearance is None or self._clearance.table_z != self.table_z:
-            self._clearance = Clearance(self.kin, self.table_z)
+        below = self.table_z if self.floor_z is None else self.floor_z
+        key = (below, tuple(id(w) for w in self.walls))
+        if self._clearance is None or self._clearance_key != key:
+            self._clearance = Clearance(self.kin, below, walls=self.walls)
+            self._clearance_key = key
         return self._clearance
 
     def _q(self, side: str, q: np.ndarray) -> dict[str, float]:
@@ -911,8 +986,21 @@ class RobotSession:
         """Both recordings, from arms at rest to arms lowered by hand."""
         await self._find_table()
         await self._lift_by_hand()
-        await self.record("A", self.plan.head_a, self.plan.wrist_a, 2)
-        await self.record("B", self.plan.head_b, self.plan.wrist_b, 1)
+        wall = self.plan.wall
+        await self.record(
+            "A",
+            self.plan.head_a,
+            self.plan.wrist_a,
+            2,
+            wall=self.plan.wall_a if wall else 0,
+        )
+        await self.record(
+            "B",
+            self.plan.head_b,
+            self.plan.wrist_b,
+            1,
+            wall=self.plan.wall_b if wall else 0,
+        )
         await self.float_arms(
             "Both recordings are done. The arms float now. Lower them to the rest "
             "pose by hand, then press Turn off arms.",
@@ -1165,9 +1253,15 @@ class RobotSession:
             if first
             else " Put it in a different place, at another angle from before."
         )
+        back = (
+            "Put the table back where it was, at the same height. "
+            if self._table_away
+            else ""
+        )
+        self._table_away = False
         await self.ask(
-            "Lay the board flat on the table in front of the robot, with nothing "
-            f"else near it.{moved} The arms move around it next."
+            f"{back}Lay the board flat on the table in front of the robot, with "
+            f"nothing else near it.{moved} The arms move around it next."
         )
         # Both arms' tours are planned before either moves: a board where an
         # arm reaches too few views is moved first, not found out at the end.
@@ -1207,6 +1301,159 @@ class RobotSession:
                 current = await self._top_up(side, board, current)
             await self._go_raised(side, hold=0.2)
             phases.append(Phase("table", start, time.time_ns(), number, side))
+
+    async def _wall_phase(
+        self, number: int, count: int, phases: list[Phase], first: bool = True
+    ) -> None:
+        """The board taped on a wall in front of the robot: each arm moves its
+        wrist camera through poses that face it, reaching forward."""
+        again = "" if first else " Use a different spot from Recording A."
+        await self.ask(
+            "Tape the board flat on a wall or the front of a shelf, straight in "
+            "front of the robot, 60 to 90 cm from it, at about the height the "
+            "arms work at. Keep the space between the robot and the board clear."
+            f"{again} The arms move in front of it next."
+        )
+        # As on the table: both arms' tours are planned before either moves.
+        # The wall the board is on now is the one the arms keep clear of,
+        # from here to the end of the run.
+        for attempt in range(_BOARD_MOVES + 1):
+            board = await self._locate_wall()
+            self.walls = [board]
+            self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
+            tours: dict[str, tuple[list[list[np.ndarray]], int]] = {}
+            for side in self._sides():
+                q_now = self.arms.side_q(self.arms.current(), side)
+                self.say(f"Planning the {side} arm's views in front of the board…")
+                found = await self._plan_wrist(
+                    side, board, q_now, count=count, x_hint=upright_hint(board)
+                )
+                tours[side] = await asyncio.to_thread(
+                    self._plan_tour, side, found, self._commanded(side)
+                )
+            short = {
+                side: len(routes)
+                for side, (routes, _) in tours.items()
+                if len(routes) < _enough_views(count)
+            }
+            if not short:
+                break
+            if attempt == _BOARD_MOVES:
+                for side, n in short.items():
+                    self.say(
+                        f"  The {side} arm reaches only {n} of {count} views in "
+                        "front of the board here."
+                    )
+                break
+            await self.ask(_move_wall_text(short, count))
+        try:
+            for side in self._sides():
+                routes, skipped = tours[side]
+                start = time.time_ns()
+                await self._visit(
+                    side, [], self.raised[side], routes=routes, skipped=skipped
+                )
+                await self._go_raised(side, hold=0.2)
+                phases.append(Phase("wall", start, time.time_ns(), number, side))
+        finally:
+            # Back above the table for whatever comes next.
+            self.floor_z = None
+
+    async def _locate_wall(self) -> np.ndarray:
+        """The board on the wall in root, once it stands upright in front of
+        the robot. A board low over the table (or below its top) asks for it
+        higher or for the table out of the way. Found again where it was, it
+        is taken that the table is away: the arms may then go below the
+        table's height, down to :data:`WALL_BELOW_M` above the board's lowest
+        corner."""
+        low_at: np.ndarray | None = None
+        while True:
+            board = await self._find_wall()
+            if board is None:
+                await self.ask(
+                    "The cameras can't see the whole board. Tape it flat on the "
+                    "wall, straight in front of the robot, 60 to 90 cm from it."
+                )
+                continue
+            problem = wall_problem(board, self.board.size_m)
+            if problem is not None:
+                await self.ask(problem)
+                continue
+            lowest = float(board_corners(board, self.board.size_m)[:, 2].min())
+            assert self.table_z is not None
+            self.floor_z = None
+            if lowest >= self.table_z + WALL_ABOVE_TABLE_M:
+                return board
+            here = board[:3, 3].copy()
+            if low_at is None or np.linalg.norm(here - low_at) > _SAME_PLACE_M:
+                low_at = here
+                await self.ask(
+                    "The board is low, so the arms would come close to the table "
+                    "in front of it. Tape the board higher, with its lower edge at "
+                    "least 20 cm above the table top. Or move the table away from "
+                    "the front of the robot, so nothing is between the arms and "
+                    "the board."
+                )
+                continue
+            self._table_away = True
+            self.floor_z = lowest - WALL_BELOW_M
+            return board
+
+    async def _find_wall(self) -> np.ndarray | None:
+        """The board in root, by the head camera, or else by a wrist camera
+        turned to look ahead (``None``: neither sees it)."""
+        for _ in range(20):
+            pose = await asyncio.to_thread(self.head.board_pose)
+            if pose is not None:
+                return self.head_in_root @ pose
+            await asyncio.sleep(0.1)
+        self.say("The head camera can't see the board. Looking with a wrist camera…")
+        for side in self._sides():
+            camera = self.wrist.get(side)
+            target = self._looking_ahead(side)
+            if camera is None or target is None:
+                continue
+            steps = await asyncio.to_thread(
+                self._route, side, self._commanded(side), target
+            )
+            if steps is None:
+                continue
+            await self._follow(side, steps, hold=0.5)
+            pose = None
+            for _ in range(20):
+                pose = await asyncio.to_thread(camera.board_pose)
+                if pose is not None:
+                    break
+                await asyncio.sleep(0.1)
+            q = self.arms.side_q(self.arms.current(), side)
+            await self._go_raised(side, hold=0.2)
+            if pose is not None:
+                optical = f"{side}_wrist_camera_optical"
+                return self.tree.fk("root", optical, self._q(side, q)) @ pose
+        return None
+
+    def _looking_ahead(self, side: str) -> np.ndarray | None:
+        """The arm's joints with its wrist camera where the raised pose holds
+        it, turned to look straight ahead and a little down (``None``: no
+        such pose is clear)."""
+        names = self.kin.joints[side]
+        raised = self.raised[side]
+        seed = self._q(side, raised)
+        optical = f"{side}_wrist_camera_optical"
+        here = self.tree.fk("root", optical, seed)[:3, 3]
+        gripper_in_camera = np.linalg.inv(self.camera_in_gripper[side])
+        for down in _LOOK_DOWN_DEG:
+            a = math.radians(down)
+            ahead = here + np.array([math.cos(a), 0.0, -math.sin(a)])
+            camera = look_at(here, ahead, np.array([0.0, -1.0, 0.0]))
+            target = camera @ gripper_in_camera @ self.kin.tool
+            q, err = self.kin.solve(side, target, seed, iterations=150)
+            if err > 2e-3:
+                continue
+            values = np.array([q[n] for n in names])
+            if self._clear(side, values):
+                return values
+        return None
 
     async def _plan_wrist(
         self, side: str, board: np.ndarray, q_now: np.ndarray, **kw: Any
@@ -1331,10 +1578,17 @@ class RobotSession:
             raise RecordingFailed(self._recording, error)
 
     async def record(
-        self, label: str, head_count: int, wrist_count: int, placements: int
+        self,
+        label: str,
+        head_count: int,
+        wrist_count: int,
+        placements: int,
+        wall: int = 0,
     ) -> None:
         """One recording, saved by the recorder with its phases. The arms
-        start above the table (see :meth:`_lift_by_hand`)."""
+        start above the table (see :meth:`_lift_by_hand`). ``wall``: wrist
+        poses per arm in front of the board on the wall after the table
+        (0: no wall phase)."""
         self.say(f"Recording {label}. Moving the arms to the raised pose.")
         for side in self._sides():
             await self._go_raised(side)
@@ -1356,6 +1610,8 @@ class RobotSession:
                     last=number == placements,
                     first=label == "A" and number == 1,
                 )
+            if wall:
+                await self._wall_phase(placements + 1, wall, phases, first=label == "A")
         except BaseException:
             # Already stopping (a Stop, an error, a contact): the recorder and
             # relay may be gone too, and their errors mustn't hide why.
@@ -1413,6 +1669,23 @@ async def run_safely(session: RobotSession) -> None:
         except Exception:  # noqa: BLE001 - the original error is raised
             _logger.exception("the arms could not float after the stop")
         raise
+
+
+def wall_problem(board: np.ndarray, size: tuple[float, float]) -> str | None:
+    """What the operator reads when the board found for the wall phase isn't
+    on a wall in front of the robot (``None``: it is)."""
+    if upright_deg(board) > WALL_UPRIGHT_DEG:
+        return (
+            "The board isn't upright. Tape it flat on a wall or the front of a "
+            "shelf, facing the robot."
+        )
+    centre = board_corners(board, size).mean(axis=0)
+    if float(np.hypot(centre[0], centre[1])) < WALL_NEAREST_M:
+        return (
+            "The board is too close to the robot for the arms to move in front "
+            "of it. Tape it 60 to 90 cm in front of the robot."
+        )
+    return None
 
 
 def _lens(intrinsics: Any) -> Lens:
@@ -1513,7 +1786,7 @@ async def run_robot_session(
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
 
-    plan = plan or RobotPlan()
+    plan = plan or RobotPlan(wall=bool(getattr(cfg, "wall", False)))
     # Production mode: Collect data's own cameras, resolution, rate and codec.
     collect = collect_config()
     collect.mcap_topics = ""
