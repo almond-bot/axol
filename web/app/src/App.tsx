@@ -46,6 +46,7 @@ import { RobotModel } from "@/components/robot-model"
 import { SiteNav } from "@/components/site-nav"
 import { SuggestInput } from "@/components/suggest-input"
 import { authorizeCert } from "@/lib/cert-accept"
+import { confirmDisplayFor } from "@/lib/confirm-display"
 import { VR_HOST_HISTORY_STORAGE, loadHostHistory, recordHost } from "@/lib/host-history"
 import { hostCertAuthorizeVisible, usbCertOrigin } from "@/lib/usb-transport"
 import { cn } from "@/lib/utils"
@@ -1526,28 +1527,6 @@ function CountdownDisplay({ recordingPendingAt }: { recordingPendingAt: number |
   )
 }
 
-const CONFIRM_DISPLAY: Record<
-  ConfirmAction,
-  { title: string; confirm: string; cancel: string; color: string }
-> = {
-  save: { title: "Save episode?", confirm: "[A] Save", cancel: "[X] Cancel", color: "#4ade80" },
-  discard: {
-    title: "Discard episode?",
-    confirm: "[X] Discard",
-    cancel: "[A] Cancel",
-    color: "#f87171",
-  },
-}
-
-// The discard popup when Save discarded takes is on: X saves the take as a
-// failure episode instead of deleting it. Same words as the panel's button.
-const SAVE_FAILURE_DISPLAY = {
-  title: "Save as failure?",
-  confirm: "[X] Save as failure",
-  cancel: "[A] Cancel",
-  color: "#fbbf24",
-}
-
 // Popup shown when a recording stop is awaiting confirmation. Pressing the same
 // physical button that armed it commits; the other cancels (see AxolVRClient).
 function ConfirmDisplay({
@@ -1558,8 +1537,7 @@ function ConfirmDisplay({
   discardSaves: boolean
 }) {
   if (action === null) return null
-  const { title, confirm, cancel, color } =
-    action === "discard" && discardSaves ? SAVE_FAILURE_DISPLAY : CONFIRM_DISPLAY[action]
+  const { title, confirm, cancel, color } = confirmDisplayFor(action, discardSaves)
   const W = 0.32
   const H = 0.14
 
