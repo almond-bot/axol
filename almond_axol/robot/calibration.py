@@ -56,6 +56,7 @@ import json
 import logging
 import math
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -350,7 +351,21 @@ def save_factory_calibration(
     return path
 
 
-def update_joint_calibration(
+# Serializes update_joint_calibration's read-modify-write: factory calibration
+# saves both arms' fits from worker threads.
+_UPDATE_LOCK = threading.Lock()
+
+
+def update_joint_calibration(*args: Any, **kwargs: Any) -> Path:
+    """Save one joint's calibration (see :func:`_update_joint_calibration`).
+
+    Safe to call from several threads at once.
+    """
+    with _UPDATE_LOCK:
+        return _update_joint_calibration(*args, **kwargs)
+
+
+def _update_joint_calibration(
     side: str,
     joint: str,
     *,

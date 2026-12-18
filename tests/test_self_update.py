@@ -225,7 +225,7 @@ def test_successful_update_and_provision(monkeypatch) -> None:
         exits: list[int] = []
         monkeypatch.setattr(update.os, "_exit", exits.append)
         await updater._run_update()
-        assert commands[0][-1] == "almond-axol[lerobot,sim]==2.0.0"
+        assert commands[0][-1] == "almond-axol[lerobot,sim,joint-tracker]==2.0.0"
         assert commands[0][-3:-1] == ("--reinstall-package", "almond-axol")
         # The post-reinstall provision is strict: the realtime core must be
         # current before the service restarts onto the new code.
@@ -560,6 +560,10 @@ def test_restart_waits_for_an_install_in_progress(monkeypatch) -> None:
     # Exiting the service mid-provision takes its children down with it.
     async def exercise() -> None:
         updater = _updater(monkeypatch)
+        # No background ls-remote: this test only checks the restart. On Python
+        # 3.12, asyncio.run hangs at exit if it cancels a subprocess that is
+        # still starting (fixed in 3.13).
+        monkeypatch.setattr(updater, "_schedule_remote_refresh", lambda: None)
         exits: list[int] = []
         monkeypatch.setattr(update.os, "_exit", exits.append)
         updater._restart_pending = True
@@ -690,7 +694,7 @@ def test_switching_channels(monkeypatch) -> None:
         assert updater._update_task is not None
         await updater._update_task
         assert commands[0][-1] == (
-            "almond-axol[lerobot,sim] @ git+https://github.com/almond-bot/axol@main"
+            "almond-axol[lerobot,sim,joint-tracker] @ git+https://github.com/almond-bot/axol@main"
         )
         assert commands[1][1:] == ("provision", "--no-reboot", "--require-rt")
         assert exits == [0]
@@ -712,7 +716,7 @@ def test_switching_channels(monkeypatch) -> None:
         assert on_main.start("release") == (True, None)
         assert on_main._update_task is not None
         await on_main._update_task
-        assert commands[0][-1] == "almond-axol[lerobot,sim]==1.0.0"
+        assert commands[0][-1] == "almond-axol[lerobot,sim,joint-tracker]==1.0.0"
 
         disabled = _updater(monkeypatch, index=False)
         assert disabled.start("main") == (False, "not a release install")

@@ -80,16 +80,16 @@ describe("AppShell", () => {
   })
 
   it("lists a section's sub-pages under it", () => {
-    render("/diagnostics/tuning", {
+    render("/diagnostics/calibration", {
       subNav: {
         under: "/diagnostics",
         items: [
           { to: "/diagnostics", label: "Live" },
-          { to: "/diagnostics/tuning", label: "Tuning" },
+          { to: "/diagnostics/calibration", label: "Calibration" },
         ],
       },
     })
-    expect(link("Tuning").getAttribute("aria-current")).toBe("page")
+    expect(link("Calibration").getAttribute("aria-current")).toBe("page")
     expect(link("Live").getAttribute("aria-current")).toBeNull()
   })
 
