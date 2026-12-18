@@ -48,15 +48,13 @@ import { SiteNav } from "@/components/site-nav"
 import { SuggestInput } from "@/components/suggest-input"
 import { HudText } from "@/components/vr/hud-text"
 import { MapPanel } from "@/components/vr/map-panel"
-import { SceneXR } from "@/components/vr/scene-xr"
 import { authorizeCert } from "@/lib/cert-accept"
 import { VR_HOST_HISTORY_STORAGE, loadHostHistory, recordHost } from "@/lib/host-history"
 import { hostCertAuthorizeVisible, usbCertOrigin } from "@/lib/usb-transport"
 import { cn } from "@/lib/utils"
 import { stepHold, type HoldState, useVrMap } from "@/lib/vr-map"
-import type { SceneDetail } from "@/lib/vr-scene-lod"
-import type { HeadVideo } from "@/lib/live-mesh"
 import { useSceneAnnounce, useVrSideSockets } from "@/lib/vr-side-sockets"
+import { cameraFeed } from "@/lib/vr-feeds"
 
 // Pin drei's <Text> (troika) to a locally-bundled font. By default troika
 // fetches its font from a jsdelivr CDN, which hangs forever on an offline LAN
@@ -241,11 +239,12 @@ function PoseVisualizer({ poseMode }: { poseMode: AxolPoseMode }) {
 // directly, so no per-frame VideoTexture upload ever crosses the WebGL
 // pipeline — the main-thread render loop cost of a feed is ~zero, which is
 // what keeps the headset's render (and thus the VR pose stream driving IK) at
-// full rate with several cameras live. A stereo overhead arrives as a single
-// side-by-side track ("overhead_sbs", packed on the robot so the headset runs
-// one decoder session instead of two) and is displayed with the
-// "stereo-left-right" layer layout — each lens sees its own eye. On a session
-// without layer support <XRLayer> falls back to an ordinary textured plane.
+// full rate with several cameras live. A stereo camera streaming both eyes
+// arrives as a single side-by-side track ("overhead_sbs", "left_arm_sbs",
+// packed on the robot so the headset runs one decoder session instead of two)
+// and is displayed with the "stereo-left-right" layer layout — each lens sees
+// its own eye. On a session without layer support it falls back to an
+// ordinary textured plane (see FeedScreen).
 //
 // All three feeds are shown at once: the overhead in the centre (true stereo
 // when the packed track streams) with the two wrist cams as bottom-corner
@@ -308,13 +307,64 @@ const _handRay = {
   right: { origin: new THREE.Vector3(), dir: new THREE.Vector3(), valid: false },
 }
 
+/**
+ * One feed screen: a compositor media layer (true stereo for a side-by-side
+ * track). On a session without layer support, <XRLayer> falls back to a plain
+ * video-textured mesh that ignores layout="stereo-left-right" and would
+ * squeeze the whole side-by-side frame into the screen, so a side-by-side
+ * feed there gets our own mesh with the texture cropped to the left eye
+ * (mono: WebGL can't split one quad across lenses).
+ */
+function FeedScreen({
+  meshRef,
+  video,
+  sbs,
+  layers,
+  renderOrder,
+  position,
+}: {
+  meshRef: RefObject<THREE.Mesh | null>
+  video: HTMLVideoElement
+  sbs: boolean
+  layers: boolean
+  renderOrder: number
+  position: [number, number, number]
+}) {
+  const fallback = sbs && !layers
+  const texture = useMemo(() => {
+    if (!fallback) return null
+    const tex = new THREE.VideoTexture(video)
+    tex.colorSpace = THREE.SRGBColorSpace
+    tex.repeat.set(0.5, 1)
+    return tex
+  }, [fallback, video])
+  useEffect(() => () => texture?.dispose(), [texture])
+  if (texture) {
+    return (
+      <mesh ref={meshRef} renderOrder={renderOrder} position={position}>
+        <planeGeometry />
+        <meshBasicMaterial map={texture} toneMapped={false} />
+      </mesh>
+    )
+  }
+  return (
+    <XRLayer
+      ref={meshRef}
+      src={video}
+      shape="quad"
+      layout={sbs ? "stereo-left-right" : "mono"}
+      renderOrder={renderOrder}
+      position={position}
+    />
+  )
+}
+
 function ImmersiveCameraFeed({
   wsRef,
   hostname,
   jointsRef,
   reanchorSeq,
   grabBlockedRef,
-  onHeadVideo,
 }: {
   wsRef: RefObject<WebSocket | null>
   hostname: string
@@ -325,8 +375,6 @@ function ImmersiveCameraFeed({
   // True while the map is open: the trigger points at the map then, so it
   // must not grab screens.
   grabBlockedRef: RefObject<boolean>
-  // Hands the head camera's <video> to the scene's live view (null: none).
-  onHeadVideo?: (head: HeadVideo | null) => void
 }) {
   const { gl } = useThree()
   const session = useXR((s) => s.session)
@@ -435,18 +483,6 @@ function ImmersiveCameraFeed({
     }
     if (changed) setVideos({ ...store })
   }, [streams])
-
-  // The head camera's <video> colors the scene's live view: the packed
-  // side-by-side track (left half), else a mono or left-eye track.
-  useEffect(() => {
-    if (!onHeadVideo) return
-    const sbs = videos["overhead_sbs"]
-    const mono = videos["overhead"] ?? videos["overhead_left"]
-    onHeadVideo(
-      sbs ? { video: sbs, leftHalf: true } : mono ? { video: mono, leftHalf: false } : null
-    )
-  }, [videos, onHeadVideo])
-  useEffect(() => () => onHeadVideo?.(null), [onHeadVideo])
 
   // Release the video elements when the feed unmounts.
   useEffect(() => {
@@ -595,11 +631,12 @@ function ImmersiveCameraFeed({
     // Overhead in the centre, wrist cams as bottom-corner PiPs (left →
     // bottom-left, right → bottom-right). Screens mount/unmount with their
     // streams; here we only (re)size and place whichever exist.
-    const sbs = !!videos["overhead_sbs"]
-    const overheadVideo = videos["overhead_sbs"] ?? videos["overhead"] ?? videos["overhead_left"]
-    fitWidth(overheadMesh, overheadVideo, sbs, "overhead", OVERHEAD_WIDTH, 0, FEED_Y)
-    fitWidth(aMesh, videos["left_arm"], false, "left", PIP_WIDTH, -PIP_X, PIP_Y)
-    fitWidth(bMesh, videos["right_arm"], false, "right", PIP_WIDTH, PIP_X, PIP_Y)
+    const head = cameraFeed(videos, "overhead")
+    const leftWrist = cameraFeed(videos, "left_arm")
+    const rightWrist = cameraFeed(videos, "right_arm")
+    fitWidth(overheadMesh, head.video, head.sbs, "overhead", OVERHEAD_WIDTH, 0, FEED_Y)
+    fitWidth(aMesh, leftWrist.video, leftWrist.sbs, "left", PIP_WIDTH, -PIP_X, PIP_Y)
+    fitWidth(bMesh, rightWrist.video, rightWrist.sbs, "right", PIP_WIDTH, PIP_X, PIP_Y)
     const robotGroup = robotGroupRef.current
     const robotHit = robotGroup?.visible ? robotHitRef.current : null
     if (robotGroup) {
@@ -752,29 +789,12 @@ function ImmersiveCameraFeed({
 
   // The screens mount/unmount with their videos: hiding a compositor media
   // layer requires destroying it (a placeholder mesh's `visible` flag has no
-  // effect on compositing), so each <XRLayer> exists exactly while its camera
+  // effect on compositing), so each screen exists exactly while its camera
   // has a (sticky) <video>.
-  const sbsVideo = videos["overhead_sbs"]
-  // Preference order: packed SBS (true stereo) > mono > legacy per-eye left
-  // (an older robot streaming separate overhead_left/right tracks — shown
-  // mono, since a media layer can't split across two videos).
-  const overheadVideo = sbsVideo ?? videos["overhead"] ?? videos["overhead_left"]
-
-  // On a session without compositor layers <XRLayer> falls back to a plain
-  // video-textured mesh that ignores layout="stereo-left-right", which would
-  // squeeze the full side-by-side frame into the panel. Render our own
-  // fallback mesh instead, with the texture cropped to the left eye — mono,
-  // like the legacy per-eye case (WebGL can't split one quad across lenses).
-  const layersEnabled = useXRSessionFeatureEnabled("layers")
-  const sbsFallback = session != null && !layersEnabled && sbsVideo != null
-  const sbsFallbackTexture = useMemo(() => {
-    if (!sbsFallback) return null
-    const tex = new THREE.VideoTexture(sbsVideo)
-    tex.colorSpace = THREE.SRGBColorSpace
-    tex.repeat.set(0.5, 1)
-    return tex
-  }, [sbsFallback, sbsVideo])
-  useEffect(() => () => sbsFallbackTexture?.dispose(), [sbsFallbackTexture])
+  const layers = useXRSessionFeatureEnabled("layers")
+  const head = cameraFeed(videos, "overhead")
+  const leftWrist = cameraFeed(videos, "left_arm")
+  const rightWrist = cameraFeed(videos, "right_arm")
 
   return (
     <>
@@ -788,38 +808,32 @@ function ImmersiveCameraFeed({
         {/* Distinct renderOrders keep the compositing order deterministic
             where the PiPs overlap the overhead (higher composites on top; the
             WebGL projection layer with the HUD is always last, i.e. above). */}
-        {session && overheadVideo && !sbsFallback && (
-          <XRLayer
-            ref={overheadMeshRef}
-            src={overheadVideo}
-            shape="quad"
-            layout={sbsVideo ? "stereo-left-right" : "mono"}
+        {session && head.video && (
+          <FeedScreen
+            meshRef={overheadMeshRef}
+            video={head.video}
+            sbs={head.sbs}
+            layers={layers}
             renderOrder={1}
             position={[0, FEED_Y, -FEED_DISTANCE]}
           />
         )}
-        {sbsFallback && (
-          <mesh ref={overheadMeshRef} renderOrder={1} position={[0, FEED_Y, -FEED_DISTANCE]}>
-            <planeGeometry />
-            <meshBasicMaterial map={sbsFallbackTexture} toneMapped={false} />
-          </mesh>
-        )}
-        {session && videos["left_arm"] && (
-          <XRLayer
-            ref={dualAMeshRef}
-            src={videos["left_arm"]}
-            shape="quad"
-            layout="mono"
+        {session && leftWrist.video && (
+          <FeedScreen
+            meshRef={dualAMeshRef}
+            video={leftWrist.video}
+            sbs={leftWrist.sbs}
+            layers={layers}
             renderOrder={2}
             position={[-PIP_X, PIP_Y, -FEED_DISTANCE]}
           />
         )}
-        {session && videos["right_arm"] && (
-          <XRLayer
-            ref={dualBMeshRef}
-            src={videos["right_arm"]}
-            shape="quad"
-            layout="mono"
+        {session && rightWrist.video && (
+          <FeedScreen
+            meshRef={dualBMeshRef}
+            video={rightWrist.video}
+            sbs={rightWrist.sbs}
+            layers={layers}
             renderOrder={3}
             position={[PIP_X, PIP_Y, -FEED_DISTANCE]}
           />
@@ -1304,48 +1318,12 @@ function HudTools({
 }
 
 // Headset-only settings, shown under the server's in the settings panel.
-const HEADSET_SETTING_DEFS: Record<
-  "scene" | "scene_detail" | "live_view" | "controllers_only",
-  AxolSettingDef
-> = {
-  scene: {
-    key: "scene",
-    label: "Scene",
-    type: "boolean",
-    help: "Show the map and the 3D scene around you.",
-    options: [],
-    min: null,
-    max: null,
-    step: null,
-    unit: "",
-  },
-  scene_detail: {
-    key: "scene_detail",
-    label: "Scene detail",
-    type: "select",
-    help: "Lower detail keeps the headset smooth.",
-    options: ["Low", "Normal", "High"],
-    min: null,
-    max: null,
-    step: null,
-    unit: "",
-  },
-  live_view: {
-    key: "live_view",
-    label: "Live view",
-    type: "boolean",
-    help: "Show what the head camera sees now, in full detail.",
-    options: [],
-    min: null,
-    max: null,
-    step: null,
-    unit: "",
-  },
+const HEADSET_SETTING_DEFS: Record<"controllers_only", AxolSettingDef> = {
   controllers_only: {
     key: "controllers_only",
     label: "Controllers only",
     type: "boolean",
-    help: "Keep sending the controllers but hide the cameras and the scene.",
+    help: "Keep sending the controllers but hide the cameras and the map.",
     options: [],
     min: null,
     max: null,
@@ -1353,42 +1331,6 @@ const HEADSET_SETTING_DEFS: Record<
     unit: "",
   },
 }
-
-const HEADSET_SETTINGS_STORAGE = "axolVrScene"
-
-interface HeadsetScene {
-  scene: boolean
-  detail: SceneDetail
-  /** Draw the live view over the scene. */
-  live: boolean
-}
-
-function loadHeadsetScene(): HeadsetScene {
-  try {
-    const raw = JSON.parse(localStorage.getItem(HEADSET_SETTINGS_STORAGE) ?? "{}") as {
-      scene?: unknown
-      detail?: unknown
-      live?: unknown
-    }
-    const detail =
-      raw.detail === "low" || raw.detail === "high" || raw.detail === "normal"
-        ? raw.detail
-        : "normal"
-    return { scene: raw.scene !== false, detail, live: raw.live !== false }
-  } catch {
-    return { scene: true, detail: "normal", live: true }
-  }
-}
-
-function saveHeadsetScene(value: HeadsetScene) {
-  try {
-    localStorage.setItem(HEADSET_SETTINGS_STORAGE, JSON.stringify(value))
-  } catch {
-    // Storage blocked: the setting lasts for this page only.
-  }
-}
-
-const DETAIL_LABEL: Record<SceneDetail, string> = { low: "Low", normal: "Normal", high: "High" }
 
 /**
  * Reads B and X for the headset's own shortcuts: a short press of B resets
@@ -1840,16 +1782,10 @@ export default function App() {
   const reengage = settings ? String(settings.values.reengage ?? "") : null
   const [xrError, setXrError] = useState<string | null>(null)
 
-  // Headset-only settings: the 3D scene and its detail (remembered), and
-  // Controllers only (this session only), which keeps poses streaming but
-  // closes the camera feeds, the scene and the map for a headset on a stand.
-  const [sceneSettings, setSceneSettings] = useState(loadHeadsetScene)
+  // Headset-only setting: Controllers only (this session only), which keeps
+  // poses streaming but closes the camera feeds and the map for a headset on
+  // a stand.
   const [controllersOnly, setControllersOnly] = useState(false)
-  // The head camera's <video> from the camera feeds, for the live view.
-  const headVideoRef = useRef<HeadVideo | null>(null)
-  const setHeadVideo = useCallback((head: HeadVideo | null) => {
-    headVideoRef.current = head
-  }, [])
   const viewRef = useRef<AxolViewMode>("full")
   useEffect(() => {
     viewRef.current = controllersOnly ? "controllers" : "full"
@@ -1861,14 +1797,12 @@ export default function App() {
   )
   const fullView = presenting && !controllersOnly
 
-  // Scene and lidar sockets, offered by the host's `scene` announce. A host
-  // without one (older, or no lidar and no depth cameras) leaves them closed.
+  // The lidar socket for the map, offered by the host's `scene` announce. A
+  // host without one (older, or no lidar) leaves it closed.
   const announce = useSceneAnnounce(wsRef, status === AxolConnectionStatus.Open)
   const side = useVrSideSockets({
     hostname,
-    scenePath: fullView && sceneSettings.scene ? (announce?.scene ?? null) : null,
-    lidarPath:
-      fullView && (sceneSettings.scene || announce?.nav) ? (announce?.lidar ?? null) : null,
+    lidarPath: fullView && announce?.nav ? (announce?.lidar ?? null) : null,
   })
   // The map needs a lidar on a saved map with navigation, and no recording
   // in progress (the map pauses the pose stream).
@@ -1894,41 +1828,7 @@ export default function App() {
   const handleX = useCallback(() => {
     if (vrMap.openRef.current) vrMap.stop()
   }, [vrMap])
-  const sceneAvailable = announce != null && (announce.scene != null || announce.lidar != null)
   const headsetRows: SettingsRow[] = [
-    ...(sceneAvailable
-      ? [
-          {
-            def: HEADSET_SETTING_DEFS.scene,
-            value: sceneSettings.scene,
-            onStep: () => {
-              const next = { ...sceneSettings, scene: !sceneSettings.scene }
-              setSceneSettings(next)
-              saveHeadsetScene(next)
-            },
-          },
-          {
-            def: HEADSET_SETTING_DEFS.scene_detail,
-            value: DETAIL_LABEL[sceneSettings.detail],
-            onStep: (direction: 1 | -1) => {
-              const order: SceneDetail[] = ["low", "normal", "high"]
-              const i = order.indexOf(sceneSettings.detail)
-              const next = { ...sceneSettings, detail: order[(i + direction + 3) % 3] }
-              setSceneSettings(next)
-              saveHeadsetScene(next)
-            },
-          },
-          {
-            def: HEADSET_SETTING_DEFS.live_view,
-            value: sceneSettings.live,
-            onStep: () => {
-              const next = { ...sceneSettings, live: !sceneSettings.live }
-              setSceneSettings(next)
-              saveHeadsetScene(next)
-            },
-          },
-        ]
-      : []),
     {
       def: HEADSET_SETTING_DEFS.controllers_only,
       value: controllersOnly,
@@ -2261,7 +2161,7 @@ export default function App() {
             />
             <ControllerShortcuts onShortB={handleShortB} onLongB={handleLongB} onX={handleX} />
             {/* Controllers only unmounts the feeds (closing their video
-                peer) and the scene; poses keep streaming. */}
+                peer) and the map; poses keep streaming. */}
             {!controllersOnly && (
               <ImmersiveCameraFeed
                 wsRef={wsRef}
@@ -2269,16 +2169,6 @@ export default function App() {
                 jointsRef={jointsRef}
                 reanchorSeq={reanchorSeq}
                 grabBlockedRef={vrMap.frozenRef}
-                onHeadVideo={setHeadVideo}
-              />
-            )}
-            {fullView && sceneSettings.scene && (announce?.scene || announce?.lidar) && (
-              <SceneXR
-                side={side}
-                detail={sceneSettings.detail}
-                recenterSeq={reanchorSeq}
-                live={sceneSettings.live}
-                headVideo={headVideoRef}
               />
             )}
             {vrMap.open && <MapPanel side={side} vrMap={vrMap} />}

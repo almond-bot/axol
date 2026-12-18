@@ -26,12 +26,6 @@ export const LIVE_UV_SCALE = 65534
 export const LIVE_UV_NONE = 0xffff
 /** The live view hides when its newest depth frame or video frame is older (ms). */
 export const LIVE_STALE_MS = 500
-/**
- * A triangle is dropped when its depths differ by more than this share of the
- * nearest one per grid step: a step from a cup to the table behind it, not a
- * surface seen at a slant.
- */
-export const LIVE_JUMP = 0.06
 
 export type LiveKind = "setup" | "frame"
 
@@ -247,53 +241,4 @@ export class LiveView {
       this.listeners.delete(listener)
     }
   }
-}
-
-/**
- * Whether the triangle with these three depths (m) is drawn: all have depth
- * and they agree within {@link LIVE_JUMP} of the nearest, per grid step.
- * Mirrors the live mesh's vertex shader (`lib/live-mesh.ts`).
- */
-export function liveTriangleOk(a: number, b: number, c: number, stride = 1): boolean {
-  const lo = Math.min(a, b, c)
-  const hi = Math.max(a, b, c)
-  return lo > 0 && hi - lo <= LIVE_JUMP * stride * lo
-}
-
-/** Grid vertex `(x, y)` at depth `d` in the camera's optical frame (m). */
-export function liveVertex(
-  K: readonly number[],
-  x: number,
-  y: number,
-  d: number
-): [number, number, number] {
-  return [((x - K[2]) / K[0]) * d, ((y - K[3]) / K[1]) * d, d]
-}
-
-/**
- * The triangles the live mesh draws, as grid vertex indices (three per
- * triangle), every `stride` grid cells. Two per cell: (0,0) (1,0) (0,1) and
- * (1,0) (1,1) (0,1). The GPU builds the same from the depth texture; this is
- * its reference.
- */
-export function liveTriangles(setup: LiveSetup, frame: LiveFrame, stride = 1): Uint32Array {
-  const { width: w, height: h, uv } = setup
-  const d = frame.depth
-  const out: number[] = []
-  const ok = (i: number) => uv[i * 2] >= 0
-  for (let y = 0; y + stride < h; y += stride) {
-    for (let x = 0; x + stride < w; x += stride) {
-      const a = y * w + x
-      const b = a + stride
-      const c = a + stride * w
-      const e = c + stride
-      for (const [i, j, k] of [
-        [a, b, c],
-        [b, e, c],
-      ]) {
-        if (ok(i) && ok(j) && ok(k) && liveTriangleOk(d[i], d[j], d[k], stride)) out.push(i, j, k)
-      }
-    }
-  }
-  return Uint32Array.from(out)
 }

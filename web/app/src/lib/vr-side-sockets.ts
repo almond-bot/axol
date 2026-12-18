@@ -1,33 +1,21 @@
 /**
- * The headset's scene and lidar sockets, opened next to the teleop socket.
+ * The headset's lidar socket, opened next to the teleop socket.
  *
  * The teleop server announces what it offers on the teleop socket as
  * `{"type": "scene", "value": {"scene": "/scene/ws" | null, "lidar":
- * "/lidar/ws" | null, "nav": bool}}` (plan 2.6). A host that announces
- * nothing (an older one, or a robot without a lidar or depth cameras) gets
- * no scene and no map: the VR app keeps working without them.
+ * "/lidar/ws" | null, "nav": bool}}` (plan 2.6). The headset draws no 3D
+ * scene, so it ignores `scene`. A host that announces nothing (an older one,
+ * or a robot without a lidar) gets no map: the VR app keeps working without
+ * it.
  *
- * - Scene socket (`/scene/ws`): a {@link SceneStream} that puts the SCN1
- *   chunks in a {@link SceneCloud} and keeps the 1 Hz status and 2 Hz camera
- *   poses (`lib/scene-protocol.ts`). The host starts a headset at LOD 1,
- *   300k points and 1 MB/s. The headset then sends its own view.
- * - Lidar socket (`/lidar/ws?map=1&points=4000`): the saved or live map into
- *   a {@link LidarMap}, the robot's pose on it and the navigation status.
- *   The headset sends the `nav-*` requests of `lib/nav-protocol.ts` on it,
- *   and the replies meant for it go to `navReplies`.
- *
- * Both connect on the VR port (8000), so they work over Wi-Fi, a USB tunnel
- * or a Funnel the same way the teleop socket does.
+ * The lidar socket (`/lidar/ws?map=1&points=4000`) puts the saved or live map
+ * into a {@link LidarMap}, with the robot's pose on it and the navigation
+ * status. The headset sends the `nav-*` requests of `lib/nav-protocol.ts` on
+ * it, and the replies meant for it go to `navReplies`. It connects on the VR
+ * port (8000), so it works over Wi-Fi, a USB tunnel or a Funnel the same way
+ * the teleop socket does.
  */
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type RefObject,
-} from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
 import { resolveAuthority, type AxolSceneAnnounce } from "@almond/axol-vr-client"
 import {
   isMapChunk,
@@ -39,9 +27,6 @@ import {
   parseMapTrail,
   type LidarMapStatus,
 } from "@/lib/lidar-map"
-import { SceneCloud } from "@/lib/scene-cloud"
-import { SceneStream, type SceneSnapshot } from "@/lib/scene-stream"
-import type { SceneStatus } from "@/lib/scene-protocol"
 import { NavReplies, parseNavReply, type NavCommand } from "@/lib/nav-protocol"
 
 /** The `scene` announce from the teleop socket, or null when `msg` isn't one. */
@@ -61,18 +46,6 @@ export function sideSocketUrl(host: string, path: string, query: string, port = 
 
 /** Lidar socket query (plan 2.6): the map, and small scans. */
 export const VR_LIDAR_QUERY = "map=1&points=4000"
-
-// ---------------------------------------------------------------- scene
-
-/**
- * Points the headset's scene buffers hold: the Quest's 300k drawn points,
- * plus room for the cloud's per-chunk headroom.
- */
-export const VR_SCENE_CAPACITY = 450_000
-
-const OFF_SNAPSHOT: SceneSnapshot = { link: "off", status: null }
-const noSubscribe = () => () => {}
-const offSnapshot = () => OFF_SNAPSHOT
 
 // ---------------------------------------------------------------- sockets
 
@@ -166,12 +139,6 @@ export function useSceneAnnounce(
 }
 
 export interface VrSideSockets {
-  /**
-   * The scene link while the scene socket is open: its cloud, camera poses,
-   * and `setView`, `reset` and `pause`. Read it from a frame loop.
-   */
-  sceneStream: SceneStream | null
-  sceneStatus: SceneStatus | null
   map: LidarMap
   mapStatus: LidarMapStatus | null
   /** `nav-preview` and `nav-error` replies sent to this headset. */
@@ -180,17 +147,14 @@ export interface VrSideSockets {
 }
 
 /**
- * Open the scene socket while `scenePath` is set and the lidar socket while
- * `lidarPath` is set (both from the announce, and only while the headset
- * shows the scene or the map).
+ * Open the lidar socket while `lidarPath` is set (from the announce, and only
+ * while the headset can show the map).
  */
 export function useVrSideSockets({
   hostname,
-  scenePath,
   lidarPath,
 }: {
   hostname: string
-  scenePath: string | null
   lidarPath: string | null
 }): VrSideSockets {
   const map = useMemo(() => new LidarMap(), [])
@@ -198,27 +162,7 @@ export function useVrSideSockets({
   const [mapStatus, setMapStatus] = useState<LidarMapStatus | null>(null)
   const navReplies = useMemo(() => new NavReplies(), [])
 
-  const sceneUrl = hostname && scenePath ? sideSocketUrl(hostname, scenePath, "") : null
   const lidarUrl = hostname && lidarPath ? sideSocketUrl(hostname, lidarPath, VR_LIDAR_QUERY) : null
-
-  // One stream per scene URL. Stopping it (the scene turned off, or the
-  // headset left the session) drops the scene.
-  const sceneStream = useMemo(
-    () =>
-      sceneUrl
-        ? new SceneStream({ url: sceneUrl, cloud: new SceneCloud(VR_SCENE_CAPACITY) })
-        : null,
-    [sceneUrl]
-  )
-  useEffect(() => {
-    if (!sceneStream) return
-    sceneStream.start()
-    return () => sceneStream.stop()
-  }, [sceneStream])
-  const sceneSnapshot = useSyncExternalStore(
-    sceneStream?.subscribe ?? noSubscribe,
-    sceneStream?.getSnapshot ?? offSnapshot
-  )
 
   useEffect(() => {
     if (!lidarUrl) return
@@ -283,8 +227,6 @@ export function useVrSideSockets({
   const sendNav = useCallback((msg: NavCommand) => navSend.current(JSON.stringify(msg)), [])
 
   return {
-    sceneStream,
-    sceneStatus: sceneSnapshot.status,
     map,
     mapStatus,
     navReplies,

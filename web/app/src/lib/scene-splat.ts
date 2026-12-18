@@ -20,9 +20,8 @@
  * so the cells are at most `cell / sqrt(max |n_i|)` apart.
  *
  * The control panel (`lib/scene-points.ts`) includes these chunks in its
- * point shader. The headset keeps square points, which cost the Quest less
- * (`components/vr/scene-xr.tsx`). The helpers mirror the shader so the
- * numbers test on their own.
+ * point shader. The helpers mirror the shader so the numbers test on their
+ * own.
  */
 
 /** Disc radius in cells for a cell on a plane facing an axis. */

@@ -7,43 +7,8 @@ import {
   sideSocketUrl,
   useSceneAnnounce,
   useVrSideSockets,
-  VR_SCENE_CAPACITY,
   type VrSideSockets,
 } from "./vr-side-sockets"
-
-/** An SCN1 chunk (see scene-protocol.ts). */
-function chunk({
-  epoch = 1,
-  flags = 0,
-  c = [0, 0, 0],
-  lod = 0,
-  cells = [] as number[],
-}: {
-  epoch?: number
-  flags?: number
-  c?: number[]
-  lod?: number
-  cells?: number[]
-} = {}): ArrayBuffer {
-  const n = cells.length
-  const buf = new ArrayBuffer(28 + 7 * n)
-  const v = new DataView(buf)
-  v.setUint32(0, 0x314e4353, true)
-  v.setUint32(4, epoch, true)
-  v.setUint32(8, flags, true)
-  v.setInt16(12, c[0], true)
-  v.setInt16(14, c[1], true)
-  v.setInt16(16, c[2], true)
-  v.setUint8(18, lod)
-  v.setUint32(20, 1, true)
-  v.setUint32(24, n, true)
-  cells.forEach((idx, i) => {
-    v.setUint16(28 + 2 * i, idx, true)
-    v.setUint8(28 + 2 * n + 3 * i, 255)
-    v.setUint16(28 + 5 * n + 2 * i, 7, true)
-  })
-  return buf
-}
 
 describe("announce", () => {
   it("reads the scene announce and ignores anything else", () => {
@@ -109,7 +74,7 @@ class FakeWebSocket {
 describe("useVrSideSockets", () => {
   let root: Root
   const probe: { side: VrSideSockets | null } = { side: null }
-  function Probe(props: { hostname: string; scenePath: string | null; lidarPath: string | null }) {
+  function Probe(props: { hostname: string; lidarPath: string | null }) {
     probe.side = useVrSideSockets(props)
     return null
   }
@@ -127,33 +92,21 @@ describe("useVrSideSockets", () => {
     vi.useRealTimers()
   })
 
-  it("opens nothing without an announce (a robot with no lidar or depth cameras)", async () => {
-    await act(async () =>
-      root.render(<Probe hostname="robot.local" scenePath={null} lidarPath={null} />)
-    )
+  it("opens nothing without a lidar", async () => {
+    await act(async () => root.render(<Probe hostname="robot.local" lidarPath={null} />))
     expect(FakeWebSocket.instances).toEqual([])
     // Sending is harmless.
     probe.side!.sendNav({ type: "nav-stop" })
-    expect(probe.side!.sceneStream).toBe(null)
     expect(probe.side!.mapStatus).toBe(null)
-    expect(probe.side!.sceneStatus).toBe(null)
   })
 
-  it("opens both sockets on the VR port and carries nav requests", async () => {
-    await act(async () =>
-      root.render(<Probe hostname="robot.local" scenePath="/scene/ws" lidarPath="/lidar/ws" />)
-    )
-    const urls = FakeWebSocket.instances.map((w) => w.url).sort()
-    expect(urls).toEqual([
+  it("opens the lidar socket on the VR port and carries nav requests", async () => {
+    await act(async () => root.render(<Probe hostname="robot.local" lidarPath="/lidar/ws" />))
+    expect(FakeWebSocket.instances.map((w) => w.url)).toEqual([
       "wss://robot.local:8000/lidar/ws?map=1&points=4000",
-      "wss://robot.local:8000/scene/ws",
     ])
-    const lidar = FakeWebSocket.instances.find((w) => w.url.includes("lidar"))!
-    const scene = FakeWebSocket.instances.find((w) => w.url.includes("scene"))!
-    act(() => {
-      lidar.onopen!()
-      scene.onopen!()
-    })
+    const lidar = FakeWebSocket.instances[0]
+    act(() => lidar.onopen!())
     probe.side!.sendNav({ type: "nav-goto", targets: [{ waypoint: "bench" }], loop: false })
     expect(JSON.parse(lidar.sent[0])).toEqual({
       type: "nav-goto",
@@ -203,45 +156,14 @@ describe("useVrSideSockets", () => {
       { type: "nav-error", request: "nav-goto", message: "No map loaded." },
     ])
 
-    // A scene chunk lands in the cloud, and the headset's view goes out.
-    const stream = probe.side!.sceneStream!
-    expect(stream.cloud.capacity).toBe(VR_SCENE_CAPACITY)
-    act(() => scene.onmessage!({ data: chunk({ cells: [1, 2] }) } as MessageEvent))
-    expect(stream.cloud.count).toBe(2)
-    stream.setView({ lod: 1, budget: 200_000, focus: [1, 0, 0], fine: true })
-    expect(JSON.parse(scene.sent.at(-1)!)).toEqual({
-      type: "view",
-      lod: 1,
-      budget: 200_000,
-      focus: [1, 0, 0],
-      fine: true,
-      live: false,
-      // The headset takes neither the point clouds nor the earlier views.
-      clouds: false,
-      views: false,
-    })
-    act(() =>
-      scene.onmessage!({
-        data: JSON.stringify({ type: "status", state: "live", frame: "base", voxel: 0.02 }),
-      } as MessageEvent)
-    )
-    expect(probe.side!.sceneStatus?.frame).toBe("base")
-
-    // Turning the scene off closes its socket and drops the scene.
-    await act(async () =>
-      root.render(<Probe hostname="robot.local" scenePath={null} lidarPath="/lidar/ws" />)
-    )
-    expect(scene.closed).toBe(true)
-    expect(lidar.closed).toBe(false)
-    expect(probe.side!.sceneStream).toBe(null)
-    expect(stream.cloud.count).toBe(0)
-    expect(probe.side!.sceneStatus).toBe(null)
+    // Leaving the map closes the socket.
+    await act(async () => root.render(<Probe hostname="robot.local" lidarPath={null} />))
+    expect(lidar.closed).toBe(true)
+    expect(probe.side!.mapStatus).toBe(null)
   })
 
   it("reconnects a dropped socket", async () => {
-    await act(async () =>
-      root.render(<Probe hostname="robot.local" scenePath={null} lidarPath="/lidar/ws" />)
-    )
+    await act(async () => root.render(<Probe hostname="robot.local" lidarPath="/lidar/ws" />))
     expect(FakeWebSocket.instances).toHaveLength(1)
     act(() => FakeWebSocket.instances[0].onclose!())
     await act(async () => vi.advanceTimersByTime(2100))

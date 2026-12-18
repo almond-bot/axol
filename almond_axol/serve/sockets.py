@@ -1,26 +1,27 @@
 """The lidar and 3D-scene WebSockets, shared by the panel and the VR server.
 
-The same handlers serve both ports:
-
 ==================  ==================  ====================================
 Panel (:8001)       VR server (:8000)   What
 ==================  ==================  ====================================
 ``/api/lidar/ws``   ``/lidar/ws``       Lidar scans, live map, navigation
                                         (:mod:`.lidar_link`)
-``/api/scene/ws``   ``/scene/ws``       The fused 3D scene (:mod:`.scene_link`)
+``/api/scene/ws``   (none)              The fused 3D scene (:mod:`.scene_link`)
 ==================  ==================  ====================================
 
-The VR port matters because the headset reaches it over USB and Funnel as
-well as the LAN. :func:`install_vr_routes` mounts both on a
-:class:`~almond_axol.vr.server.VRServer` before it starts and announces them
-to headsets on connect::
+The headset draws no 3D scene, only the lidar map it drives from, so the VR
+port carries the lidar socket alone. The VR port matters because the headset
+reaches it over USB and Funnel as well as the LAN.
+:func:`install_vr_routes` mounts it on a
+:class:`~almond_axol.vr.server.VRServer` before it starts and announces it to
+headsets on connect::
 
-    {"type": "scene", "value": {"scene": "/scene/ws", "lidar": "/lidar/ws" | null,
+    {"type": "scene", "value": {"scene": null, "lidar": "/lidar/ws" | null,
                                 "nav": bool}}
 
-``lidar`` is null without a lidar (real or simulated). ``nav`` says this
-robot can navigate (it has a lidar); whether a saved map is loaded right now
-is the lidar status's ``map.nav`` (non-null on a saved map). An older host
+``scene`` is always null: a headset app that still draws a scene finds none
+to open. ``lidar`` is null without a lidar (real or simulated). ``nav`` says
+this robot can navigate (it has a lidar); whether a saved map is loaded right
+now is the lidar status's ``map.nav`` (non-null on a saved map). An older host
 announces nothing, and the headset hides these features.
 
 Both ports use one :class:`~.lidar_link.LidarHub` and one
@@ -50,8 +51,7 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-# Paths on the VR server's port.
-VR_SCENE_PATH = "/scene/ws"
+# The lidar socket's path on the VR server's port.
 VR_LIDAR_PATH = "/lidar/ws"
 # The longest client text message the scene socket reads.
 MAX_TEXT = 65_536
@@ -387,7 +387,7 @@ async def scene_socket(
 def vr_announce(lidar_present: bool) -> dict[str, Any]:
     """The ``scene`` announce value for a headset (see the module docs)."""
     return {
-        "scene": VR_SCENE_PATH,
+        "scene": None,
         "lidar": VR_LIDAR_PATH if lidar_present else None,
         "nav": bool(lidar_present),
     }
@@ -397,21 +397,13 @@ def install_vr_routes(
     server: VRServer,
     *,
     lidar_hub: LidarHub | None = None,
-    scene_hub: SceneHub | None = None,
     lidar_present: Callable[[], bool] = lidar_configured,
 ) -> None:
-    """Serve the scene and lidar sockets on the VR port and announce them.
+    """Serve the lidar socket on the VR port and announce it.
 
-    Call before ``server.enable()``. Hubs default to :func:`process_hubs`.
+    Call before ``server.enable()``. The hub defaults to :func:`process_hubs`'s.
     """
-    if lidar_hub is None or scene_hub is None:
-        default_lidar, default_scene = process_hubs()
-        lidar_hub = lidar_hub or default_lidar
-        scene_hub = scene_hub or default_scene
-    lidar, scene = lidar_hub, scene_hub
-
-    async def scene_route(websocket: WebSocket) -> None:
-        await scene_socket(websocket, scene, dict(websocket.query_params), client="vr")
+    lidar = lidar_hub if lidar_hub is not None else process_hubs()[0]
 
     async def lidar_route(websocket: WebSocket) -> None:
         await lidar_socket(websocket, lidar, dict(websocket.query_params))
@@ -423,6 +415,5 @@ def install_vr_routes(
             present = False
         return vr_announce(present)
 
-    server.add_route(VR_SCENE_PATH, scene_route)
     server.add_route(VR_LIDAR_PATH, lidar_route)
     server.set_announce("scene", announce)

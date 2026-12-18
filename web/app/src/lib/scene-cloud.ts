@@ -752,7 +752,7 @@ export const AGE_SHADE_FLOOR = 0.8
 /**
  * How bright a point of age `age` (s) is drawn: full for what the cameras
  * see now, fading to `floor` for what they saw minutes ago. Mirrors the
- * shaders in `lib/scene-points.ts` and `components/vr/scene-xr.tsx`.
+ * shader in `lib/scene-points.ts`.
  */
 export function ageShade(age: number, floor = AGE_SHADE_FLOOR, fresh = 3, old = 180): number {
   if (!(age > fresh)) return 1

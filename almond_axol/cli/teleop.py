@@ -626,17 +626,17 @@ async def _run_jelly_only(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> Non
 
 
 def _install_vr_routes(server: Any) -> None:
-    """Serve the 3D scene and the lidar (map, navigation) on the VR port too.
+    """Serve the lidar (map, navigation) on the VR port too.
 
     The headset reaches the VR port over USB and Funnel as well as the LAN.
-    Best-effort: without the serve stack the headset just shows no scene.
+    Best-effort: without the serve stack the headset just shows no map.
     """
     try:
         from ..serve.sockets import install_vr_routes
 
         install_vr_routes(server)
     except Exception as exc:  # noqa: BLE001 - the headset still drives the arms
-        _logger.warning("teleop: the headset won't get the 3D scene (%s)", exc)
+        _logger.warning("teleop: the headset won't get the map (%s)", exc)
 
 
 def _session_urdf(cfg: TeleopCmdConfig) -> str | None:

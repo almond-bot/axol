@@ -32,8 +32,9 @@ When the robot [keeps Teleop ready](/guides/control-panel#keep-teleop-ready), th
 
 When camera video is on, the robot's cameras appear as screens over passthrough. Camera video is on with [`axol teleop --cameras`](/cli/teleop), with [`axol collect-data`](/cli/collect-data), or when cameras are assigned in the control panel's [Cameras tab](/guides/control-panel#cameras).
 
-- The overhead camera is in the center. A stereo ZED X overhead camera shows in 3D.
+- The overhead camera is in the center.
 - The left and right wrist cameras are in the bottom corners.
+- A stereo camera that streams both eyes, such as the ZED X Mini head camera or a ZED X Nano wrist camera, shows in 3D.
 - Only the cameras being streamed appear.
 - **Connecting cameras…** shows until every streamed camera has sent its first frame.
 
@@ -52,18 +53,6 @@ A small 3D model of Axol stands below the overhead camera screen. It shows where
 - You see the model from behind, so its left arm is on your left.
 - The model follows the robot whether or not arm tracking is engaged.
 - Move and resize the model like a camera screen, and press **B** to put it back.
-
-## The scene around you
-
-During Teleop, the headset draws the robot's surroundings around you. With a lidar, you see the lidar map. With depth cameras, you see the [3D scene](/operations/teleop#the-3d-scene) in color, the same one the control panel shows.
-
-- When the session starts, the scene is placed so the head camera is where your head is. You see what Axol sees, from where Axol stands.
-- The scene stays fixed in the room, like the camera screens. A ring with an arrow marks where the robot is as it drives.
-- Press **B** to place the scene around you again.
-- Older parts of the scene look darker and greyer.
-- With **Live view** on, what the head camera sees now is drawn over the scene, as sharp as the head camera's video.
-
-Turn the scene off with **Scene** in [session settings](#session-settings). If the headset stutters, set **Scene detail** to `Low`.
 
 ## Map
 
@@ -99,7 +88,7 @@ Hold **B**, or press **Map** on the HUD, to open the map. A small copy of the ma
 | 5 | X | Return the arms to the rest pose. Cancels a recording countdown. While recording, asks to discard the episode. With the [map](#map) open, stops the robot. |
 | 6 | A | In teleop with the parcel gripper, tucks both arms in and freezes them. See [Tucking the arms](#arm-stow). In data collection, starts recording, or while recording, asks to save the episode. |
 | 7 | Y | Exit VR. The arms stop and hold their position. |
-| | B (right) | Reset the camera screens and the [scene](#the-scene-around-you). Hold it to open the [map](#map). |
+| | B (right) | Reset the camera screens. Hold it to open the [map](#map). |
 | | Left thumbstick | Drive [Jelly](#jelly) forward, back and sideways. |
 | | Right thumbstick, left or right | Turn Jelly. |
 | | Right thumbstick, forward or back | Raise or lower Jelly's lift. |
@@ -322,10 +311,7 @@ You can change these settings during a session. Open them with the **Settings** 
 | **Grip force** (Nm) | How hard a closed gripper squeezes, on both hands. Real robot only. |
 | **Reach scale** (×) | Hand motion multiplier. Above 1 extends your reach, below 1 gives finer control. |
 | **Arm speed** (rev/s) | Joint speed limit while tracking. Lower it for slow, careful work. |
-| **Scene** | Shows the lidar map and the 3D scene around you. See [The scene around you](#the-scene-around-you). |
-| **Scene detail** | `Low`, `Normal` or `High`. Lower detail keeps the headset smooth. `Low` also hides the 1 cm cells around the grippers. |
-| **Live view** | Shows what the head camera sees now over the scene, in full detail. Needs the head camera's video. |
-| **Controllers only** | Keeps sending the controllers but hides the cameras and the scene. Use it with the [headset off your head](/operations/teleop#controllers-with-the-headset-off). |
+| **Controllers only** | Keeps sending the controllers but hides the cameras and the map. Use it with the [headset off your head](/operations/teleop#controllers-with-the-headset-off). |
 
 On the control panel, click the **Session settings** header to open the card. On the **Teleop** page, press **Session settings** on the 3D view. It files the settings under **Arms**, **Haptics** and **Box mode**. The other box mode settings show while **Box mode** is on. **Body ticks** and **Haptic push** show while **Haptics** is on.
 

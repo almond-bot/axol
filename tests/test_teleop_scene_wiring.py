@@ -166,14 +166,14 @@ def test_the_sim_arms_feel_the_table() -> None:
         assert float(right.max()) == 0.0
 
 
-def test_vr_server_serves_the_scene_and_lidar() -> None:
+def test_vr_server_serves_the_lidar_but_no_scene() -> None:
     from almond_axol.vr.config import VRServerConfig
     from almond_axol.vr.server import VRServer
 
     server = VRServer(VRServerConfig(port=0))
     teleop_cli._install_vr_routes(server)  # noqa: SLF001
     paths = {p for p, _ in server._routes}  # noqa: SLF001
-    assert {"/scene/ws", "/lidar/ws"} <= paths
+    assert "/lidar/ws" in paths and "/scene/ws" not in paths
     assert "scene" in server._announce  # noqa: SLF001
 
 

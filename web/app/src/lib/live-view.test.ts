@@ -4,18 +4,11 @@ import {
   gradientDecode,
   inflate,
   liveMessageKind,
-  liveTriangleOk,
-  liveTriangles,
-  liveVertex,
   LIVE_STALE_MS,
   LiveView,
   parseLiveFrame,
   parseLiveSetup,
-  type LiveFrame,
-  type LiveSetup,
 } from "./live-view"
-import { Matrix4 } from "three"
-import { LIVE_HIDE_GLSL, LiveMesh, liveHideUniforms } from "./live-mesh"
 
 // From almond_axol.scene.live.encode_setup / encode_frame: a 6 x 4 grid with
 // K = (5, 5, 2.5, 1.5), cell-center UVs and no UV at (0, 0); a frame at 1 m
@@ -131,97 +124,5 @@ describe("LiveView", () => {
     expect(view.setup).toBeNull()
     expect(view.frame).toBeNull()
     expect(view.fresh()).toBe(false)
-  })
-})
-
-describe("live mesh", () => {
-  async function decoded(): Promise<[LiveSetup, LiveFrame]> {
-    const setup = (await parseLiveSetup(bytes(SETUP_B64), unzip))!
-    const frame = (await parseLiveFrame(bytes(FRAME_B64), unzip))!
-    return [setup, frame]
-  }
-
-  it("keeps triangles on a surface and drops steps and holes", () => {
-    expect(liveTriangleOk(1, 1.01, 1.02)).toBe(true)
-    expect(liveTriangleOk(1, 1, 1.5)).toBe(false)
-    expect(liveTriangleOk(0, 1, 1)).toBe(false)
-    // A coarser grid allows a larger step between its vertices.
-    expect(liveTriangleOk(1, 1, 1.1)).toBe(false)
-    expect(liveTriangleOk(1, 1, 1.1, 2)).toBe(true)
-  })
-
-  it("places a grid vertex along its ray", () => {
-    expect(liveVertex([5, 5, 2.5, 1.5], 2.5, 1.5, 2)).toEqual([0, 0, 2])
-    expect(liveVertex([5, 5, 2.5, 1.5], 5, 1.5, 2)).toEqual([1, 0, 2])
-  })
-
-  it("builds the triangles the GPU draws", async () => {
-    const [setup, frame] = await decoded()
-    const tris = liveTriangles(setup, frame)
-    // 5 x 3 cells, two triangles each, less those touching (0,0) without a UV,
-    // (2,1) without depth and (5,3) across the step.
-    const all = 5 * 3 * 2
-    const touches = (v: number) => {
-      let n = 0
-      for (let t = 0; t < tris.length; t += 3)
-        if (tris[t] === v || tris[t + 1] === v || tris[t + 2] === v) n++
-      return n
-    }
-    expect(tris.length % 3).toBe(0)
-    expect(touches(0)).toBe(0)
-    expect(touches(1 * 6 + 2)).toBe(0)
-    expect(touches(3 * 6 + 5)).toBe(0)
-    // (0,0) is in 1 triangle, (2,1) in 6, (5,3) in 1.
-    expect(tris.length / 3).toBe(all - 1 - 6 - 1)
-    expect(liveTriangles(setup, frame, 2).length / 3).toBeLessThan(tris.length / 3)
-  })
-
-  it("loads a setup and frame into one instanced mesh", async () => {
-    const [setup, frame] = await decoded()
-    const live = new LiveMesh()
-    expect(live.ready).toBe(false)
-    live.setSetup(setup)
-    expect(live.mesh.geometry.instanceCount).toBe(5 * 3)
-    live.setFrame(frame)
-    expect(live.mesh.matrix.elements[12]).toBeCloseTo(0.1, 6)
-    expect(live.mesh.matrix.elements[14]).toBeCloseTo(1.25, 6)
-    expect(live.ready).toBe(false)
-    live.setVideo({} as never, true)
-    expect(live.ready).toBe(true)
-    expect(live.mesh.material.uniforms.uUvRect.value).toEqual([0, 0, 0.5, 1])
-    // A frame for another setup is ignored.
-    live.setFrame({ ...frame, setup: 8, seq: 12, m: Array(12).fill(0) })
-    expect(live.mesh.matrix.elements[12]).toBeCloseTo(0.1, 6)
-    const half = new LiveMesh(2)
-    half.setSetup(setup)
-    expect(half.mesh.geometry.instanceCount).toBe(2 * 1)
-    live.dispose()
-    half.dispose()
-  })
-
-  it("tells the scene's points where the live view hides them", async () => {
-    const [setup, frame] = await decoded()
-    const hide = liveHideUniforms()
-    const live = new LiveMesh(1, hide)
-    live.setSetup(setup)
-    live.setFrame(frame)
-    expect(hide.uLiveDepth.value).not.toBeNull()
-    expect(hide.uLiveSize.value.toArray()).toEqual([setup.width, setup.height])
-    expect(hide.uLiveK.value.toArray()).toEqual([...setup.K])
-    // The scene-to-camera matrix undoes the frame's pose.
-    const round = new Matrix4().multiplyMatrices(hide.uLiveFromScene.value, live.mesh.matrix)
-    round.elements.forEach((v, i) => expect(v).toBeCloseTo(new Matrix4().elements[i], 6))
-    // Points hide only while the surface shows.
-    live.show(true)
-    expect(hide.uLiveOn.value).toBe(0)
-    live.setVideo({} as never, false)
-    live.show(true)
-    expect(hide.uLiveOn.value).toBe(1)
-    live.show(false)
-    expect(hide.uLiveOn.value).toBe(0)
-    live.show(true)
-    live.dispose()
-    expect(hide.uLiveOn.value).toBe(0)
-    expect(LIVE_HIDE_GLSL).toContain("bool liveHides(vec3 p)")
   })
 })
