@@ -9,15 +9,22 @@ wrist stops the stream only at certain poses, which the 5-second
 camera, and streams all of them in one ``gst-launch-1.0`` pipeline at
 1920x1200 and 60 fps (the zed-gstreamer ``zedxonesrc`` / ``zedsrc`` sources
 into ``fpsdisplaysink``, which reports each camera's frame rate every 2 s). A
-watchdog thread recovers the stream the way an operator would:
+watchdog thread fails the check at the first camera failure:
 
-* a camera that reports no frames for :data:`STALL_S` is a *stream stop*: the
-  pipeline is killed, the camera service restarted, and the pipeline started
-  again;
-* a pipeline that exits, or that doesn't get frames from every camera within
-  :data:`START_TIMEOUT_S`, is a *failed start*: it is retried after
-  :data:`RETRY_DELAY_S`, and every :data:`FAILED_STARTS_BEFORE_RESTART` failed
-  starts in a row also restart the camera service.
+* once every camera has streamed, a camera that reports no frames for
+  :data:`STALL_S` (or a pipeline that exits) is a *stream stop*: the pipeline
+  is killed, nothing is restarted, and the check has failed;
+* before that, a pipeline that exits, or that doesn't get frames from every
+  camera within :data:`START_TIMEOUT_S`, is a *failed start*: it is retried
+  after :data:`RETRY_DELAY_S`, and every :data:`FAILED_STARTS_BEFORE_RESTART`
+  failed starts in a row also restart the camera service. Cameras that still
+  haven't all streamed :data:`START_DEADLINE_S` after the check started fail
+  it too.
+
+The host diagnostic polls :attr:`CameraStreamCheck.failure` and stops its run
+when it is set. A check that ends with the cameras not streaming (stopped
+during a failed start) counts as failed as well, so the host can exit with an
+error instead of a pass.
 
 A follower on the kernel log (``dmesg -w``) collects the camera link's error
 lines (sensor, deserializer and camera IMU errors), which show the instant a
@@ -71,6 +78,9 @@ START_TIMEOUT_S = 30.0
 RETRY_DELAY_S = 5.0
 # This many failed starts in a row also restart the camera service.
 FAILED_STARTS_BEFORE_RESTART = 3
+# Every camera must have streamed this soon after the check starts, or the
+# check fails (room for three failed starts and one service restart).
+START_DEADLINE_S = 120.0
 # A 2 s report below this rate counts as slow (90% of 60 fps).
 SLOW_FPS = 54.0
 # Reports this soon after a (re)start are warm-up and don't count as slow.
@@ -146,6 +156,8 @@ class StreamStop:
     recovered_at: float | None = None
     service_restarts: int = 0
     failed_starts: int = 0
+    # This stop failed the check, which ended the host's test.
+    ended_test: bool = False
 
 
 @dataclass
@@ -184,6 +196,10 @@ class StreamState:
         self.run_started: float | None = None
         self.failed_in_a_row = 0
         self.service_restarts = 0
+        # True once every camera has reported in one pipeline run.
+        self.streamed = False
+        # The stop that failed the check (see poll and close).
+        self.failure: StreamStop | None = None
 
     # The host diagnostic's progress.
     def note_step(self, label: str, now: float) -> None:
@@ -211,10 +227,11 @@ class StreamState:
             return
         cam.run_frames = rendered
         cam.last_report = now
+        everyone = all(c.last_report is not None for c in self.cameras.values())
+        if everyone:
+            self.streamed = True
         stop = self.open_stop()
-        if stop is not None and all(
-            c.last_report is not None for c in self.cameras.values()
-        ):
+        if stop is not None and everyone:
             stop.recovered_at = now
             self.failed_in_a_row = 0
         if self.run_started is not None and now - self.run_started < WARMUP_S:
@@ -232,17 +249,34 @@ class StreamState:
     def poll(self, now: float, exited: bool) -> str | None:
         """What the watchdog should do now: ``"stop"``, ``"failed"`` or None.
 
-        ``"stop"``: a streaming camera went quiet (or the pipeline exited after
-        every camera reported). ``"failed"``: the pipeline exited, or timed
-        out, before every camera reported.
+        ``"stop"``: the check has failed (see :attr:`failure`) and the
+        watchdog stops streaming. That is a streaming camera going quiet (or
+        the pipeline exiting after every camera reported), or the cameras
+        not all streaming by :data:`START_DEADLINE_S`. ``"failed"``: the
+        pipeline exited, or timed out, before every camera reported, and is
+        retried.
         """
-        if self.run_started is None:
+        if self.run_started is None or self.failure is not None:
             return None
         reported = [c for c in self.cameras.values() if c.last_report is not None]
         everyone = len(reported) == len(self.cameras)
         quiet = [c for c in reported if now - c.last_report >= STALL_S]
         if everyone and (exited or quiet) and self.open_stop() is None:
             self._record_stop(now)
+            self._fail(self.stops[-1])
+            return "stop"
+        if not self.streamed and now - self.started >= START_DEADLINE_S:
+            stop = self.open_stop()
+            if stop is None:
+                stop = StreamStop(
+                    at=self.started,
+                    order=[],
+                    still_streaming=[],
+                    step=self.step_at(self.started),
+                    failed_start=True,
+                )
+                self.stops.append(stop)
+            self._fail(stop)
             return "stop"
         if quiet and not everyone:
             # Some cameras came back after a stop and then went quiet again
@@ -251,6 +285,16 @@ class StreamState:
         if exited or (not everyone and now - self.run_started >= START_TIMEOUT_S):
             return "failed"
         return None
+
+    def _fail(self, stop: StreamStop) -> None:
+        stop.ended_test = True
+        self.failure = stop
+
+    def close(self) -> None:
+        """At the end of the check: cameras not streaming count as a failure."""
+        stop = self.open_stop()
+        if self.failure is None and stop is not None:
+            self.failure = stop
 
     def _record_stop(self, now: float) -> None:
         reported = [
@@ -348,6 +392,17 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
+def failure_message(state: StreamState) -> str | None:
+    """One sentence on why the check failed, or None while it hasn't."""
+    stop = state.failure
+    if stop is None:
+        return None
+    if stop.failed_start:
+        return "The cameras didn't start streaming."
+    where = f" during {stop.step}" if stop.step else ""
+    return f"Camera {stop.order[0][0]} stopped streaming{where}."
+
+
 def _describe_stop(stop: StreamStop, ended: float) -> str:
     when = f"{_clock(stop.at)}  "
     arm = f"Arm: {stop.step}. " if stop.step else ""
@@ -368,6 +423,8 @@ def _describe_stop(stop: StreamStop, ended: float) -> str:
             )
     if stop.recovered_at is not None:
         back = f" Back after {_span(stop.recovered_at - stop.at)}"
+    elif stop.ended_test:
+        back = " The test stopped"
     else:
         back = f" Not back when the test ended ({_span(ended - stop.at)} later)"
     actions = []
@@ -573,7 +630,7 @@ class CameraStreamCheck:
         names = ", ".join(f"{s} ({_kind_name(k)})" for s, k in self._cameras)
         self._emit(
             f"Camera check: streaming {names} at {RESOLUTION_TEXT}, {TARGET_FPS} fps "
-            "until the test ends."
+            "until the test ends. The test stops if a camera stops."
         )
         return True
 
@@ -582,6 +639,17 @@ class CameraStreamCheck:
         with self._lock:
             if self._state is not None:
                 self._state.note_step(label, time.time())
+
+    @property
+    def failure(self) -> str | None:
+        """Why the check failed, or None while it hasn't (or never started).
+
+        Set by the watchdog as soon as a camera stops, so the host can stop
+        its test. After :meth:`finish`, also set when the cameras weren't
+        streaming at the end.
+        """
+        with self._lock:
+            return failure_message(self._state) if self._state is not None else None
 
     def finish(self) -> list[str] | None:
         """Stop streaming, print and save the report, and return its lines.
@@ -608,6 +676,7 @@ class CameraStreamCheck:
         ended = time.time()
         with self._lock:
             assert self._state is not None
+            self._state.close()
             lines = format_report(self._state, ended)
             if self._kernel_note:
                 lines.append(self._kernel_note)
@@ -778,7 +847,14 @@ class CameraStreamCheck:
             self._kill_pipeline()
             if self._stopping.is_set():
                 return
-            if action == "stop" or restart:
+            if action == "stop":
+                # The check has failed and the host stops its test. Don't
+                # restart anything, but keep this thread until finish(): the
+                # kernel log follower dies with the thread that spawned it.
+                self._emit(f"Camera check failed: {self.failure}")
+                self._stopping.wait()
+                return
+            if restart:
                 self._restart()
             elif self._wait(RETRY_DELAY_S):
                 return
