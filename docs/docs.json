@@ -269,7 +269,8 @@
                   "cli/diag-offline",
                   "cli/diag-lift-cycle",
                   "cli/diag-base-cycle",
-                  "cli/diag-zed-cable"
+                  "cli/diag-zed-cable",
+                  "cli/diag-sensor-align"
                 ]
               },
               {

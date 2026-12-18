@@ -109,6 +109,10 @@ _DIAG_COMMANDS: dict[str, tuple[str, str]] = {
         "Attribute teleop jitter to a pipeline stage from a flight-recorder "
         "capture (axol teleop --teleop.record PREFIX).",
     ),
+    "diag.sensor-align": (
+        "almond_axol.diagnostics.sensor_align",
+        "Measure how far apart the lidar and the cameras put the same surfaces.",
+    ),
     "diag.offline": (
         "almond_axol.diagnostics.offline_suites",
         "Offline wifi/filtering/kinematics analysis of a flight-recorder "
