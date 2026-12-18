@@ -44,7 +44,10 @@ from .checks import (
     intrinsics_validation,
     judge,
     lens_errors,
+    level_and_reach,
+    level_lines,
     placements,
+    reach_poses,
     stereo_change,
     view_counts,
 )
@@ -91,11 +94,17 @@ OFFSET_JOINTS = (1, 2, 3, 4, 5)
 # stops the arms were 2.5 degrees apart, and fitting it took their error on
 # Recording B from 17 and 12 mm to 6.4 mm each.
 _SHOULDER_1 = 0
-# With both wrist cameras' IMUs, each arm's whole turn on the shoulder bar is
-# fitted instead of shoulder 1's shared offset (it holds that offset, and the
-# two other ways the arm can sit turned), with the IMUs as the level, and the
-# axes of the joints with offsets are tilted a little: see solve.py. A wrist
-# camera needs this many views with an IMU reading.
+# With a level, each arm's whole turn on the shoulder bar is fitted instead
+# of shoulder 1's shared offset (it holds that offset, and the two other ways
+# the arm can sit turned), and the axes of the joints with offsets are tilted
+# a little: see solve.py. The level is the head camera's IMU when the head
+# camera has this many table views with an IMU reading ...
+_MIN_HEAD_LEVEL_VIEWS = 3
+# A head camera IMU whose up is this far (degrees) from the drawing's head
+# camera is read in the wrong frame (or the robot stands on a slope), so it
+# doesn't level the fit.
+_MAX_HEAD_IMU_DEG = 10.0
+# ... or else both wrist cameras' IMUs, when each has this many.
 _MIN_LEVEL_VIEWS = 8
 # Head camera views of each board placement the fit uses. The board lies
 # still, but one view's noise (and the body's sway as an arm reaches) moves
@@ -238,6 +247,29 @@ def _shoulder_1_sign(tree: Any, pair: Sequence[str]) -> float:
     return -1.0 if float(axis(pair[0]) @ axis(pair[1])) > 0.0 else 1.0
 
 
+def head_imu_usable(recording: Recording, tree: Any) -> bool:
+    """Whether the head camera's IMU readings in ``recording`` can level the
+    fit: there are enough, and up is near where the drawing puts it."""
+    ups = [
+        f.up
+        for f in recording.frames.get("head_left", [])
+        if f.phase == "table" and f.up is not None
+    ]
+    if len(ups) < _MIN_HEAD_LEVEL_VIEWS:
+        return False
+    rotation = tree.fk("root", _FRAMES["head"], {})[:3, :3]
+    mean = np.mean([rotation @ (u / np.linalg.norm(u)) for u in ups], axis=0)
+    off = float(np.degrees(np.arccos(np.clip(mean[2] / np.linalg.norm(mean), -1, 1))))
+    if off > _MAX_HEAD_IMU_DEG:
+        _logger.warning(
+            "The head camera's IMU puts up %.0f degrees from the drawing's; "
+            "leveling on the wrist cameras' IMUs instead",
+            off,
+        )
+        return False
+    return True
+
+
 def fit(
     recording: Recording,
     board: Board,
@@ -250,17 +282,20 @@ def fit(
     fitted too (``solution.joint_offsets``).
     """
     specs = specs_for(recording, tree)
+    head_up = "head" in specs and head_imu_usable(recording, tree)
     joints = None
     if arm_joints:
         sides = [s for s in ("left", "right") if f"{s}_wrist" in specs]
-        leveled = len(sides) == 2 and all(
-            sum(
+
+        def level_views(camera: str) -> int:
+            return sum(
                 1
-                for f in recording.frames.get(f"{s}_wrist", [])
+                for f in recording.frames.get(camera, [])
                 if f.phase == "table" and f.up is not None
             )
-            >= _MIN_LEVEL_VIEWS
-            for s in sides
+
+        leveled = len(sides) == 2 and (
+            head_up or all(level_views(f"{s}_wrist") >= _MIN_LEVEL_VIEWS for s in sides)
         )
         names = offset_joints(arm_joints, sides, mounted=leveled)
         pair = tuple(arm_joints[s][_SHOULDER_1] for s in sides)
@@ -280,7 +315,15 @@ def fit(
         table = [f for f in recording.frames.get(camera, []) if f.phase == "table"]
         if mount == "root":
             for frame in _spread_views(table):
-                views.append(View(key, frame.placement, np.eye(4), frame.detection))
+                views.append(
+                    View(
+                        key,
+                        frame.placement,
+                        np.eye(4),
+                        frame.detection,
+                        up=frame.up if head_up else None,
+                    )
+                )
             continue
         for frame in table:
             pose = tree.fk("root", mount, frame.joints)
@@ -455,6 +498,18 @@ def run(
         limits, rig, rec_b, board, tool_points(tree, gripper)
     )
     outcome.checks.extend(arm_checks)
+    progress("Checking the head camera's level and each arm's reach on Recording B")
+    level_checks, level = level_and_reach(
+        limits,
+        rig,
+        rec_b,
+        Rig(tree, cad, stereo),
+        reach_poses(tree, [s for s in ("left", "right") if f"{s}_wrist" in mounts_a]),
+        other=Rig(tree, mounts_b, stereo, offsets_b, arms_b, axes_b),
+    )
+    outcome.checks.extend(level_checks)
+    for line in level_lines(level):
+        progress(line)
     same_mode = rec_a.intrinsics == rec_b.intrinsics
     outcome.add(
         "image mode",
@@ -609,7 +664,8 @@ def run(
             "convention": (
                 "each arm's rotation on the shoulder bar, applied after its first "
                 "joint's origin (origin @ rotation), by that joint's name; "
-                "leveled on the wrist cameras' IMUs"
+                "leveled on the head camera's IMU, or on the wrist cameras' IMUs "
+                "when the head camera has none"
             ),
             "fitted": arm_mount_entries(arms_a),
             "recording_b_alone": arm_mount_entries(arms_b),
@@ -646,6 +702,7 @@ def run(
             "lens_only_B": lens_b,
             "views_A": counts_a,
             "views_B": counts_b,
+            "level_and_reach_B": level,
             "head_pair_A": cross_a,
             "head_pair_B": cross_b,
             "head_stereo": _stereo_metrics(stereo_fits),

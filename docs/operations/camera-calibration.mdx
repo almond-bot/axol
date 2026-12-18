@@ -126,6 +126,7 @@ A calibration passes only if every check passes:
 | Repeatability of the transform between the two eyes, A against B | 0.5 degrees, 2.5 mm and 2% of the baseline or less | Head camera |
 | Distance from CAD | 25 mm and 6 degrees or less | Each camera |
 | [Joint offset](#joint-offsets) | 5 degrees or less | Each fitted arm joint |
+| [Head camera level](#level-and-reach-check) | 0.75 degrees or less from its IMU | Head camera |
 
 The factory intrinsics check must pass too. It holds every lens, the wrist cameras' included, to 0.5 px.
 
@@ -134,7 +135,8 @@ Some camera positions are found through the arm's joint angles: each wrist camer
 - each wrist camera's reprojection error, corners within 3 px and outer-image error;
 - the head camera's reprojection error on the board lying on the table;
 - repeatability between A and B for each camera's position on the robot;
-- how far the transform between the head camera's eyes, fitted on A, is from the factory value.
+- how far the transform between the head camera's eyes, fitted on A, is from the factory value;
+- each wrist camera's level and how far its view moves against the head camera's (see the [level and reach check](#level-and-reach-check)).
 
 To change the limits in the control panel or on the agent page, set **Pass limits** to **Custom** before you press **Run**. You can then change these limits for that run:
 
@@ -152,7 +154,8 @@ On the command line, change any limit with `--checks.<name>`. For example:
 - `--checks.repeat_deg 0.5 --checks.repeat_mm 2.5` judges each camera position's repeatability;
 - `--checks.wrist_median_px 2 --checks.wrist_p95_px 6` judges the wrist cameras' reprojection error;
 - `--checks.head_table_views true` judges the head camera on the board lying on the table too;
-- `--checks.arm_translation_rmse_mm null` reports arm accuracy without judging it.
+- `--checks.arm_translation_rmse_mm null` reports arm accuracy without judging it;
+- `--checks.head_level_deg null` reports the head camera's level without judging it.
 
 The reprojection RMS and the head camera's epipolar residual are always reported, not judged.
 
@@ -172,6 +175,7 @@ To fix a failed check:
 | Distance from CAD | Check the camera mounts are tight, then calibrate again. |
 | Joint offset | Zero that arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |
 | Factory intrinsics | Clean the lens, check the board, and calibrate again. If the same camera fails again, contact Almond support. |
+| Head camera level | Check that the head camera mount is tight and the robot stands on a level floor, then calibrate again. |
 | Arm accuracy | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the same arm fails again, contact Almond support. |
 
 ### Joint offsets
@@ -182,9 +186,14 @@ The offsets are fitted on Recording A together with the camera positions, then c
 
 ### Arm mounts
 
-Each arm can sit a little turned where it bolts to the shoulder bar. Turning both arms the same way looks to the board like turning the head camera the other way, so the board alone can't measure it. The wrist cameras' IMUs can: they say where up is in every view. When both wrist cameras have an IMU, the calibration measures each arm's turn on the shoulder bar, with the torso standing straight. The turn holds shoulder 1's offset, so shoulder 1 gets no separate offset.
+Each arm can sit a little turned where it bolts to the shoulder bar. Turning both arms the same way looks to the board like turning the head camera the other way, so the board alone can't measure it. The cameras' IMUs can: they say where up is in every view. With a level, the calibration measures each arm's turn on the shoulder bar, with the torso standing straight. The turn holds shoulder 1's offset, so shoulder 1 gets no separate offset.
 
-Without it, the head camera takes the arms' turn, and the floor it sees looks tilted by as much.
+The calibration levels on one of these:
+
+- **The head camera's IMU**, when it has at least 3 views of the board on the table. The head camera is bolted to the torso, so its IMU reads the torso's tilt directly. Each wrist camera's IMU can sit a little turned in its camera, and the calibration measures that turn too.
+- **Both wrist cameras' IMUs**, when the head camera has no IMU readings, or they put up more than 10 degrees from where the drawing does. Each wrist camera needs at least 8 views with an IMU reading.
+
+Without a level, the head camera takes the arms' turn, and the floor it sees looks tilted by as much.
 
 With the arm mounts, the calibration also measures the axis that shoulder 2, shoulder 3, the elbow, wrist 1 and wrist 2 really turn about. A joint can turn about a line a few tenths of a degree off the drawing's. Each tilt is kept small unless many views ask for more. The result lists each one as **joint axis**. A tilt over 3 degrees fails the calibration.
 
@@ -209,6 +218,18 @@ Each camera's lens values and the head camera's stereo transform come from the c
 | Cross-camera error, median and 95th percentile | 1.5 px and 5 px or less | Head camera |
 
 The numbers and `PASS` or `FAIL` are saved as `intrinsics_validation` in `package.json` and in the calibration file. Episodes record the result in their `calibration` metadata.
+
+### Level and reach check
+
+Each calibration checks, on Recording B with the values from Recording A held fixed, how the fit holds where the board views didn't look:
+
+| Check | What it reports | Judged |
+|---|---|---|
+| **Head camera level** | How far the head camera tilts from level by its own IMU, and how far that moves the floor 1.5 m away | 0.75 degrees or less |
+| **Wrist camera level** | How far each wrist camera tilts from level by its own IMU, the median over its views | Reported |
+| **Wrist view against head camera, rest** and **forward reach** | For each arm, at the Teleop rest pose and reaching forward to about shelf height: how far the calibration moves what the wrist camera sees against what the head camera sees, and how far Recordings A and B fitted alone are apart there | Reported |
+
+A head camera tilted more than the limit puts everything it sees tilted against the floor. Change the limit with `--checks.head_level_deg`, or set it to `null` to report the tilt without judging it. The numbers are saved as `level_and_reach_B` in `package.json`.
 
 ### Arm accuracy check
 

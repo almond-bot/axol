@@ -24,11 +24,23 @@ offsets no single camera mount fits every view.
 It can also find how each arm sits on the shoulder bar: a small rotation of
 the whole arm at its first joint (``JointFit.mounts``). The board can't tell
 the two arms turned together from the head camera and the board turned the
-other way, so that part needs a level: each wrist camera's IMU says where
-up is in every view (``View.up``), and with ``JointFit.level`` the solve
-keeps ``root``'s ``z`` on it (the torso stands straight). Without the level,
-only the shared shoulder 1 offset is fitted (``JointFit.shared``) and the
-head camera takes the arms' common tilt.
+other way, so that part needs a level: a camera's IMU says where up is in
+each view (``View.up``), and with ``JointFit.level`` the solve keeps
+``root``'s ``z`` on it (the torso stands straight). Without the level, only
+the shared shoulder 1 offset is fitted (``JointFit.shared``) and the head
+camera takes the arms' common tilt.
+
+The head camera's IMU is the level when its views carry one
+(``_HEAD_LEVEL_DEG``). The head camera is bolted to the torso, so its IMU
+reads root's tilt with nothing in between. A wrist IMU reads it through the
+whole arm, and through how the IMU sits in its camera: an error there that
+every view shares turns the arms and the head camera together, which the
+board can't see. Leveled on the wrist IMUs alone, the head camera takes
+most of that turn (a degree of IMU error tilts it most of a degree), and
+everything it sees sits tilted against the floor. So with the head camera's
+level each wrist IMU's turn in its camera is fitted too (``_IMU_PRIOR_DEG``),
+and the wrist IMUs only tell the arms' poses apart. Without a head IMU the
+wrist IMUs level the solve on their own.
 
 With the mounts it can also tilt some joints' axes (``JointFit.axes``): an
 arm whose joint turns about a line a little off the drawing's moves the
@@ -74,6 +86,15 @@ _AXIS_PRIOR_DEG = 0.05
 # its IMU says up is and root's z. A wrist IMU reads to a few tenths of a
 # degree, and the arm's own play moves the camera about as much.
 _LEVEL_DEG = 0.5
+# The head camera's level, per view. The head camera is bolted to the torso,
+# so nothing between its IMU and root bends or reads off: its level is the
+# one that holds root's z (see the module docs).
+_HEAD_LEVEL_DEG = 0.05
+# With the head camera's level, each wrist camera's IMU may sit a little
+# turned in its camera: that turn is fitted, held close to none by one pixel
+# per this many degrees. Each view's level counts far more, so a turn every
+# view agrees on is found.
+_IMU_PRIOR_DEG = 1.0
 # Mount poses kept per set of joint offsets tried (the solver's Jacobian tries
 # one offset at a time, so this covers a whole step).
 _MOUNT_CACHE = 64
@@ -186,6 +207,9 @@ class Solution:
     # Fitted joint axes (unit, in the joint's frame), by joint; empty unless
     # JointFit.axes.
     joint_axes: dict[str, np.ndarray] = field(default_factory=dict)
+    # How each wrist camera's IMU sits turned in its camera (3x3), by camera
+    # key; empty unless the head camera's IMU leveled the fit.
+    imu_turns: dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -307,6 +331,8 @@ class _State:
     turns: dict[str, np.ndarray] = field(default_factory=dict)
     # Axis tilts (rad, along axis_basis of the nominal axis), by joint.
     tilts: dict[str, np.ndarray] = field(default_factory=dict)
+    # Each wrist IMU's turn in its camera, by camera key.
+    imus: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 class _Problem:
@@ -324,6 +350,7 @@ class _Problem:
         offsets: Mapping[str, float] | None = None,
         turns: Mapping[str, np.ndarray] | None = None,
         tilts: Mapping[str, np.ndarray] | None = None,
+        imus: Mapping[str, np.ndarray] | None = None,
     ) -> None:
         self.specs = specs
         self.views = views
@@ -373,11 +400,17 @@ class _Problem:
         self.level = [
             i
             for i, v in enumerate(views)
-            if joints is not None
-            and joints.level
-            and v.up is not None
-            and specs[v.camera].moves
+            if joints is not None and joints.level and v.up is not None
         ]
+        # The head camera's IMU holds root's z; each wrist IMU's turn in its
+        # camera is then fitted (see _IMU_PRIOR_DEG).
+        anchored = any(not specs[views[i].camera].moves for i in self.level)
+        wrists = {views[i].camera for i in self.level if specs[views[i].camera].moves}
+        self.imu_keys = tuple(sorted(wrists)) if anchored else ()
+        imus = imus or {}
+        self.imu0 = {
+            k: np.asarray(imus.get(k, np.eye(3)), np.float64) for k in self.imu_keys
+        }
         self._mounts: dict[bytes, list[np.ndarray]] = {}
 
     def n_params(self) -> int:
@@ -386,6 +419,7 @@ class _Problem:
             + self.spread.shape[1]
             + 3 * len(self.turn_keys)
             + 2 * len(self.axis_keys)
+            + 3 * len(self.imu_keys)
         )
 
     def _mount_poses(
@@ -461,6 +495,11 @@ class _Problem:
             name: self.tilt0[name] + x[last + 2 * k : last + 2 * k + 2]
             for k, name in enumerate(self.axis_keys)
         }
+        last += 2 * len(self.axis_keys)
+        imus = {
+            key: self.imu0[key] @ _exp(x[last + 3 * k : last + 3 * k + 3])
+            for k, key in enumerate(self.imu_keys)
+        }
         return _State(
             cams,
             places,
@@ -468,6 +507,7 @@ class _Problem:
             self._mount_poses(offsets, turns, tilts),
             turns,
             tilts,
+            imus,
         )
 
     def view_residuals(self, state: _State, i: int) -> np.ndarray:
@@ -491,11 +531,15 @@ class _Problem:
             np.degrees(state.tilts[n]) * (_HUBER_PX / _AXIS_PRIOR_DEG)
             for n in self.axis_keys
         ]
+        imus = [
+            np.degrees(_log(state.imus[k])) * (_HUBER_PX / _IMU_PRIOR_DEG)
+            for k in self.imu_keys
+        ]
         views = [self.view_residuals(state, i) for i in range(len(self.views))]
         if self.robust_views:
             views = [_huber(r) for r in views]
         return np.concatenate(
-            views + [prior, *turned, *tilted, self.level_residuals(state)]
+            views + [prior, *turned, *tilted, *imus, self.level_residuals(state)]
         )
 
     def level_residuals(self, state: _State) -> np.ndarray:
@@ -506,8 +550,9 @@ class _Problem:
             view = self.views[i]
             assert view.up is not None
             rotation = (state.mounts[i] @ state.cams[view.camera])[:3, :3]
-            up = rotation @ view.up
-            out.append(np.degrees(up[:2]) * (_HUBER_PX / _LEVEL_DEG))
+            up = rotation @ state.imus.get(view.camera, np.eye(3)) @ view.up
+            scale = _LEVEL_DEG if self.specs[view.camera].moves else _HEAD_LEVEL_DEG
+            out.append(np.degrees(up[:2]) * (_HUBER_PX / scale))
         return np.concatenate(out) if out else np.zeros(0)
 
     def solve(self) -> _State:
@@ -581,6 +626,7 @@ def _refine(
     offsets: Mapping[str, float] | None = None,
     turns: Mapping[str, np.ndarray] | None = None,
     tilts: Mapping[str, np.ndarray] | None = None,
+    imus: Mapping[str, np.ndarray] | None = None,
 ) -> tuple[_Problem, _State]:
     """One least-squares solve over ``views``; returns the solved state."""
     problem = _Problem(
@@ -593,6 +639,7 @@ def _refine(
         offsets,
         turns,
         tilts,
+        imus,
     )
     return problem, problem.solve()
 
@@ -620,6 +667,7 @@ def solve(
     tilts: dict[str, np.ndarray] = (
         {n: np.zeros(2) for n in joints.axes} if joints else {}
     )
+    imus: dict[str, np.ndarray] = {}
 
     # The wrist cameras and placements first; then each fixed camera starts
     # from its own view of those placements. A fixed camera far from the
@@ -648,13 +696,14 @@ def solve(
         if not used or not placements:
             break
         problem, state = _refine(
-            specs, used, board, cameras, placements, joints, offsets, turns, tilts
+            specs, used, board, cameras, placements, joints, offsets, turns, tilts, imus
         )
         cameras.update(state.cams)
         placements.update(state.places)
         offsets.update(state.offsets)
         turns.update(state.turns)
         tilts.update(state.tilts)
+        imus.update(state.imus)
         rms = []
         for i, _view in enumerate(used):
             r = problem.view_residuals(state, i).reshape(-1, 2)
@@ -749,6 +798,7 @@ def solve(
             for n, t in tilts.items()
             if joints is not None
         },
+        imu_turns=imus,
     )
 
 
