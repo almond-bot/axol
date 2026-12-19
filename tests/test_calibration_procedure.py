@@ -297,7 +297,11 @@ class ProcedureTest(unittest.TestCase):
         }
         # Joints that read off by a fixed angle, as a real arm's do.
         names = cls.arm_joints
+        # Shoulder 1 reads off by as much on each arm, which turns them apart
+        # (their axes point opposite ways).
         cls.offsets = {
+            names["left"][0]: np.radians(1.4),
+            names["right"][0]: np.radians(1.4),
             names["left"][1]: np.radians(0.8),
             names["left"][4]: np.radians(-1.1),
             names["right"][2]: np.radians(2.3),
@@ -499,11 +503,11 @@ class ProcedureTest(unittest.TestCase):
             self.offset_recording, self.board, self.tree, self.arm_joints
         )
         fitted = solution.joint_offsets
-        # Shoulder 1 and wrist 3 are not fitted.
+        # Wrist 3 is not fitted. Shoulder 1 is, as how far apart the arms are.
         for side in ("left", "right"):
-            self.assertNotIn(self.arm_joints[side][0], fitted)
+            self.assertIn(self.arm_joints[side][0], fitted)
             self.assertNotIn(self.arm_joints[side][6], fitted)
-        self.assertEqual(len(fitted), 10)
+        self.assertEqual(len(fitted), 12)
         for name, value in fitted.items():
             self.assertAlmostEqual(
                 np.degrees(value), np.degrees(self.offsets.get(name, 0.0)), delta=0.02
@@ -520,6 +524,18 @@ class ProcedureTest(unittest.TestCase):
         _mounts, clean = fit(self.recording, self.board, self.tree, self.arm_joints)
         for name, value in clean.joint_offsets.items():
             self.assertLess(abs(np.degrees(value)), 0.01, name)
+
+    def test_shoulder_1_is_fitted_only_with_both_arms(self) -> None:
+        from almond_axol.camera_calibration.procedure import offset_joints
+
+        both = offset_joints(self.arm_joints, ("left", "right"))
+        self.assertIn(self.arm_joints["left"][0], both)
+        self.assertIn(self.arm_joints["right"][0], both)
+        self.assertEqual(len(both), 12)
+        # One arm alone: the views can't tell it from where the board lies.
+        one = offset_joints(self.arm_joints, ("left",))
+        self.assertNotIn(self.arm_joints["left"][0], one)
+        self.assertEqual(len(one), 5)
 
     def test_the_checks_apply_the_joint_offsets(self) -> None:
         from almond_axol.camera_calibration.checks import (
