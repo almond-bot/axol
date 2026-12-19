@@ -484,6 +484,66 @@ class HeadGuideTest(unittest.TestCase):
     def test_a_terminal_run_gets_no_guide(self) -> None:
         self.assertEqual(self._run(web_prompts=False), [])
 
+    def test_the_guide_says_how_the_hold_goes(self) -> None:
+        import contextlib
+        import io
+        import json
+
+        session, _ = _session(_Robot())
+        session.web_prompts = True
+        eye = _HeadEye()
+        # Moves twice, then stays still: a spot is kept, then the board stays
+        # there. Then it goes back to the first place, then stays there.
+        spots = [0.0, 0.02, 0.04, *[0.04] * 12, 0.3, *[0.3] * 10, 0.04, *[0.04] * 12]
+
+        def board_pose() -> np.ndarray:
+            pose = np.eye(4)
+            pose[:3, 3] = [spots[min(eye.frames, len(spots) - 1)], 0.0, 0.6]
+            eye.frames += 1
+            return pose
+
+        eye.board_pose = board_pose
+        session.head = eye
+        session.plan.head_timeout_s = 0.1 * len(spots) + 1.0
+
+        async def ask(text: str, button: str = "Continue") -> None:
+            pass
+
+        session.ask = ask
+        clock = [0.0]
+
+        async def sleep(_s: float) -> None:
+            clock[0] += 0.1
+
+        out = io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            mock.patch.object(robot_mod.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(robot_mod.asyncio, "sleep", sleep),
+        ):
+            asyncio.run(session._head_phase(14, []))
+        guides = [
+            json.loads(line[len("@@live ") :])["guide"]
+            for line in out.getvalue().splitlines()
+            if line.startswith("@@live ")
+        ]
+        states = [g["hold"]["state"] for g in guides if g]
+        # The order the states come in, each run of one state shown once.
+        order = [s for i, s in enumerate(states) if i == 0 or states[i - 1] != s]
+        self.assertEqual(
+            order[:7],
+            ["none", "moving", "holding", "captured", "moving", "holding", "captured"],
+        )
+        self.assertIn("same", order[7:])
+        holding = [
+            g["hold"]["progress"]
+            for g in guides
+            if g and g["hold"]["state"] == "holding"
+        ]
+        self.assertTrue(all(0.0 < p <= 1.0 for p in holding), holding)
+        self.assertEqual(max(g["spots"][0] for g in guides if g), 2)
+        self.assertTrue(all(g["time_left"] is not None for g in guides if g))
+
 
 class FindTableTest(unittest.TestCase):
     def test_the_head_camera_measures_the_table_with_the_stream_open(self) -> None:

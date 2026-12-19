@@ -62,11 +62,21 @@ The arms only move on their own above the table. You lift them above it by hand 
 4. The arms float. Lift both arms by hand until each gripper is at least 20 cm above the table, clear of the board and away from the robot's head. They stay where you leave them. Press **Continue**. The run checks that they are clear, then moves them to a raised pose.
 5. Stand in front of the robot, facing it. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run panel shows a map of the head camera's view, drawn as you see it facing the robot:
    - The white outline is where the board is now. **Board not seen** means the camera can't see the whole board.
-   - Green areas are covered.
+   - Hold the board still until a green line runs all the way round the outline. The outline turns green when the spot is added.
+   - An amber outline means you already have that spot. Move the board at least 5 cm, or turn it, then hold it still again.
+   - Green squares are covered. On a two-eye head camera, dark green squares are seen by both eyes and light green by one.
    - Move the board into the amber areas.
-   - **Spots** and **Tilted sides** count what the camera still needs.
+   - The dial shows how far the board tilts. Tip one edge toward the camera until the dot crosses the ring (15 degrees). Green marks show the sides you have. An amber dot means you already have that side.
 
-   The run says when there are enough views.
+   A checklist shows what the step still needs:
+
+   | Item | Needed |
+   |---|---|
+   | **Spots** | 24 in Recording A, 14 in Recording B |
+   | **Tilted sides** | 4 sides |
+   | **Grid squares** | 12 of the 16 squares in each eye, with the board in every quarter of the view |
+
+   The run moves on when all three are done. After 5 minutes (**Time left**), it moves on with the views it has, and the checks at the end say if they aren't enough.
 6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds the board with the head camera and plans poses around it for both arms. Then:
    - If an arm can reach fewer than half of its poses, the run asks you to move the board toward the middle of the table, and plans again. It asks up to twice.
    - The left arm, then the right arm, moves through its poses. It holds each pose for about a second.

@@ -65,10 +65,13 @@ from .clearance import Clearance
 from .optics import Lens
 from .poses import (
     GRID,
+    TILT_DEG,
     Coverage,
     distinct,
+    image_tilt,
     path_margin,
     route,
+    tilted_indices,
     tilted_views,
     wrist_poses,
 )
@@ -106,6 +109,10 @@ _HEAD_PLACES = {
 }
 _HEAD_CELLS = 12
 _HEAD_TILTS = 4
+# A spot counts once the board stays within this distance (m) of where it
+# stopped for this long (s), and differs from every spot kept (poses.distinct).
+_HEAD_STILL_M = 0.004
+_HEAD_HOLD_S = 0.4
 # How far the calibration's poses keep each joint from its end stops (rad).
 # Wrist 2 and wrist 3 have stops that aren't laser-aligned, and the joint
 # frame assumes the far stop is exactly 180 degrees from the one the joint was
@@ -171,13 +178,27 @@ def _plural(n: int, word: str) -> str:
     return f"{n} more {word}{'' if n == 1 else 's'}"
 
 
+def _eye_covered(cov: Coverage) -> bool:
+    return len(cov.cells) >= _HEAD_CELLS and cov.quadrants == 4
+
+
+def head_needs(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> list[str]:
+    """What the head camera step still needs, in the order the panel lists
+    it: ``spots``, ``tilts`` (tilted sides) and ``areas`` (image cells and
+    quarters, in each eye)."""
+    needs = []
+    if spots < wanted:
+        needs.append("spots")
+    if tilted < _HEAD_TILTS:
+        needs.append("tilts")
+    if not all(_eye_covered(c) for c in covs):
+        needs.append("areas")
+    return needs
+
+
 def head_enough(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> bool:
     """Whether the head camera has the views it needs, in each eye."""
-    return (
-        spots >= wanted
-        and tilted >= _HEAD_TILTS
-        and all(len(c.cells) >= _HEAD_CELLS and c.quadrants == 4 for c in covs)
-    )
+    return not head_needs(spots, wanted, tilted, covs)
 
 
 def head_targets(covs: list[Coverage]) -> list[tuple[bool, bool]]:
@@ -187,7 +208,7 @@ def head_targets(covs: list[Coverage]) -> list[tuple[bool, bool]]:
     half = GRID // 2
     missing: dict[tuple[bool, bool], int] = {}
     for cov in covs:
-        if len(cov.cells) >= _HEAD_CELLS and cov.quadrants == 4:
+        if _eye_covered(cov):
             continue
         for cu in range(GRID):
             for cv in range(GRID):
@@ -205,7 +226,8 @@ def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) ->
         needs.append(f"Hold the board still at {_plural(wanted - spots, 'spot')}.")
     if tilted < _HEAD_TILTS:
         needs.append(
-            f"Tilt it toward the camera from {_plural(_HEAD_TILTS - tilted, 'side')}."
+            f"Tilt it {TILT_DEG:.0f} degrees toward the camera from "
+            f"{_plural(_HEAD_TILTS - tilted, 'side')}."
         )
     worst = head_targets(covs)
     if len(worst) == 2 and worst[0][0] == worst[1][0]:
@@ -239,16 +261,47 @@ def head_guide(
     tilted: int,
     covs: list[Coverage],
     board: list[list[float]] | None,
+    *,
+    poses: list[np.ndarray] | None = None,
+    current: np.ndarray | None = None,
+    hold: str | None = None,
+    hold_progress: float = 0.0,
+    time_left_s: float | None = None,
 ) -> dict[str, Any]:
-    """What the control panel draws for the head camera step: the image
-    grid with how many eyes saw each cell (rows top to bottom, columns left
-    to right in the image), the quarters still needed, where the board is
-    now (``board``, image fractions; ``None``: not seen), and the counts."""
+    """What the control panel draws for the head camera step.
+
+    The image grid with how many eyes saw each cell (rows top to bottom,
+    columns left to right in the image), the quarters still needed, where
+    the board is now (``board``, image fractions; ``None``: not seen), and
+    the counts. Then what explains each requirement:
+
+    * ``hold``: the spot being held, ``state`` one of ``none`` (board not
+      seen), ``moving``, ``holding`` (``progress`` 0 to 1 toward a spot),
+      ``captured`` (this spot was just kept) or ``same`` (too close to a spot
+      already kept), from ``hold`` and ``hold_progress``.
+    * ``tilt``: the board's tilt now (``angle`` degrees, ``direction`` in the
+      image as :func:`.poses.image_tilt` gives it, ``new``: it would add a
+      tilted side), from ``current`` (camera in board; ``None``: not seen).
+      ``tilt_min`` is the tilt a side needs, and ``tilt_done`` the image
+      directions of the tilted sides kept, from ``poses``.
+    * ``areas``: the image cells the eye with the fewest has, of those needed.
+    * ``needs``: the requirements still missing (see :func:`head_needs`).
+    * ``time_left``: seconds until the step goes on without them.
+    """
     width, height = covs[0].width, covs[0].height
     cells = [
         [sum((cu, cv) in cov.cells for cov in covs) for cu in range(GRID)]
         for cv in range(GRID)
     ]
+    kept = poses or []
+    now_tilt = None
+    if current is not None:
+        angle, direction = image_tilt(current)
+        now_tilt = {
+            "angle": round(angle, 1),
+            "direction": round(direction, 1),
+            "new": angle >= TILT_DEG and tilted_views([*kept, current]) > tilted,
+        }
     return {
         "kind": "head",
         "aspect": round(width / height, 4),
@@ -259,6 +312,16 @@ def head_guide(
         "board": board,
         "spots": [min(spots, wanted), wanted],
         "tilts": [min(tilted, _HEAD_TILTS), _HEAD_TILTS],
+        "areas": [min(min(len(c.cells) for c in covs), _HEAD_CELLS), _HEAD_CELLS],
+        "needs": head_needs(spots, wanted, tilted, covs),
+        "hold": {
+            "state": hold or ("none" if board is None else "moving"),
+            "progress": round(min(max(hold_progress, 0.0), 1.0), 2),
+        },
+        "tilt": now_tilt,
+        "tilt_min": TILT_DEG,
+        "tilt_done": [round(image_tilt(kept[i])[1], 1) for i in tilted_indices(kept)],
+        "time_left": None if time_left_s is None else max(0, round(time_left_s)),
     }
 
 
@@ -1203,7 +1266,9 @@ class RobotSession:
         eyes = [self.head] if self.head_right is None else [self.head, self.head_right]
         poses: list[np.ndarray] = []
         covs = [Coverage(e.lens.width, e.lens.height) for e in eyes]
-        self._show_guide(head_guide(0, wanted, 0, covs, None))
+        self._show_guide(
+            head_guide(0, wanted, 0, covs, None, time_left_s=self.plan.head_timeout_s)
+        )
         await self.ask(
             "Stand in front of the robot and hold the board in front of the head "
             "camera, 40 to 80 cm away. Move it slowly to every part of the "
@@ -1215,15 +1280,20 @@ class RobotSession:
         deadline = time.monotonic() + self.plan.head_timeout_s
         last_report = 0.0
         last_guide = 0.0
+        last_hold = "none"
         held: np.ndarray | None = None
         still_since = 0.0
+        # Whether a spot was kept since the board last stopped.
+        kept_here = False
         try:
             while True:
                 self._check_recording()
                 pose = await asyncio.to_thread(self.head.board_pose)
                 now = time.monotonic()
                 board = None
+                camera_in_board = None
                 added = False
+                hold, progress = "none", 0.0
                 if pose is not None:
                     lens = self.head.lens
                     board = board_outline(
@@ -1232,29 +1302,53 @@ class RobotSession:
                     camera_in_board = np.linalg.inv(pose)
                     moved = (
                         held is None
-                        or float(np.linalg.norm(held[:3, 3] - pose[:3, 3])) > 0.004
+                        or float(np.linalg.norm(held[:3, 3] - pose[:3, 3]))
+                        > _HEAD_STILL_M
                     )
                     if moved:
-                        held, still_since = pose, now
-                    elif now - still_since > 0.4:
-                        if len(distinct([*poses, camera_in_board])) > len(poses):
-                            poses.append(camera_in_board)
-                            added = True
-                            covs[0].add(self.head.last_pixels)
-                            if self.head_right is not None:
-                                covs[1].add(
-                                    await asyncio.to_thread(
-                                        self.head_right.board_pixels
-                                    )
-                                )
+                        held, still_since, kept_here = pose, now, False
+                        hold = "moving"
+                    elif now - still_since <= _HEAD_HOLD_S:
+                        hold = "holding"
+                        progress = (now - still_since) / _HEAD_HOLD_S
+                    elif len(distinct([*poses, camera_in_board])) > len(poses):
+                        poses.append(camera_in_board)
+                        added = kept_here = True
+                        hold, progress = "captured", 1.0
+                        covs[0].add(self.head.last_pixels)
+                        if self.head_right is not None:
+                            covs[1].add(
+                                await asyncio.to_thread(self.head_right.board_pixels)
+                            )
+                    else:
+                        hold = "captured" if kept_here else "same"
+                        progress = 1.0
                 tilted = tilted_views(poses)
                 if head_enough(len(poses), wanted, tilted, covs):
                     self.say("Enough head camera views.")
                     break
-                if added or now - last_guide > 0.25:
-                    last_guide = now
+                # A new hold state goes out at once; while held, often enough
+                # for the panel's hold ring to fill.
+                if (
+                    added
+                    or hold != last_hold
+                    or hold == "holding"
+                    or now - last_guide > 0.25
+                ):
+                    last_guide, last_hold = now, hold
                     self._show_guide(
-                        head_guide(len(poses), wanted, tilted, covs, board)
+                        head_guide(
+                            len(poses),
+                            wanted,
+                            tilted,
+                            covs,
+                            board,
+                            poses=poses,
+                            current=camera_in_board,
+                            hold=hold,
+                            hold_progress=progress,
+                            time_left_s=deadline - now,
+                        )
                     )
                 if now - last_report > 2.0:
                     last_report = now

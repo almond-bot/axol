@@ -16,8 +16,10 @@ from almond_axol.camera_calibration.optics import Lens
 from almond_axol.camera_calibration.poses import (
     Coverage,
     distinct,
+    image_tilt,
     look_at,
     tilt,
+    tilted_indices,
     tilted_views,
 )
 
@@ -76,6 +78,37 @@ class PoseMeasuresTest(unittest.TestCase):
             return _pose(r, [0, 0, -0.3])
 
         self.assertEqual(tilted_views([view(0), view(5), view(90), view(180)]), 3)
+        # The views it counts, in direction order.
+        self.assertEqual(
+            tilted_indices(
+                [view(90), view(0), view(5), _pose(np.eye(3), [0, 0, -0.3])]
+            ),
+            [1, 0],
+        )
+
+    def test_image_tilt_points_at_the_edge_nearest_the_camera(self) -> None:
+        for axis, turn, expected in (
+            ("y", 25.0, 0.0),  # the board's edge on the image's right comes closer
+            ("y", -25.0, 180.0),
+            ("x", -25.0, 90.0),  # its edge at the image's bottom comes closer
+        ):
+            board_in_camera = _pose(
+                Rotation.from_euler(axis, turn, degrees=True).as_matrix(),
+                [0, 0, 0.6],
+            )
+            camera_in_board = np.linalg.inv(board_in_camera)
+            angle, direction = image_tilt(camera_in_board)
+            self.assertAlmostEqual(angle, 25.0, places=6)
+            self.assertAlmostEqual(angle, tilt(camera_in_board)[1], places=6)
+            self.assertAlmostEqual(abs(direction), expected, places=6)
+            # The board's nearest edge lies that way from its centre.
+            edges = [
+                board_in_camera[:3, :3] @ np.array([dx, dy, 0.0])
+                for dx, dy in ((0.1, 0), (-0.1, 0), (0, 0.1), (0, -0.1))
+            ]
+            nearest = min(edges, key=lambda p: p[2])
+            toward = np.degrees(np.arctan2(nearest[1], nearest[0]))
+            self.assertAlmostEqual(abs(toward), expected, places=6)
 
     def test_coverage(self) -> None:
         cov = Coverage(1920, 1200)
@@ -147,8 +180,8 @@ class HeadProgressTest(unittest.TestCase):
         text = head_progress(24, 24, 2, covs)
         self.assertEqual(
             text,
-            "Head camera: 24 of 24 spots. Tilt it toward the camera from 2 more "
-            "sides. Hold it higher on your left and lower on your right.",
+            "Head camera: 24 of 24 spots. Tilt it 15 degrees toward the camera "
+            "from 2 more sides. Hold it higher on your left and lower on your right.",
         )
         self.assertFalse(head_enough(24, 24, 2, covs))
 
@@ -209,6 +242,68 @@ class HeadGuideTest(unittest.TestCase):
         self.assertEqual(len(guide["targets"]), 2)
         for target in guide["targets"]:
             self.assertIn(target, [[1, 0], [0, 1], [1, 1], [0, 0]])
+
+    def test_says_what_is_still_needed(self) -> None:
+        from almond_axol.camera_calibration.robot import head_guide
+
+        full = Coverage(1920, 1200)
+        full.cells.update({(u, v) for u in range(4) for v in range(4)})
+        short = Coverage(1920, 1200)
+        short.cells.update({(u, v) for u in range(4) for v in range(2)})
+        guide = head_guide(3, 14, 4, [full, short], None, time_left_s=61.4)
+        self.assertEqual(guide["needs"], ["spots", "areas"])
+        # The eye with the fewest cells.
+        self.assertEqual(guide["areas"], [8, 12])
+        self.assertEqual(guide["time_left"], 61)
+        # Not seen: no tilt, no hold.
+        self.assertIsNone(guide["tilt"])
+        self.assertEqual(guide["hold"], {"state": "none", "progress": 0.0})
+        self.assertEqual(guide["tilt_min"], 15.0)
+        self.assertEqual(guide["tilt_done"], [])
+        done = head_guide(14, 14, 4, [full, full], None)
+        self.assertEqual(done["needs"], [])
+        self.assertEqual(done["areas"], [12, 12])
+        self.assertIsNone(done["time_left"])
+
+    def test_shows_the_tilt_now_and_the_sides_done(self) -> None:
+        from almond_axol.camera_calibration.robot import head_guide
+
+        def held(axis: str, turn: float) -> np.ndarray:
+            board_in_camera = _pose(
+                Rotation.from_euler(axis, turn, degrees=True).as_matrix(),
+                [0, 0, 0.6],
+            )
+            return np.linalg.inv(board_in_camera)
+
+        cov = Coverage(1920, 1200)
+        # Two tilted sides kept (right edge, bottom edge nearer) and one flat.
+        poses = [held("y", 20), held("x", -20), held("y", 0)]
+        board = [[0.1, 0.1], [0.4, 0.1], [0.4, 0.3]]
+        guide = head_guide(
+            3,
+            14,
+            2,
+            [cov],
+            board,
+            poses=poses,
+            current=held("y", -18),
+            hold="holding",
+            hold_progress=0.5,
+        )
+        self.assertEqual(guide["hold"], {"state": "holding", "progress": 0.5})
+        self.assertEqual(sorted(guide["tilt_done"]), [0.0, 90.0])
+        tilt_now = guide["tilt"]
+        self.assertAlmostEqual(tilt_now["angle"], 18.0)
+        self.assertAlmostEqual(abs(tilt_now["direction"]), 180.0)
+        self.assertTrue(tilt_now["new"])
+        # Tilted the way of a side already kept: not a new side.
+        again = head_guide(3, 14, 2, [cov], board, poses=poses, current=held("y", 22))
+        self.assertFalse(again["tilt"]["new"])
+        # Not tilted enough.
+        flat = head_guide(3, 14, 2, [cov], board, poses=poses, current=held("y", -9))
+        self.assertFalse(flat["tilt"]["new"])
+        # Seen, with no hold given: moving.
+        self.assertEqual(flat["hold"]["state"], "moving")
 
     def test_no_targets_once_every_eye_is_covered(self) -> None:
         from almond_axol.camera_calibration.robot import head_guide

@@ -252,7 +252,9 @@ export function ActiveRunPanel({
           </Button>
         </div>
       ) : (
+        // The board guide says what the run's progress line would.
         !outcome &&
+        !guide &&
         latest && (
           <p className="text-xs leading-relaxed break-words text-white/70">{latest.text.trim()}</p>
         )
