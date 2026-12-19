@@ -1,10 +1,22 @@
 /**
  * The board guide a camera calibration run streams while the operator holds
- * the board in front of the head camera: `@@live {"guide": {...}}` lines from
+ * the board for a camera: `@@live {"guide": {...}}` lines from
  * `almond_axol/camera_calibration/robot.py` (`head_guide`), and
- * `@@live {"guide": null}` when the step ends.
+ * `@@live {"guide": null}` when the step ends. Each step's guide has its own
+ * `kind`.
  */
-export interface BoardGuide {
+
+/** A requirement of the head camera step. */
+export type HeadNeed = "spots" | "tilts" | "areas"
+
+/**
+ * The spot the board is held at: not seen, moving, held still (`progress` 0
+ * to 1 toward a new spot), just kept, or too close to a spot already kept.
+ */
+export type HoldState = "none" | "moving" | "holding" | "captured" | "same"
+
+/** The head camera step: the operator holds the board in front of the head. */
+export interface HeadGuide {
   kind: "head"
   /** The camera image's width over its height. */
   aspect: number
@@ -20,7 +32,27 @@ export interface BoardGuide {
   board: [number, number][] | null
   spots: [number, number]
   tilts: [number, number]
+  // The fields below come from newer robots; older ones send only the above.
+  /** Image cells the eye with the fewest has, of those each eye needs. */
+  areas?: [number, number]
+  /** The requirements still missing. */
+  needs?: HeadNeed[]
+  hold?: { state: HoldState; progress: number }
+  /**
+   * The board's tilt now: `angle` in degrees from facing the camera, and
+   * `direction` in degrees in the image (0 the image's right, 90 its bottom)
+   * of the board's edge nearest the camera. `new`: it would add a tilted side.
+   */
+  tilt?: { angle: number; direction: number; new: boolean } | null
+  /** The tilt in degrees a side needs. */
+  tilt_min?: number
+  /** Image directions (as `tilt.direction`) of the tilted sides kept. */
+  tilt_done?: number[]
+  /** Seconds until the step goes on with the views it has. */
+  time_left?: number | null
 }
+
+export type BoardGuide = HeadGuide
 
 const PREFIX = "@@live "
 
@@ -43,11 +75,29 @@ export function latestBoardGuide(lines: string[]): BoardGuide | null {
   return null
 }
 
+/** What the head camera step still needs, from a guide of any age. */
+export function headNeeds(guide: HeadGuide): HeadNeed[] {
+  if (Array.isArray(guide.needs)) return guide.needs
+  const needs: HeadNeed[] = []
+  if (guide.spots[0] < guide.spots[1]) needs.push("spots")
+  if (guide.tilts[0] < guide.tilts[1]) needs.push("tilts")
+  const [areas, wanted] = guide.areas ?? [0, 0]
+  if (guide.targets.length > 0 || areas < wanted) needs.push("areas")
+  return needs
+}
+
 function isGuide(value: unknown): value is BoardGuide {
   if (typeof value !== "object" || value === null) return false
-  const g = value as Partial<BoardGuide>
+  switch ((value as { kind?: unknown }).kind) {
+    case "head":
+      return isHeadGuide(value as Partial<HeadGuide>)
+    default:
+      return false
+  }
+}
+
+function isHeadGuide(g: Partial<HeadGuide>): g is HeadGuide {
   return (
-    g.kind === "head" &&
     typeof g.aspect === "number" &&
     g.aspect > 0 &&
     typeof g.grid === "number" &&

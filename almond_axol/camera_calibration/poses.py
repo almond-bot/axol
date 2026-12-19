@@ -89,19 +89,37 @@ def distinct(poses: Sequence[np.ndarray]) -> list[int]:
     return kept
 
 
+def image_tilt(camera_in_board: np.ndarray) -> tuple[float, float]:
+    """``(tilt deg, direction deg)`` of the board as the camera sees it: the
+    tilt of :func:`tilt`, and the direction in the image (0 is the image's
+    right, 90 its bottom) of the board's edge nearest the camera."""
+    # The board's +z axis in the camera frame: (0, 0, 1) when it faces the
+    # camera. It leans toward the side of the image where the board is nearer.
+    normal = camera_in_board[2, :3]
+    angle = math.degrees(math.acos(min(1.0, max(-1.0, float(normal[2])))))
+    direction = math.degrees(math.atan2(float(normal[1]), float(normal[0])))
+    return angle, direction
+
+
+def tilted_indices(poses: Sequence[np.ndarray]) -> list[int]:
+    """Indices of the views :func:`tilted_views` counts, in tilt direction
+    order."""
+    tilted = []
+    for i, pose in enumerate(poses):
+        _d, angle, direction = tilt(pose)
+        if angle >= TILT_DEG:
+            tilted.append((direction, i))
+    kept: list[tuple[float, int]] = []
+    for d, i in sorted(tilted):
+        if all(abs((d - k + 180.0) % 360.0 - 180.0) >= TILT_APART_DEG for k, _ in kept):
+            kept.append((d, i))
+    return [i for _, i in kept]
+
+
 def tilted_views(poses: Sequence[np.ndarray]) -> int:
     """How many views are tilted 15 degrees or more, with tilt directions
     at least 10 degrees apart (the most such views, chosen greedily)."""
-    directions = []
-    for pose in poses:
-        _d, angle, direction = tilt(pose)
-        if angle >= TILT_DEG:
-            directions.append(direction)
-    kept: list[float] = []
-    for d in sorted(directions):
-        if all(abs((d - k + 180.0) % 360.0 - 180.0) >= TILT_APART_DEG for k in kept):
-            kept.append(d)
-    return len(kept)
+    return len(tilted_indices(poses))
 
 
 @dataclass
