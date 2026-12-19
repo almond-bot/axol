@@ -56,7 +56,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -72,6 +72,9 @@ from .poses import (
     tilted_views,
     wrist_poses,
 )
+
+if TYPE_CHECKING:
+    pass
 from .recording import Phase, phases_json
 
 _logger = logging.getLogger(__name__)
@@ -257,6 +260,207 @@ def head_guide(
         "spots": [min(spots, wanted), wanted],
         "tilts": [min(tilted, _HEAD_TILTS), _HEAD_TILTS],
     }
+
+
+# A board placement on the table. The next placement in a recording moves
+# the board at least this far or turns it at least this much, so the head
+# camera and the wrist cameras see it from new places ...
+_PLACE_MOVED_M = 0.05
+_PLACE_TURNED_DEG = 15.0
+# ... and stays this close to the run's first placement, which both arms
+# reached: a board pushed far from it leaves an arm short of views.
+_PLACE_NEAR_M = 0.15
+_PLACE_NEAR_DEG = 45.0
+# The board lies flat: tilted at most this much, and within this height of
+# the table top measured at the start.
+_FLAT_DEG = 10.0
+_ON_TABLE_M = 0.03
+
+
+def board_centre(board_in_root: np.ndarray, size_m: tuple[float, float]) -> np.ndarray:
+    """The board's centre in ``root``."""
+    w, h = size_m
+    return (board_in_root @ np.array([w / 2, h / 2, 0.0, 1.0]))[:3]
+
+
+def board_yaw(board_in_root: np.ndarray) -> float:
+    """Which way the board's x axis points across the table (deg, about
+    ``root`` z)."""
+    x = board_in_root[:3, 0]
+    return math.degrees(math.atan2(float(x[1]), float(x[0])))
+
+
+def _turn_deg(a: float, b: float) -> float:
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+@dataclass(frozen=True)
+class PlaceCheck:
+    """One thing a board placement needs: ``label`` for the panel's
+    checklist, ``fix`` for the operator when it fails."""
+
+    label: str
+    ok: bool
+    fix: str
+
+
+def placement_checks(
+    board: np.ndarray | None,
+    *,
+    size_m: tuple[float, float],
+    table_z: float | None,
+    previous: np.ndarray | None = None,
+    first: np.ndarray | None = None,
+) -> list[PlaceCheck]:
+    """What a board placement on the table needs, checked: seen by the head
+    camera, flat on the table, moved from the recording's ``previous``
+    placement, and near the run's ``first`` placement."""
+    checks = [
+        PlaceCheck(
+            "Board seen",
+            board is not None,
+            "The head camera can't see the whole board. Move the board into "
+            "view on the table.",
+        )
+    ]
+    if board is None:
+        return checks
+    tilt_deg = math.degrees(
+        math.acos(min(1.0, max(-1.0, float(-board[2, 2]))))  # board +z is down
+    )
+    flat = tilt_deg <= _FLAT_DEG and (
+        table_z is None or abs(float(board[2, 3]) - table_z) <= _ON_TABLE_M
+    )
+    checks.append(
+        PlaceCheck(
+            "Flat on the table",
+            flat,
+            "Lay the board flat on the table, printed side up.",
+        )
+    )
+    centre = board_centre(board, size_m)
+    if previous is not None:
+        moved = float(np.linalg.norm(centre - board_centre(previous, size_m)))
+        turned = _turn_deg(board_yaw(board), board_yaw(previous))
+        checks.append(
+            PlaceCheck(
+                "Moved from the last place",
+                moved >= _PLACE_MOVED_M or turned >= _PLACE_TURNED_DEG,
+                f"Move the board at least {_PLACE_MOVED_M * 100:.0f} cm, or turn "
+                f"it at least {_PLACE_TURNED_DEG:.0f} degrees, from where it "
+                "was last.",
+            )
+        )
+    if first is not None:
+        away = float(np.linalg.norm(centre - board_centre(first, size_m)))
+        turned = _turn_deg(board_yaw(board), board_yaw(first))
+        checks.append(
+            PlaceCheck(
+                "Near the first place",
+                away <= _PLACE_NEAR_M and turned <= _PLACE_NEAR_DEG,
+                f"Keep the board within {_PLACE_NEAR_M * 100:.0f} cm of its first "
+                f"place, turned less than {_PLACE_NEAR_DEG:.0f} degrees from it, "
+                "so both arms reach it.",
+            )
+        )
+    return checks
+
+
+def _image_fractions(
+    lens: Lens, camera_in_root: np.ndarray, points: np.ndarray
+) -> list[list[float]] | None:
+    """Points in ``root`` as image fractions of the camera, or ``None`` when
+    any of them falls outside the image."""
+    in_camera = (
+        np.linalg.inv(camera_in_root) @ np.c_[points, np.ones(len(points))].T
+    ).T
+    pixels = lens.project(in_camera[:, :3])
+    scale = np.array([lens.width, lens.height], dtype=np.float64)
+    out = pixels / scale
+    if not np.all(np.isfinite(out)) or np.any(np.abs(out - 0.5) > 1.0):
+        return None
+    return [[round(float(u), 3), round(float(v), 3)] for u, v in out]
+
+
+def table_guide(
+    lens: Lens,
+    head_in_root: np.ndarray,
+    *,
+    size_m: tuple[float, float],
+    board: list[list[float]] | None,
+    checks: list[PlaceCheck],
+    previous: list[np.ndarray],
+    first: np.ndarray | None,
+) -> dict[str, Any]:
+    """What the control panel draws while the operator places the board on
+    the table: the head camera's image with the board now (``board``, image
+    fractions), the recording's earlier placements (``previous``), the area
+    near the run's first placement (``zone``), and the checklist."""
+    w, h = size_m
+    corners = np.array([[0, 0, 0, 1], [w, 0, 0, 1], [w, h, 0, 1], [0, h, 0, 1.0]]).T
+    earlier = []
+    for place in previous:
+        outline = _image_fractions(lens, head_in_root, (place @ corners).T[:, :3])
+        if outline is not None:
+            earlier.append(outline)
+    zone = None
+    if first is not None:
+        centre = board_centre(first, size_m)
+        angles = np.linspace(0.0, 2 * math.pi, 24, endpoint=False)
+        ring = np.c_[
+            centre[0] + _PLACE_NEAR_M * np.cos(angles),
+            centre[1] + _PLACE_NEAR_M * np.sin(angles),
+            np.full(len(angles), centre[2]),
+        ]
+        zone = _image_fractions(lens, head_in_root, ring)
+    return {
+        "kind": "table",
+        "aspect": round(lens.width / lens.height, 4),
+        "board": board,
+        "previous": earlier,
+        "zone": zone,
+        "checks": [{"label": c.label, "ok": c.ok} for c in checks],
+        "ready": all(c.ok for c in checks),
+    }
+
+
+@dataclass(frozen=True)
+class ViewTargets:
+    """What one wrist camera needs from one recording: distinct poses,
+    tilted views and image cells (all four quadrants too)."""
+
+    views: int
+    tilted: int
+    cells: int
+
+
+def wrist_short(
+    seen: list[np.ndarray], cov: Coverage, want: ViewTargets
+) -> dict[str, tuple[int, int]]:
+    """What a wrist camera still lacks, as ``{need: (has, wants)}``."""
+    out: dict[str, tuple[int, int]] = {}
+    views = len(distinct(seen))
+    if views < want.views:
+        out["views"] = (views, want.views)
+    tilted = tilted_views(seen)
+    if tilted < want.tilted:
+        out["tilted"] = (tilted, want.tilted)
+    if len(cov.cells) < want.cells or cov.quadrants < 4:
+        out["cells"] = (len(cov.cells), want.cells)
+    return out
+
+
+def short_text(short: dict[str, tuple[int, int]]) -> str:
+    """``wrist_short``'s result for the operator: "9 of 12 different views,
+    10 of 12 image cells"."""
+    names = {
+        "views": "different views",
+        "tilted": "tilted views",
+        "cells": "image cells",
+    }
+    return ", ".join(
+        f"{has} of {wants} {names[k]}" for k, (has, wants) in short.items()
+    )
 
 
 class StopRun(RuntimeError):

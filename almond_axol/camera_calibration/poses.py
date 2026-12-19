@@ -71,6 +71,29 @@ def tilt(camera_in_board: np.ndarray) -> tuple[float, float, float]:
     return float(np.linalg.norm(p)), angle, direction
 
 
+def differs(pose: np.ndarray, kept: Iterable[np.ndarray]) -> bool:
+    """Whether ``pose`` (camera in board) differs from every one of ``kept``
+    by 50 mm or 5 degrees: the distinct-pose rule for one more pose."""
+    for other in kept:
+        mm = 1000.0 * float(np.linalg.norm(pose[:3, 3] - other[:3, 3]))
+        if mm < DISTINCT_MM and (
+            _rotation_angle(other[:3, :3].T @ pose[:3, :3]) < DISTINCT_DEG
+        ):
+            return False
+    return True
+
+
+def tilt_directions(poses: Iterable[np.ndarray]) -> list[float]:
+    """The tilt directions (deg) that count toward :func:`tilted_views`, in
+    the order they were kept."""
+    directions = sorted(tilt(pose)[2] for pose in poses if tilt(pose)[1] >= TILT_DEG)
+    kept: list[float] = []
+    for d in directions:
+        if all(abs((d - k + 180.0) % 360.0 - 180.0) >= TILT_APART_DEG for k in kept):
+            kept.append(d)
+    return kept
+
+
 def distinct(poses: Sequence[np.ndarray]) -> list[int]:
     """Indices of ``poses`` (camera in board) kept by the distinct-pose rule,
     in order: each differs from every kept one by 50 mm or 5 degrees."""
@@ -92,16 +115,7 @@ def distinct(poses: Sequence[np.ndarray]) -> list[int]:
 def tilted_views(poses: Sequence[np.ndarray]) -> int:
     """How many views are tilted 15 degrees or more, with tilt directions
     at least 10 degrees apart (the most such views, chosen greedily)."""
-    directions = []
-    for pose in poses:
-        _d, angle, direction = tilt(pose)
-        if angle >= TILT_DEG:
-            directions.append(direction)
-    kept: list[float] = []
-    for d in sorted(directions):
-        if all(abs((d - k + 180.0) % 360.0 - 180.0) >= TILT_APART_DEG for k in kept):
-            kept.append(d)
-    return len(kept)
+    return len(tilt_directions(poses))
 
 
 @dataclass
@@ -308,6 +322,8 @@ def wrist_poses(
     clearance: object | None = None,
     limit_pad: float = 0.08,
     max_shoulder_2: float = MAX_SHOULDER_2_RAD,
+    seen: Sequence[np.ndarray] = (),
+    tilted: int | None = None,
 ) -> list[WristPose]:
     """``count`` reachable, varied wrist camera poses around the board.
 
@@ -331,6 +347,11 @@ def wrist_poses(
 
     ``max_shoulder_2``: the largest shoulder 2 angle (rad, either sign) a
     pose may use; see :data:`MAX_SHOULDER_2_RAD`.
+
+    ``seen``: camera-in-board poses the camera already has (this recording).
+    Every pose chosen is distinct from them too, and tilt directions they
+    already cover don't count again. ``tilted``: how many tilted views to
+    choose first (``None``: up to six, unless ``covered`` is given).
     """
     covered = set(covered)
     width, height = board_size
@@ -404,7 +425,14 @@ def wrist_poses(
         pixels = _solid(pixels, lens.width, lens.height)  # type: ignore[attr-defined]
         candidates.append(WristPose(q, camera, camera_in_board, pixels))
     return _select(
-        candidates, count, lens, min_cells=min_cells, extra=extra, covered=covered
+        candidates,
+        count,
+        lens,
+        min_cells=min_cells,
+        extra=extra,
+        covered=covered,
+        seen=seen,
+        tilted=tilted,
     )
 
 
@@ -533,38 +561,44 @@ def _select(
     min_cells: int = 0,
     extra: int = 0,
     covered: Iterable[tuple[int, int]] = (),
+    seen: Sequence[np.ndarray] = (),
+    tilted: int | None = None,
 ) -> list[WristPose]:
     """Tilted views from many sides first, then views that cover new parts
     of the image, then the most different of the rest; in a short path.
     Past ``count``, up to ``extra`` more views while fewer than
     ``min_cells`` cells are covered. With ``covered`` cells already seen,
-    coverage comes first."""
+    coverage comes first. Every view chosen is distinct from ``seen`` (camera
+    in board) and from the others."""
     chosen: list[WristPose] = []
     cov = Coverage(lens.width, lens.height, set(covered))  # type: ignore[attr-defined]
+    kept = [np.asarray(seen[i]) for i in distinct(list(seen))]
 
     def is_distinct(pose: WristPose) -> bool:
-        return (
-            len(distinct([*(c.camera_in_board for c in chosen), pose.camera_in_board]))
-            == len(chosen) + 1
-        )
+        return differs(pose.camera_in_board, kept)
 
-    tilted = sorted(
-        (
-            c
-            for c in candidates
-            if not cov.cells and tilt(c.camera_in_board)[1] >= TILT_DEG + 3
-        ),
+    def choose(pose: WristPose) -> None:
+        chosen.append(pose)
+        kept.append(pose.camera_in_board)
+        cov.add(pose.pixels)
+
+    if tilted is None:
+        tilted = min(6, count) if not cov.cells else 0
+    candidates_tilted = sorted(
+        (c for c in candidates if tilt(c.camera_in_board)[1] >= TILT_DEG + 3),
         key=lambda c: tilt(c.camera_in_board)[2],
     )
-    directions: list[float] = []
-    for c in tilted:
+    # Directions already seen count, so new tilted views come from other sides.
+    directions = tilt_directions(seen)
+    added = 0
+    for c in candidates_tilted if tilted > 0 else []:
         d = tilt(c.camera_in_board)[2]
         if all(abs((d - k + 180.0) % 360.0 - 180.0) >= 40.0 for k in directions):
             if is_distinct(c):
-                chosen.append(c)
-                cov.add(c.pixels)
+                choose(c)
                 directions.append(d)
-        if len(chosen) >= min(6, count):
+                added += 1
+        if added >= tilted or len(chosen) >= max(count, 1):
             break
     rest = [c for c in candidates if c not in chosen]
 
@@ -582,12 +616,8 @@ def _select(
             probe.add(c.pixels)
             spread = min(
                 (
-                    float(
-                        np.linalg.norm(
-                            c.camera_in_board[:3, 3] - o.camera_in_board[:3, 3]
-                        )
-                    )
-                    for o in chosen
+                    float(np.linalg.norm(c.camera_in_board[:3, 3] - o[:3, 3]))
+                    for o in kept
                 ),
                 default=1.0,
             )
@@ -597,8 +627,7 @@ def _select(
         pick = next((c for c in rest if is_distinct(c)), None)
         if pick is None or (len(chosen) >= count and gain(pick)[0] == 0):
             break
-        chosen.append(pick)
-        cov.add(pick.pixels)
+        choose(pick)
         rest.remove(pick)
     return _short_path(chosen)
 
