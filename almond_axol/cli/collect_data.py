@@ -34,6 +34,13 @@ so they can be hand-guided clear (the episode saves in the background
 meanwhile). Pressing reset (X) then replans the collision-aware
 return-to-rest from wherever the arms were left.
 
+A fault never sends the arms home on its own. When a capture fault ends a
+take (a camera with no frame for a second, a control loop that stopped
+publishing state, a capture that failed to close), the take is discarded and
+the arms go straight into that same limp hold until the operator presses
+reset. An error that ends the whole session during a take leaves the motors
+holding where the arms are instead of parking them.
+
 Recording continues until Ctrl+C.
 
 When run from the web control panel (``axol serve``), an injected
@@ -1232,6 +1239,89 @@ def _tracking_capture_reason(
     return None
 
 
+def _take_ended_on_fault(
+    *, recording: bool, capture_failure: str | None, mantis_mode: bool
+) -> bool:
+    """Whether a capture fault, not the operator, ended this take on Axol's arms.
+
+    A camera with no frame for ``_CAMERA_LOSS_FATAL_S``, a control loop that
+    stopped publishing state, or a capture that failed to close all set
+    ``capture_failure``, mid-take or at the operator's Save. The arms then go
+    limp in gravity comp and wait for a reset press instead of returning to
+    rest on their own: the operator may be mid-task, with an object in the
+    gripper. Mantis has no arms to send anywhere.
+    """
+    return recording and capture_failure is not None and not mantis_mode
+
+
+def _hold_after_session_error(
+    *, session_error: BaseException | None, take_active: bool, mantis_mode: bool
+) -> bool:
+    """Whether teardown leaves the arms holding instead of parking them.
+
+    ``take_active`` is set from the moment a take starts recording until its
+    arms are back at rest (or limp in a hold) and the next episode begins. An
+    error that ends the session inside that window, such as a failed dataset
+    write, must not send the arms home on its own: the motors keep holding
+    where the arms are, as the panel's Hold position choice does, and a
+    limp hold stays limp. Ctrl+C and the panel's Stop are operator choices
+    and keep their park; an error between takes, with the arms at rest, parks
+    as before.
+    """
+    return session_error is not None and take_active and not mantis_mode
+
+
+def _session_error_alert(*, hold: bool, mantis_mode: bool) -> tuple[str, str]:
+    """Headset alert (title, detail) for a session that an error ended."""
+    if mantis_mode:
+        return (
+            "Collection stopped on an error",
+            "Tracking is off. Check the control panel for what went wrong.",
+        )
+    if hold:
+        return (
+            "Collection stopped: arms holding",
+            "An error stopped data collection. Tracking is off and the motors "
+            "hold the arms where they are. Start Gravity compensation from the "
+            "control panel to lower them.",
+        )
+    return (
+        "Collection stopped: arms parking",
+        "An error stopped data collection. Tracking is off and the arms park "
+        "before the motors turn off. Stand clear.",
+    )
+
+
+# Panel/log reason for a take that ended because tracking was lost for good
+# (see VRTeleopCore.stop_tracking_for_good), by alert kind.
+_TRACKING_LOST_REASONS = {
+    "limp": "the motors went limp and the arms stopped following the controllers",
+    "ik": "the IK process stopped and the arms stopped following the controllers",
+}
+
+
+# Panel message while tracking is lost for good, by alert kind.
+_TRACKING_LOST_PANEL = {
+    "limp": (
+        "The motors went limp and the arms no longer follow the controllers. "
+        "Guide the arms down by hand, then press Stop."
+    ),
+    "ik": (
+        "The IK process stopped. The arms are holding where they are and no "
+        "longer follow the controllers. Press Stop, then start the session again."
+    ),
+}
+
+
+def _tracking_lost(teleop: Any) -> str | None:
+    """Why tracking ended for the rest of the session, or ``None``.
+
+    ``getattr``: a downstream package may hand in its own teleoperator.
+    """
+    lost = getattr(teleop, "tracking_lost", None)
+    return lost if isinstance(lost, str) else None
+
+
 def _row_observation(
     robot: Any, live: dict[str, Any], pose_ts: float | None
 ) -> dict[str, Any]:
@@ -1333,7 +1423,8 @@ _TICK_STALL_S = 0.05
 # the headset's double-press save/discard confirmation. ``contact`` is the
 # guarded return's limp hold, whose button stands in for the VR reset press
 # that ends it (same label as the equivalent gate in run-policy, which reaches
-# the same state through its continue gate).
+# the same state through its continue gate). ``limp`` is the same hold after a
+# fault ended a take (see _take_ended_on_fault).
 _COLLECT_PHASE_CONTROLS: dict[str, tuple[dict[str, Any], ...]] = {
     "ready": ({"command": "start", "label": "Start recording"},),
     "countdown": ({"command": "start", "label": "Cancel countdown"},),
@@ -1342,6 +1433,7 @@ _COLLECT_PHASE_CONTROLS: dict[str, tuple[dict[str, Any], ...]] = {
         {"command": "r", "label": "Discard episode", "confirm": True},
     ),
     "contact": ({"command": "continue", "label": "Return to rest"},),
+    "limp": ({"command": "continue", "label": "Return to rest"},),
 }
 # The Discard button's label when Save discarded takes keeps the take as an
 # ``outcome: failure`` episode (CollectDataConfig.save_discards_as_failure).
@@ -1374,6 +1466,12 @@ class _NullCollectControl:
         pass
 
     def note_contact(self) -> None:
+        pass
+
+    def note_fault_hold(self) -> None:
+        pass
+
+    def note_faulted(self, message: str) -> None:
         pass
 
     def note_returning(self) -> None:
@@ -1452,6 +1550,10 @@ class _QueueCollectControl:
         # just saved as a failure, announced in the next ready message.
         self._discard_saves = False
         self._failure_saved: int | None = None
+        # Set once tracking is lost for the rest of the session (note_faulted):
+        # the panel then stays on the "faulted" phase, with no episode
+        # buttons, until Stop.
+        self._faulted: str | None = None
 
     # -- serve API surface --------------------------------------------------
 
@@ -1470,6 +1572,8 @@ class _QueueCollectControl:
         with self._lock:
             phase = self._phase
             message = self._message
+            if self._faulted is not None:
+                phase, message = "faulted", self._faulted
             if phase == "countdown" and self._countdown_deadline is not None:
                 remaining = max(0.0, self._countdown_deadline - time.perf_counter())
                 message = f"Recording starts in {math.ceil(remaining)} s…"
@@ -1630,6 +1734,18 @@ class _QueueCollectControl:
             "contact",
             "The arms hit something and are now limp. Move them clear by hand, "
             "then press reset on the controller or Return to rest here.",
+        )
+
+    def note_faulted(self, message: str) -> None:
+        """Tracking is lost for the rest of the session: only Stop is left."""
+        with self._lock:
+            self._faulted = message
+
+    def note_fault_hold(self) -> None:
+        self._set(
+            "limp",
+            "Recording stopped on a fault and the arms are limp. Move them clear "
+            "by hand, then press reset on the controller or Return to rest here.",
         )
 
     def note_returning(self) -> None:
@@ -2768,6 +2884,10 @@ def _run_session(
     # The outer failure/Stop paths need the active take's evidence even when
     # the episode coroutine cannot return its normal QA result.
     tracking_attempt: list[EpisodeTrackingQuality] = []
+    # Set when a take starts recording, cleared once the next episode begins
+    # (its arms back at rest). A session error inside that window holds the
+    # arms instead of parking them (see _hold_after_session_error).
+    take_active = threading.Event()
     # MCAP: arm commands sent this session; the latest is its command_id.
     mcap_commands_sent = [0]
     # Jelly stamps wheel samples and commands on time.monotonic(); the tick
@@ -3004,10 +3124,24 @@ def _run_session(
             # start_episode resets the subprocess's dedicated error pipe on a
             # worker thread. Do not inspect that pipe from this event-loop
             # heartbeat until the start transaction has completed.
+            lost = _tracking_lost(teleop)
+            if lost is not None:
+                note_faulted = getattr(control, "note_faulted", None)
+                if note_faulted is not None:
+                    note_faulted(
+                        _TRACKING_LOST_PANEL.get(lost, _TRACKING_LOST_PANEL["ik"])
+                    )
             if recording and capture_ready:
                 capture_error = recorder.poll_capture_error()
                 if capture_error is not None:
                     capture_failure = str(capture_error)
+                    return
+                if lost is not None:
+                    # The arms can't follow the operator any more: the rest
+                    # of this take would record still (or limp) arms.
+                    capture_failure = _TRACKING_LOST_REASONS.get(
+                        lost, "tracking stopped"
+                    )
                     return
 
             if watchdog is not None:
@@ -3153,6 +3287,17 @@ def _run_session(
             """
             nonlocal recording, capture_ready, stats, recording_started_at
             nonlocal capture_checked, was_engaged
+            lost = _tracking_lost(teleop)
+            if lost is not None:
+                # The headset shows the alert. Say it on the panel too: a
+                # take now would record arms that can't follow the operator.
+                reason = _TRACKING_LOST_REASONS.get(lost, "tracking stopped")
+                _reject_take(
+                    f"Cannot start recording: {reason}. Stop the session and "
+                    "start it again."
+                )
+                teleop.send_feedback_state(VRState.DATA_COLLECTION)
+                return False
             if quality_monitor.required and not quality_ready(live_quality()):
                 quality = quality_monitor.update(live_quality(), recording=False)
                 control.note_tracking_quality(quality)
@@ -3253,6 +3398,7 @@ def _run_session(
                     return False
                 quality_monitor.begin(current_quality)
             recording = True
+            take_active.set()
             # From here until the take is over every tick must publish
             # state on time: hold cyclic GC (the previous take's garbage
             # was swept between episodes, so no up-front sweep) and arm the
@@ -3445,7 +3591,21 @@ def _run_session(
         # Boundary ticks only publish that frozen command; subsequent tracker
         # loss while the operator sets the rigs down is outside the take.
         _check_tracking_quality()
-        if contact:
+        # A capture fault ended the take under the operator: go limp now, as
+        # for contact, rather than hold the last tracked target while the
+        # capture closes (see _take_ended_on_fault).
+        # Not when tracking is lost for good: a limp core is limp whatever is
+        # sent, and with the IK worker gone the arms keep holding, since
+        # nothing could re-sync the stale target to hand-guided arms.
+        go_limp = contact or (
+            _take_ended_on_fault(
+                recording=recording,
+                capture_failure=capture_failure,
+                mantis_mode=mantis_mode,
+            )
+            and _tracking_lost(teleop) is None
+        )
+        if go_limp:
             # The limp hold that follows ticks through the gravity step, which
             # carries no heartbeat: stop judging the tick now.
             tick_watchdog.suspend()
@@ -3459,14 +3619,15 @@ def _run_session(
         )
         try:
             if recording:
-                # A contact abort must never resume the last tracked target
-                # while the bounded capture close drains. Keep the arm limp
-                # instead; normal episode ends refresh the frozen command pose.
+                # A contact or fault abort must never resume the last tracked
+                # target while the bounded capture close drains. Keep the arm
+                # limp instead; normal episode ends refresh the frozen command
+                # pose.
                 if mantis_mode:
                     boundary_tick = _idle_tick
                     drain_tick = _idle_tick
                 else:
-                    boundary_tick = _guard_gravity_step if contact else _hold_tick
+                    boundary_tick = _guard_gravity_step if go_limp else _hold_tick
                     drain_tick = _guard_gravity_step
                 (
                     captured_rows,
@@ -3579,12 +3740,21 @@ def _run_session(
             abort=abort.is_set,
         )
 
-    async def _contact_hold_loop() -> None:
-        """Tracking contact: hold limp until reset, then return to rest guarded.
+    def _fault_on_hold() -> None:
+        # As _guard_on_contact, for a take a capture fault ended: unblock the
+        # headset's reset button and put the panel on the limp phase.
+        teleop.send_feedback_state(VRState.DATA_COLLECTION)
+        control.note_fault_hold()
 
-        The hold leaves the operator's reset press latched, so the guarded
-        return that follows plans from wherever the arms were hand-guided; on
-        a stopped hold nothing is latched and the return is skipped.
+    async def _contact_hold_loop(reason: str = "contact") -> None:
+        """Hold limp until reset, then return to rest guarded.
+
+        ``reason`` is ``"contact"`` (the tracking contact watchdog tripped) or
+        ``"fault"`` (a capture fault ended the take, see
+        :func:`_take_ended_on_fault`); it picks the prompts. The hold leaves
+        the operator's reset press latched, so the guarded return that
+        follows plans from wherever the arms were hand-guided; on a stopped
+        hold nothing is latched and the return is skipped.
         """
         robot.set_control_trace_active(True)
         try:
@@ -3594,8 +3764,9 @@ def _run_session(
                 get_positions=lambda: robot.positions,
                 stopped=_stopped,
                 announce=_logger.info,
-                on_contact=_guard_on_contact,
+                on_contact=_fault_on_hold if reason == "fault" else _guard_on_contact,
                 hold_tick=_guard_hold_tick,
+                reason=reason,
             )
             if teleop.is_resetting:
                 await _guarded_return()
@@ -3781,6 +3952,9 @@ def _run_session(
             register_arms_probe(lambda: bool(teleop.is_resetting or not teleop.at_rest))
 
         while not _stopped():
+            # The previous take is wrapped up and its arms are back at rest:
+            # an error from here on parks them as usual.
+            take_active.clear()
             # Arms at rest, nothing recording: sweep the garbage the previous
             # take deferred (a no-op before the first take). This is the one
             # place a multi-hundred-ms stop-the-world pass costs nothing.
@@ -3853,6 +4027,26 @@ def _run_session(
                 _run_on_robot_loop(_contact_hold_loop())
                 # Drain VR events fired during the hold/return, then unblock
                 # the headset for the next take.
+                teleop.get_teleop_events()
+                teleop.send_feedback_state(VRState.DATA_COLLECTION)
+                continue
+
+            if _take_ended_on_fault(
+                recording=recording,
+                capture_failure=capture_failure,
+                mantis_mode=mantis_mode,
+            ):
+                # A capture fault (camera lost, control loop stalled, capture
+                # close failed) ended the take. The episode loop already let
+                # the arms go limp; never send them home on their own. Discard
+                # the take with its reason, then hold limp until the operator
+                # presses reset, and return to rest from there.
+                _wrap_up_episode(recording, rerecord, captured_rows, capture_failure)
+                if _tracking_lost(teleop) is None:
+                    _run_on_robot_loop(_contact_hold_loop("fault"))
+                # else: tracking is gone for good (limp core, dead IK). No
+                # hold or return can move the arms; the headset and the
+                # panel say so, and no new take starts.
                 teleop.get_teleop_events()
                 teleop.send_feedback_state(VRState.DATA_COLLECTION)
                 continue
@@ -4059,9 +4253,29 @@ def _run_session(
         # What the operator chose for the arms at Stop: the control panel asks
         # when they are away from rest. "hold" leaves every motor holding its
         # last command (the panel's Gravity comp choice starts gravity comp
-        # once this run exits). Ctrl+C, the CLI and a run that ends on an
-        # error always park.
+        # once this run exits). Ctrl+C and the CLI always park. A run that
+        # ends on an error parks too, unless the error landed during a take:
+        # then the arms hold instead (see _hold_after_session_error).
         hold_on_stop = not mantis_mode and take_stop_choice() == "hold"
+        hold_after_error = not hold_on_stop and _hold_after_session_error(
+            session_error=session_error,
+            take_active=take_active.is_set(),
+            mantis_mode=mantis_mode,
+        )
+        if hold_after_error:
+            hold_on_stop = True
+        if session_error is not None:
+            # Tell the headset what the arms are doing before the park (or
+            # the hold) and the disconnect: tracking is over for good.
+            title, detail = _session_error_alert(
+                hold=hold_on_stop, mantis_mode=mantis_mode
+            )
+            raise_alert = getattr(teleop, "raise_alert", None)
+            if raise_alert is not None:
+                try:
+                    raise_alert("session", title, detail, timeout=2.0)
+                except Exception:  # noqa: BLE001 - never mask the session error
+                    _logger.exception("headset alert failed")
 
         cleanup_failures: list[tuple[str, BaseException]] = []
 
@@ -4109,7 +4323,13 @@ def _run_session(
         # the motors on: turning them off would drop raised arms.
         park_started = False
         park_left_held = hold_on_stop
-        if hold_on_stop:
+        if hold_after_error:
+            _logger.warning(
+                "Collection stopped on an error during a take. The arms are "
+                "holding where they are, with the motors on. %s",
+                HELD_HINT,
+            )
+        elif hold_on_stop:
             _logger.info("Leaving the arms holding where they are; the motors stay on.")
         try:
             if (
