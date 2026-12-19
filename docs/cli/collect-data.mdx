@@ -121,6 +121,8 @@ On Axol, the arms return to the rest pose after each episode. A torque watchdog 
 
 With `--teleop_config.vr_teleop_config.teleop_torque_threshold` set, the watchdog also guards the arms while you drive them. A stop mid-take discards the episode and drops the arms limp. Press **X** to return to rest and record again.
 
+If a camera sends no frames for 1 second, or the recorder fails to capture the take, recording stops and the episode is discarded. The arms go limp in the same hold and don't return to rest on their own. Guide them clear by hand, then press **X**.
+
 Mantis has no arms to return. It turns off both gripper motors between takes, and you must engage the rigs again before the next recording.
 
 ## Recording with Mantis
@@ -156,7 +158,9 @@ If a move runs out of time or hits something, the arms hold where they stopped a
 
 In the control panel, **Stop** asks what the arms should do when they are not at rest: **Go to rest**, **Hold position** or **Gravity comp**. See [Stopping](/operations/teleop#stopping). The choice doesn't change what happens to an episode in progress. With **Gravity comp**, gravity compensation starts once the session finishes saving, and the motors hold the arms until then.
 
-The park is skipped on Mantis, when a contact hold has left the arms limp, when the IK process has stopped, or when the CAN bus has stopped reporting positions.
+**An error during a take holds the arms.** If an error ends the session after a take starts recording and before the arms are back at rest, the arms don't park. The motors stay on and hold the arms where they are. Arms that were limp stay limp. To lower them, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand.
+
+The park is also skipped on Mantis, when a contact hold has left the arms limp, when the IK process has stopped, or when the CAN bus has stopped reporting positions.
 
 ## Saving and resuming
 
