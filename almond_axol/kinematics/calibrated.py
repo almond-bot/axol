@@ -52,7 +52,8 @@ judged on its own, against the limits the calibration guide documents:
 
 * an arm (its joint offsets and its wrist camera, which were fitted
   together) is left out when the arm was zeroed after the calibration, when
-  one of its offsets is over :data:`MAX_JOINT_OFFSET_RAD`, or when the file's
+  one of its offsets is over :data:`MAX_JOINT_OFFSET_RAD`, when it sits
+  turned on the shoulder bar more than :data:`MAX_ARM_MOUNT_RAD`, or when the file's
   arm accuracy numbers are over :data:`MAX_ARM_MM` / :data:`MAX_ARM_DEG`;
 * a camera is left out when it sits further from CAD than
   :data:`MAX_CAMERA_MM` / :data:`MAX_CAMERA_DEG`, or the model has no frame
@@ -109,6 +110,7 @@ _logger = logging.getLogger(__name__)
 SIDES = ("left", "right")
 # The limits the calibration guide documents (docs/operations/camera-calibration.mdx).
 MAX_JOINT_OFFSET_RAD = math.radians(5.0)
+MAX_ARM_MOUNT_RAD = math.radians(8.0)
 MAX_CAMERA_MM = 25.0
 MAX_CAMERA_DEG = 6.0
 MAX_ARM_MM = 10.0
@@ -648,8 +650,8 @@ _CLAUSES = {
     "accuracy": ("failed the arm accuracy check", "failed the arm accuracy check"),
     "far": ("is too far from CAD", "are too far from CAD"),
     "mount": (
-        "sits turned over 5 degrees on the shoulder bar",
-        "sit turned over 5 degrees on the shoulder bar",
+        "sits turned over 8 degrees on the shoulder bar",
+        "sit turned over 8 degrees on the shoulder bar",
     ),
     "axis": (
         "has a joint axis tilted over 3 degrees",
@@ -688,7 +690,10 @@ def _side_of(name: str) -> str | None:
 
 
 def _arm_problems(
-    calibration: CameraCalibration, zero: Any, max_offset_rad: float
+    calibration: CameraCalibration,
+    zero: Any,
+    max_offset_rad: float,
+    max_mount_rad: float = MAX_ARM_MOUNT_RAD,
 ) -> dict[str, tuple[str, str]]:
     """``{side: (code, sentence)}`` for each arm whose calibration is not used."""
     out: dict[str, tuple[str, str]] = {}
@@ -725,11 +730,11 @@ def _arm_problems(
             if _side_of(name) == side
         }
         worst = max(turned.values(), default=0.0)
-        if worst > math.degrees(max_offset_rad):
+        if worst > math.degrees(max_mount_rad):
             out[side] = (
                 "mount",
                 f"the calibration has this arm turned {worst:.1f} degrees on the "
-                f"shoulder bar, more than {math.degrees(max_offset_rad):g}. Check "
+                f"shoulder bar, more than {math.degrees(max_mount_rad):g}. Check "
                 "the arm's mounting bolts, then calibrate the cameras again.",
             )
             continue
@@ -797,6 +802,7 @@ def select(
     *,
     zero: Any = None,
     max_offset_rad: float = MAX_JOINT_OFFSET_RAD,
+    max_mount_rad: float = MAX_ARM_MOUNT_RAD,
     camera_serials: Mapping[str, int] | None = None,
 ) -> Selection:
     """Judge each part of ``calibration`` against ``tree`` (the nominal
@@ -807,7 +813,7 @@ def select(
     fitted now; a transform measured on another camera is left out.
     """
     skipped: list[Skipped] = []
-    arms = _arm_problems(calibration, zero, max_offset_rad)
+    arms = _arm_problems(calibration, zero, max_offset_rad, max_mount_rad)
     for name, axis in calibration.joint_axes.items():
         side, joint = _side_of(name), tree.joints.get(name)
         if side is None or side in arms or joint is None:

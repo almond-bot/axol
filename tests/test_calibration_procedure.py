@@ -356,6 +356,20 @@ class ProcedureTest(unittest.TestCase):
             imus=cls.imu_turns,
             head_up=True,
         )
+        # The same robot leaning 1.2 degrees back and 0.8 to the right.
+        cls.stance = Rotation.from_rotvec(np.radians([0.8, -1.2, 0.0])).as_matrix()[
+            :, 2
+        ]
+        cls.rng = np.random.default_rng(3)
+        cls.lean_recording = cls._recording(
+            cls.mount_offsets,
+            mounts=cls.arm_mounts,
+            up=True,
+            axes=cls.joint_axes,
+            imus=cls.imu_turns,
+            head_up=True,
+            stance=cls.stance,
+        )
 
     def test_wrist_views_keep_shoulder_2_off_the_top(self) -> None:
         from almond_axol.camera_calibration.poses import MAX_SHOULDER_2_RAD
@@ -394,7 +408,14 @@ class ProcedureTest(unittest.TestCase):
 
     @classmethod
     def _recording(
-        cls, offsets=None, mounts=None, up=False, axes=None, imus=None, head_up=False
+        cls,
+        offsets=None,
+        mounts=None,
+        up=False,
+        axes=None,
+        imus=None,
+        head_up=False,
+        stance=None,
     ):
         """Views projected through the true mounts. With ``offsets``, the
         arm's true joint angles are each reading plus its offset. With
@@ -402,7 +423,8 @@ class ProcedureTest(unittest.TestCase):
         ``axes`` those joints turn about those axes. With ``up``, each wrist
         view carries where its IMU says up is (root's z), turned in the
         camera by ``imus[camera]`` when given. With ``head_up``, so does each
-        of the head camera's table views."""
+        of the head camera's table views. With ``stance`` (up, in root), the
+        robot leans: each IMU reads that up instead of root's z."""
         from almond_axol.camera_calibration.poses import head_board_poses, wrist_poses
         from almond_axol.camera_calibration.recording import Frame, Recording
         from almond_axol.camera_calibration.solve import fk_turned
@@ -410,6 +432,7 @@ class ProcedureTest(unittest.TestCase):
         frames: dict[str, list] = {k: [] for k in cls.lenses}
         stamp = 0
         table_z = 0.417
+        world_up = np.array([0.0, 0.0, 1.0]) if stance is None else np.asarray(stance)
         for placement, (x, y, yaw) in enumerate(
             ((0.56, 0.06, 8.0), (0.54, -0.07, -14.0)), start=1
         ):
@@ -449,7 +472,7 @@ class ProcedureTest(unittest.TestCase):
                     )
                     det = cls._detect(cls.lenses[key], camera, board)
                     reading = (imus or {}).get(key, np.eye(3)) @ (
-                        camera[:3, :3].T @ np.array([0.0, 0.0, 1.0])
+                        camera[:3, :3].T @ world_up
                     )
                     if det is not None:
                         frames[key].append(
@@ -472,7 +495,7 @@ class ProcedureTest(unittest.TestCase):
                     ("head_right", cls.truth["head"] @ cls.stereo),
                 ):
                     det = cls._detect(cls.lenses[eye], camera, board)
-                    level = camera[:3, :3].T @ np.array([0.0, 0.0, 1.0])
+                    level = camera[:3, :3].T @ world_up
                     frames[eye].append(
                         Frame(
                             eye,
@@ -710,6 +733,54 @@ class ProcedureTest(unittest.TestCase):
                 want = true.T @ frame.up
                 angle = np.degrees(np.arccos(np.clip(fitted @ want, -1.0, 1.0)))
                 self.assertLess(angle, 0.1, key)
+
+    def test_a_leaning_robot_is_leveled_on_its_stance(self) -> None:
+        """Taken for straight, a robot that leans turns the arms and the head
+        camera by the lean. Leveled on its stance, everything comes back,
+        and the level check passes."""
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            Rig,
+            change,
+            level_and_reach,
+            reach_poses,
+        )
+        from almond_axol.camera_calibration.procedure import fit
+
+        recording = self.lean_recording
+        mounts, solution = fit(recording, self.board, self.tree, self.arm_joints)
+        _mm, deg = change(self.truth["head"], mounts["head"])
+        self.assertGreater(deg, 1.0)
+        mounts, solution = fit(
+            recording, self.board, self.tree, self.arm_joints, self.stance
+        )
+        for key, true in self.truth.items():
+            mm, deg = change(true, mounts[key])
+            self.assertLess(mm, 1.0, key)
+            self.assertLess(deg, 0.1, key)
+        for name, true in self.arm_mounts.items():
+            off = Rotation.from_matrix(solution.arm_mounts[name] @ true.T).magnitude()
+            self.assertLess(np.degrees(off), 0.1, name)
+        # The level check judges the head camera against the stance.
+        rig = Rig(
+            self.tree,
+            self.truth,
+            self.stereo,
+            self.mount_offsets,
+            self.arm_mounts,
+            self.joint_axes,
+        )
+        poses = reach_poses(self.tree, ("left",))
+        limits = ProcedureLimits()
+        checks, block = level_and_reach(limits, rig, recording, rig, poses)
+        self.assertGreater(block["head"]["tilt_deg"], 1.0)
+        checks, block = level_and_reach(
+            limits, rig, recording, rig, poses, stance=self.stance
+        )
+        self.assertLess(block["head"]["tilt_deg"], 0.01)
+        self.assertLess(abs(block["head"]["floor_offset_mm"]), 0.5)
+        self.assertTrue(next(c for c in checks if c.name == "head camera level").passed)
+        np.testing.assert_allclose(block["stance_up"], self.stance, atol=1e-6)
 
     def test_a_head_imu_read_in_the_wrong_frame_is_not_used(self) -> None:
         import dataclasses

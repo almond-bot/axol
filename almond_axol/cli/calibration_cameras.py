@@ -80,6 +80,10 @@ class CameraCalibrationCmdConfig:
     """Check Recording A and B again from the folder a run saved them in,
     without the robot. Saves the calibration file if it passes, as the run
     does. Give the same board settings as the run."""
+    stance_from_lidar: bool = False
+    """With recordings: for recordings saved without how the robot stood,
+    read it from the lidar now. Use it only when the robot hasn't moved since
+    the run."""
     output: str = str(DEFAULT_PATH)
     """Where to save the camera calibration file."""
     sim: bool = False

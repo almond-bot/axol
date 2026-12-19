@@ -87,6 +87,9 @@ from .poses import (
     wrist_poses,
 )
 from .recording import Phase, phases_json
+from .stance import STANCE_KEY, read_lidar
+from .stance import describe as describe_stance
+from .stance import to_metadata as stance_metadata
 
 _logger = logging.getLogger(__name__)
 _SIDES = ("left", "right")
@@ -1633,6 +1636,14 @@ class RobotSession:
         info = {"calibration_phases": phases_json(phases)}
         if self.board_size is not None:
             info["board_size_check"] = json.dumps(self.board_size)
+        # How the robot stands, for the fit's level (stance.py). The arms hold
+        # still here.
+        stance = await asyncio.to_thread(read_lidar, self.tree)
+        if stance is not None:
+            info[STANCE_KEY] = stance_metadata(stance)
+            _logger.info(
+                "recording %s: the robot leans %s", label, describe_stance(stance)
+            )
         self.recorder.save_episode(info)
         self.say(f"Recording {label} saved ({frames} frames per camera).")
 
@@ -2004,6 +2015,14 @@ def solve_recordings(
     collect = collect or collect_config()
     codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}
+    stance = None
+    if getattr(cfg, "stance_from_lidar", False):
+        stance = read_lidar(tree)
+        if stance is None:
+            say(
+                "The lidar gave no steady reading of how the robot stands. "
+                "Checking the recordings with the robot taken as standing straight."
+            )
     return run(
         paths[-2],
         paths[-1],
@@ -2020,4 +2039,5 @@ def solve_recordings(
         },
         progress=say,
         keep_recordings=keep,
+        stance=stance,
     )

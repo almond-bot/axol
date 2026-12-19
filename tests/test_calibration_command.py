@@ -37,6 +37,7 @@ _LIMIT_FIELDS = (
     "checks.arm_translation_rmse_mm",
     "checks.arm_rotation_rmse_deg",
     "checks.max_joint_offset_deg",
+    "checks.max_arm_mount_deg",
     "checks.median_px",
     "checks.p95_px",
 )

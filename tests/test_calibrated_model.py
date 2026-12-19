@@ -832,7 +832,7 @@ def test_an_arm_mount_over_the_limit_leaves_that_arm_out(home: Path) -> None:
 
     tree = UrdfTree.load(NANO)
     mounts = dict(ARM_MOUNTS)
-    mounts["right_s1_0"] = Rotation.from_rotvec(np.radians([6.0, 0, 0])).as_matrix()
+    mounts["right_s1_0"] = Rotation.from_rotvec(np.radians([9.0, 0, 0])).as_matrix()
     write(_doc(tree, arm_mounts=arm_mount_entries(mounts)), home / "calibration.json")
     model = _resolve(home)
     assert "right_joint_offsets" not in model.applied
@@ -840,6 +840,22 @@ def test_an_arm_mount_over_the_limit_leaves_that_arm_out(home: Path) -> None:
     assert set(model.arm_mounts) == {"left_s1_0"}
     assert {s.code for s in model.skipped} == {"mount"}
     assert "shoulder bar" in model.message()
+    assert "over 8 degrees" in model.message()
+
+
+def test_an_arm_mount_over_a_joint_offsets_limit_is_used(home: Path) -> None:
+    """A turn on the shoulder bar gets more room than a joint zero: 6
+    degrees is a real mounting, not a joint zeroed in the wrong place."""
+    from almond_axol.camera_calibration.procedure import arm_mount_entries
+
+    tree = UrdfTree.load(NANO)
+    mounts = dict(ARM_MOUNTS)
+    mounts["right_s1_0"] = Rotation.from_rotvec(np.radians([6.0, 0, 0])).as_matrix()
+    write(_doc(tree, arm_mounts=arm_mount_entries(mounts)), home / "calibration.json")
+    model = _resolve(home)
+    assert set(model.arm_mounts) == {"left_s1_0", "right_s1_0"}
+    assert "right_wrist_camera" in model.applied
+    assert not {s.code for s in model.skipped} & {"mount"}
 
 
 def test_the_recorder_turns_the_arms_as_the_model_does(home: Path) -> None:

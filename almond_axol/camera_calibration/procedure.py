@@ -58,6 +58,8 @@ from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, wr
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
 from .recording import PLACED, Frame, Recording, read
 from .solve import CameraSpec, JointFit, Limits, View, solve
+from .stance import describe as describe_stance
+from .stance import from_metadata as stance_from_metadata
 
 _logger = logging.getLogger(__name__)
 
@@ -279,13 +281,15 @@ def fit(
     board: Board,
     tree: Any,
     arm_joints: Mapping[str, Sequence[str]] | None = None,
+    stance: np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], Any]:
     """Each camera's pose in its mount from one recording's views of the
     board lying still: on the table, and on the wall when the recording has
     the wall step. Each placement is a board pose of its own in the fit.
 
     With ``arm_joints``, the joint offsets of each arm with a wrist camera are
-    fitted too (``solution.joint_offsets``).
+    fitted too (``solution.joint_offsets``). ``stance`` is up in root as the
+    robot stood (``stance.py``); None takes the robot as standing straight.
     """
     specs = specs_for(recording, tree)
     head_up = "head" in specs and head_imu_usable(recording, tree)
@@ -306,7 +310,9 @@ def fit(
         names = offset_joints(arm_joints, sides, mounted=leveled)
         pair = tuple(arm_joints[s][_SHOULDER_1] for s in sides)
         if leveled:
-            joints = JointFit(tree, names, mounts=pair, level=True, axes=names)
+            joints = JointFit(
+                tree, names, mounts=pair, level=True, axes=names, stance=stance
+            )
         elif names and len(pair) == 2 and all(n in names for n in pair):
             joints = JointFit(
                 tree, names, shared=pair, shared_sign=_shoulder_1_sign(tree, pair)
@@ -361,6 +367,22 @@ def fit(
     return mounts, solution
 
 
+def _stance(
+    recording: Recording,
+    fallback: np.ndarray | None,
+    label: str,
+    progress: Callable[[str], None],
+) -> np.ndarray | None:
+    """Up in root as the robot stood for ``recording``: the one saved with
+    it, else ``fallback``; None takes the robot as standing straight."""
+    up = stance_from_metadata(recording.metadata)
+    if up is None:
+        up = fallback
+    if up is not None:
+        progress(f"Recording {label}: the robot leans {describe_stance(up)}")
+    return up
+
+
 def board_places(recording: Recording) -> dict[str, int]:
     """``{"table": n, "wall": m}``: how many board placements of each kind
     a recording's views saw (``wall`` only when it has the wall step)."""
@@ -408,6 +430,7 @@ def run(
     truth: Mapping[str, np.ndarray] | None = None,
     progress: Callable[[str], None] = print,
     keep_recordings: bool = False,
+    stance: np.ndarray | None = None,
 ) -> SessionResult:
     """Fit A, lock it, check B, write the package and the calibration file.
 
@@ -417,6 +440,9 @@ def run(
 
     ``keep_recordings`` leaves the recordings where they are (they belong to
     another package); otherwise they are moved into this one.
+
+    Each recording is leveled on the stance saved with it (``stance.py``);
+    ``stance`` stands in for a recording saved without one.
     """
     limits = limits or ProcedureLimits()
     now = datetime.now(UTC).replace(microsecond=0)
@@ -428,8 +454,9 @@ def run(
 
     progress("Reading Recording A")
     rec_a = read(path_a, board, arm_joints=dict(arm_joints), progress=progress)
+    stance_a = _stance(rec_a, stance, "A", progress)
     progress("Fitting Recording A")
-    mounts_a, solution_a = fit(rec_a, board, tree, arm_joints)
+    mounts_a, solution_a = fit(rec_a, board, tree, arm_joints, stance_a)
     offsets_a = dict(solution_a.joint_offsets)
     arms_a = dict(solution_a.arm_mounts)
     axes_a = dict(solution_a.joint_axes)
@@ -447,6 +474,7 @@ def run(
         "joint_axes": axis_entries(axes_a),
         "intrinsics": rec_a.intrinsics,
         "stereo": None if rec_a.stereo is None else rec_a.stereo.tolist(),
+        "stance_up": None if stance_a is None else stance_a.tolist(),
     }
     locked_sha = write_json(folder / "locked_A.json", locked)
     progress(f"Locked Recording A's values (SHA-256 {locked_sha[:16]})")
@@ -472,7 +500,8 @@ def run(
         else None
     )
     progress("Fitting Recording B on its own, for the repeatability check")
-    mounts_b, solution_b = fit(rec_b, board, tree, arm_joints)
+    stance_b = _stance(rec_b, stance, "B", progress)
+    mounts_b, solution_b = fit(rec_b, board, tree, arm_joints, stance_b)
     offsets_b = dict(solution_b.joint_offsets)
     arms_b = dict(solution_b.arm_mounts)
     axes_b = dict(solution_b.joint_axes)
@@ -523,6 +552,7 @@ def run(
         Rig(tree, cad, stereo),
         reach_poses(tree, [s for s in ("left", "right") if f"{s}_wrist" in mounts_a]),
         other=Rig(tree, mounts_b, stereo, offsets_b, arms_b, axes_b),
+        stance=stance_b,
     )
     outcome.checks.extend(level_checks)
     for line in level_lines(level):

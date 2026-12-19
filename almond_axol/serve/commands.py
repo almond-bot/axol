@@ -1008,6 +1008,12 @@ COMMANDS: dict[str, CommandDef] = {
                 "than this means the joint needs zeroing again.",
                 "showWhen": _CUSTOM_LIMITS,
             },
+            "checks.max_arm_mount_deg": {
+                "label": "Arm mount turn (degrees)",
+                "help": "How far each arm may sit turned on the shoulder bar. More "
+                "than this means a loose or bent arm mount.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
             "checks.median_px": {
                 "label": "Reprojection median (px)",
                 "help": "The typical error of each camera's view of the board.",

@@ -98,6 +98,10 @@ class ProcedureLimits:
     # A sanity bound on each fitted joint offset (not in the procedure): this
     # far means the joint was zeroed at the wrong place.
     max_joint_offset_deg: float = 5.0
+    # The same for each arm's turn on the shoulder bar. It holds the arm's
+    # shoulder 1 offset and how its mounting sits, and a bracket or a bar a
+    # few degrees off is real, so it gets more room than a zero.
+    max_arm_mount_deg: float = 8.0
     # The same for each fitted joint axis tilt: this far is a bent arm.
     max_axis_tilt_deg: float = 3.0
     # Arm accuracy (see arm_accuracy): the RMS distance between each arm's
@@ -899,8 +903,8 @@ def judge(
             "arm mount",
             f"{side} arm" if side else "arm",
             text,
-            f"<= {L.max_joint_offset_deg} deg",
-            deg <= L.max_joint_offset_deg,
+            f"<= {L.max_arm_mount_deg} deg",
+            deg <= L.max_arm_mount_deg,
         )
     for name, axis in (joint_axes_a or {}).items():
         nominal = (nominal_axes or {}).get(name)
@@ -1425,12 +1429,14 @@ def level_and_reach(
     nominal: Rig,
     poses: Mapping[str, Mapping[str, Any]],
     other: Rig | None = None,
+    stance: np.ndarray | None = None,
 ) -> tuple[list[Check], dict[str, Any]]:
     """Whether the fit holds where Recording A didn't look, on Recording B
     with A's values held fixed.
 
-    - **Head camera level.** The torso stands straight, so the fitted head
-      camera should agree with its own IMU on where up is. A tilt shows as a
+    - **Head camera level.** The fitted head camera should agree with its
+      own IMU on where up is: root's ``z`` when the robot stands straight,
+      ``stance`` (up in root) when it leans. A tilt shows as a
       floor offset: how far the head camera puts the floor
       :data:`FLOOR_RANGE_M` away up or down (:func:`head_floor_offset_mm`).
       Judged on ``limits.head_level_deg``.
@@ -1446,6 +1452,10 @@ def level_and_reach(
     """
     checks: list[Check] = []
     block: dict[str, Any] = {"recording": "B", "floor_range_m": FLOOR_RANGE_M}
+    # Judged in root turned so the stance's up is z.
+    lean = np.eye(3) if stance is None else _leveled(np.asarray(stance, np.float64))
+    if stance is not None:
+        block["stance_up"] = [round(float(v), 6) for v in stance]
 
     def ups(key: str) -> list[tuple[Frame, np.ndarray]]:
         return [
@@ -1455,6 +1465,9 @@ def level_and_reach(
         ]
 
     head = rig.mounts.get("head")
+    if head is not None:
+        head = head.copy()
+        head[:3, :] = lean @ head[:3, :]
     seen = ups("head_left")
     up = _level_tilt(head[:3, :3], [u for _f, u in seen]) if head is not None else None
     if up is None or head is None:
@@ -1485,7 +1498,7 @@ def level_and_reach(
             continue
         angles = [
             _angle_deg(
-                rig.camera(key, f.joints)[:3, :3] @ (u / np.linalg.norm(u)),
+                lean @ rig.camera(key, f.joints)[:3, :3] @ (u / np.linalg.norm(u)),
                 np.array([0.0, 0.0, 1.0]),
             )
             for f, u in ups(key)

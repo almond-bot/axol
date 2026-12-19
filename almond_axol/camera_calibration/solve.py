@@ -26,7 +26,10 @@ the whole arm at its first joint (``JointFit.mounts``). The board can't tell
 the two arms turned together from the head camera and the board turned the
 other way, so that part needs a level: a camera's IMU says where up is in
 each view (``View.up``), and with ``JointFit.level`` the solve keeps
-``root``'s ``z`` on it (the torso stands straight). Without the level, only
+``root``'s up on it. Up is ``root``'s ``z`` when the robot stands straight,
+or ``JointFit.stance`` when the robot leans and something bolted to its base
+measured by how much (the lidar's IMU: see ``stance.py``). A lean taken for
+straight turns both arms by the lean. Without the level, only
 the shared shoulder 1 offset is fitted (``JointFit.shared``) and the head
 camera takes the arms' common tilt.
 
@@ -153,6 +156,9 @@ class JointFit:
     mounts: tuple[str, ...] = ()
     # Level ``root`` on the views' IMU up (see the module docs).
     level: bool = False
+    # Where up is in ``root`` as the robot stands (unit; see the module
+    # docs). None: the robot stands straight (root's z).
+    stance: np.ndarray | None = None
     # Joints whose axis tilt is fitted (2 numbers each).
     axes: tuple[str, ...] = ()
 
@@ -411,6 +417,12 @@ class _Problem:
         self.imu0 = {
             k: np.asarray(imus.get(k, np.eye(3)), np.float64) for k in self.imu_keys
         }
+        stance = None if joints is None else joints.stance
+        self.stance = (
+            np.array([0.0, 0.0, 1.0])
+            if stance is None
+            else np.asarray(stance, np.float64) / np.linalg.norm(stance)
+        )
         self._mounts: dict[bytes, list[np.ndarray]] = {}
 
     def n_params(self) -> int:
@@ -543,8 +555,8 @@ class _Problem:
         )
 
     def level_residuals(self, state: _State) -> np.ndarray:
-        """Each leveled view's up, in ``root``, off ``z`` (x and y, scaled to
-        pixels: see ``_LEVEL_DEG``)."""
+        """Each leveled view's up, in ``root``, off the stance's up (x and y,
+        scaled to pixels: see ``_LEVEL_DEG``)."""
         out = []
         for i in self.level:
             view = self.views[i]
@@ -552,7 +564,7 @@ class _Problem:
             rotation = (state.mounts[i] @ state.cams[view.camera])[:3, :3]
             up = rotation @ state.imus.get(view.camera, np.eye(3)) @ view.up
             scale = _LEVEL_DEG if self.specs[view.camera].moves else _HEAD_LEVEL_DEG
-            out.append(np.degrees(up[:2]) * (_HUBER_PX / scale))
+            out.append(np.degrees(up[:2] - self.stance[:2]) * (_HUBER_PX / scale))
         return np.concatenate(out) if out else np.zeros(0)
 
     def solve(self) -> _State:

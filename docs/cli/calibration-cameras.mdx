@@ -26,6 +26,7 @@ The cameras, image mode and encoder come from Collect data's settings, and the a
 | `--hand_guided` | `false` | A quick session where you move the arms by hand, without the two recordings or an evidence package. |
 | `--wall` | `false` | Add the wall step to each recording: the board taped flat on a wall in front of the robot, for arms that work reaching forward. With `--sim`, the sim's robot does it too. See [The wall step](/operations/camera-calibration#the-wall-step). |
 | `--recordings DIR` | | Check a run's two saved recordings again, without the robot. Give the same board settings as the run. |
+| `--stance_from_lidar` | `false` | With `--recordings`: for recordings saved without how the robot stood, read it from the lidar now. Use it only when the robot hasn't moved since the run. |
 | `--packages DIR` | `~/.almond/camera_calibration` | Folder for the evidence packages. |
 | `--checks.<name>` | | The procedure's limits, such as `--checks.median_px 0.5`. |
 | `--valid_days` | `0` | Days until a calibration expires. `0` means it stays in use until a newer one replaces it. |
