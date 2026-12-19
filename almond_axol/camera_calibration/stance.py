@@ -31,6 +31,8 @@ STANCE_KEY = "stance_up"
 LIDAR_LINK = "lidar"
 # How long the lidar's IMU is averaged (seconds).
 READ_S = 2.0
+# How long a lidar woken from idle may take to send its first IMU sample.
+WAKE_S = 8.0
 # Fewer samples than this, or a reading this far from gravity (m/s²) or this
 # unsteady (standard deviation, m/s²), and no stance is taken: the IMU isn't
 # streaming, or the robot is moving.
@@ -96,12 +98,20 @@ def root_lidar(tree: Any) -> np.ndarray:
     return np.linalg.inv(tree.fk(top, "root", {})) @ tree.fk(top, LIDAR_LINK, {})
 
 
-def read_lidar(tree: Any, seconds: float = READ_S) -> np.ndarray | None:
+def read_lidar(
+    tree: Any, seconds: float = READ_S, wake_s: float = WAKE_S
+) -> np.ndarray | None:
     """Up in root from the lidar's IMU, read for ``seconds``. None on a robot
-    without a lidar, or when the lidar doesn't answer or the robot moves."""
+    without a lidar, or when the lidar doesn't answer or the robot moves.
+
+    When another program holds the lidar (the server does), its copy only
+    flows while the lidar streams, and nothing may have asked it to: the
+    lidar is told to stream, and its first IMU sample is awaited for up to
+    ``wake_s`` (it spins up from idle)."""
     if not tree.has_link(LIDAR_LINK):
         return None
     try:
+        from ..lidar import livox
         from ..lidar.config import LidarConfig
         from ..lidar.stream import LidarStream
 
@@ -109,6 +119,25 @@ def read_lidar(tree: Any, seconds: float = READ_S) -> np.ndarray | None:
         if not config.lidar_ip or not config.host_ip:
             return None
         with LidarStream(config) as stream:
+            opened = time.monotonic()
+            if stream.shared:
+                with livox.LivoxClient(config.lidar_ip, config.host_ip) as client:
+                    client.configure_streams(
+                        config.host_ip,
+                        point_port=config.point_port,
+                        imu_port=config.imu_port,
+                    )
+                    faults = client.status().faults
+                if faults:
+                    _logger.warning(
+                        "the lidar reports faults %s",
+                        ", ".join(f"0x{code:08x}" for code in faults),
+                    )
+            while (
+                not stream.imu_between(opened, time.monotonic())
+                and time.monotonic() - opened < wake_s
+            ):
+                time.sleep(0.1)
             start = time.monotonic()
             time.sleep(seconds)
             samples = stream.imu_between(start, time.monotonic())

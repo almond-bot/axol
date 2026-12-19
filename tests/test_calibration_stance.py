@@ -70,3 +70,75 @@ def test_a_robot_without_a_lidar_has_no_stance() -> None:
     plain = UrdfTree.load(urdf_path("mobile", gripper="parallel", jelly="v1"))
     assert not plain.has_link(stance.LIDAR_LINK)
     assert stance.read_lidar(plain) is None
+
+
+def test_a_lidar_another_program_holds_is_told_to_stream(
+    tree: UrdfTree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server holds the lidar and may have left it idle: the reading
+    tells it to stream and waits for its first IMU sample."""
+    import time
+    from types import SimpleNamespace
+
+    from almond_axol.lidar import config as lidar_config
+    from almond_axol.lidar import livox
+    from almond_axol.lidar import stream as lidar_stream
+
+    root_lidar = stance.root_lidar(tree)
+    reading = stance.GRAVITY * (root_lidar[:3, :3].T @ np.array([0.0, 0.0, 1.0]))
+    told: list[str] = []
+
+    class FakeStream:
+        shared = True
+
+        def __init__(self, _config) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def imu_between(self, t0: float, t1: float) -> list:
+            if not told:
+                return []
+            n = int((t1 - t0) * 500)
+            return [SimpleNamespace(accel=reading) for _ in range(n)]
+
+    class FakeClient:
+        def __init__(self, *_args) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def configure_streams(self, host_ip: str, **_ports) -> None:
+            told.append(host_ip)
+
+        def status(self):
+            return SimpleNamespace(faults=())
+
+    monkeypatch.setattr(
+        lidar_config.LidarConfig,
+        "load",
+        classmethod(
+            lambda cls: SimpleNamespace(
+                lidar_ip="192.168.1.157",
+                host_ip="192.168.1.5",
+                point_port=56301,
+                imu_port=56401,
+            )
+        ),
+    )
+    monkeypatch.setattr(lidar_stream, "LidarStream", FakeStream)
+    monkeypatch.setattr(livox, "LivoxClient", FakeClient)
+    began = time.monotonic()
+    up = stance.read_lidar(tree, seconds=0.3, wake_s=1.0)
+    assert told == ["192.168.1.5"]
+    assert up is not None
+    np.testing.assert_allclose(up, [0.0, 0.0, 1.0], atol=1e-6)
+    assert time.monotonic() - began < 1.0
