@@ -159,6 +159,42 @@ _HELD_SLOW_RAD_S = 1.0
 # Grace after ``box_align_duration`` for a deferred box-mode exit: the
 # worker's re-blend to the straight grasp starts a frame after the request.
 _BOX_EXIT_MARGIN_S = 0.25
+
+# In-headset alert (title, detail) for each reason the arms went into the
+# limp hold (see VRTeleopCore._contact_hold_until_reset). Shown until the
+# operator presses reset or re-engages.
+_HOLD_ALERTS = {
+    "contact": (
+        "Arms limp: contact stop",
+        "An arm pushed against something. Move the arms clear by hand, "
+        "then press X to return to rest.",
+    ),
+    "blocked": (
+        "Arms limp: no path to rest",
+        "Axol can't plan a safe path home from here. Move the arms clear "
+        "by hand, then press X to try again.",
+    ),
+    "fault": (
+        "Arms limp: recording stopped",
+        "A camera or the recorder failed and the take was discarded. Move "
+        "the arms clear by hand, then press X to return to rest.",
+    ),
+}
+
+# Operator log line for each reason the arms went into the limp hold (see
+# VRTeleopCore._contact_hold_until_reset).
+_HOLD_PROMPTS = {
+    "contact": "The arms hit something and are now limp. Press reset to continue.",
+    "blocked": (
+        "Return path rejected. The arms are limp. Move them clear by hand, "
+        "then press reset to try again."
+    ),
+    "fault": (
+        "Recording stopped on a fault and the arms are limp. Move them clear "
+        "by hand, then press reset to return to rest."
+    ),
+}
+
 # How far (rad, any joint) a published target may sit from the pose the last
 # return to rest ended at and still count as at rest (see set_target).
 _AT_REST_TOL_RAD = 0.02
@@ -332,6 +368,9 @@ class VRTeleopCore:
             generic fire-and-forget server→headset JSON push; absolute
             (Mantis) mode streams the calibrated base + joint solution for
             the headset's URDF overlay through it.
+        broadcast_alert: Optional callback ``(alert: dict | None) -> None``
+            that pushes the current headset alert (see :meth:`raise_alert`),
+            or ``None`` to clear it. Safe to call from any thread.
     """
 
     def __init__(
@@ -344,6 +383,7 @@ class VRTeleopCore:
         robot_model: str | None = None,
         *,
         record_raw_tcp: bool = False,
+        broadcast_alert: Callable[[dict[str, str] | None], None] | None = None,
     ) -> None:
         self.config = config
         # Resolved here, not per broadcast: it may read the settings file.
@@ -357,8 +397,18 @@ class VRTeleopCore:
             ),
         ).name
         self._logger = logger
-        self._broadcast = broadcast_tracking
+        self._broadcast_tracking = broadcast_tracking
         self._broadcast_mode = broadcast_mode
+        # The in-headset alert (see raise_alert): set whenever a fault stops
+        # the arms following the operator, cleared on the next engage or when
+        # the operator sends the arms home. Raised from the IK thread, the
+        # robot loop and the flow's main thread, hence the lock.
+        self._broadcast_alert = broadcast_alert
+        self._alert_lock = threading.Lock()
+        self._alert: dict[str, str] | None = None
+        # Set (to the alert kind) once a fault ended tracking for the rest of
+        # the session (see stop_tracking_for_good); never cleared.
+        self._tracking_lost: str | None = None
         # Optional generic server→headset JSON push (fire-and-forget), used in
         # absolute (Mantis) mode to stream the calibrated base + joint solution
         # for the headset's URDF overlay.
@@ -798,12 +848,15 @@ class VRTeleopCore:
         self._last_frame_time = time.perf_counter()
         if reset and not self._prev_reset and not self._parking:
             self._reset_latched = True
+            # The operator answered a lost-link alert by sending the arms home.
+            self.clear_alert("link")
         self._prev_reset = reset
 
     def request_reset(self) -> None:
         """Programmatically trigger a return-to-rest move. Safe from any thread."""
         self._reset_goal = "rest"
         self._reset_latched = True
+        self.clear_alert("link")
         self._invalidate_raw_tcp()
 
     def note_tracking_quality(self, frame: object) -> None:
@@ -1126,6 +1179,10 @@ class VRTeleopCore:
         A reset latched during the pause dispatches on the next IK loop
         iteration, planning from the (re-synced) current ``q``.
         """
+        if self._tracking_lost is not None:
+            # A fault ended tracking for good: a hold that ends on reset must
+            # not let the grips engage again.
+            return
         self._ik_paused = False
 
     @property
@@ -1284,6 +1341,113 @@ class VRTeleopCore:
         if squeeze > 0.0:
             caps.update({joint: squeeze for joint in BOX_SQUEEZE_JOINTS})
         return caps or None
+
+    # Headset alert (title, detail) when the pose stream stops while engaged
+    # (see _maybe_disengage_stale). A flow where something else takes over
+    # the arms on a lost link overrides it.
+    _LINK_ALERT = (
+        "Tracking stopped",
+        "The headset stopped sending poses, so the arms are holding where "
+        "they are. Squeeze both grips to re-engage, or press X to return to "
+        "rest.",
+    )
+
+    def _broadcast(self, enabled: bool) -> None:
+        """Push the engage state to the headset; an engage clears any alert.
+
+        Every engage edge in the core goes through here, so a deliberate
+        re-engage after a fault always takes the fault's alert down.
+        """
+        if enabled:
+            self.clear_alert()
+        self._broadcast_tracking(enabled)
+
+    @property
+    def alert(self) -> dict[str, str] | None:
+        """The current headset alert (``kind``, ``title``, ``detail``) or ``None``."""
+        with self._alert_lock:
+            return None if self._alert is None else dict(self._alert)
+
+    def raise_alert(self, kind: str, title: str, detail: str) -> None:
+        """Show an alert in the headset until it is cleared.
+
+        Raise one whenever a fault, not the operator, stops the arms
+        following the controllers, so the operator never mistakes still or
+        limp arms for tracked ones. ``title`` says what happened and
+        ``detail`` what to do next. ``kind`` names the cause (``contact``,
+        ``blocked``, ``fault``, ``link``, ``session``, ...) so a recovery can
+        clear its own alert without taking down a newer one. Safe from any
+        thread.
+        """
+        alert = {"kind": kind, "title": title, "detail": detail}
+        with self._alert_lock:
+            if alert == self._alert:
+                return
+            lost = self._tracking_lost
+            if lost is not None and kind not in (lost, "session"):
+                # Tracking is gone for good: keep saying why. Only the
+                # session's own teardown message may replace it.
+                return
+            self._alert = alert
+            push = self._broadcast_alert
+            if push is not None:
+                push(dict(alert))
+
+    @property
+    def tracking_lost(self) -> str | None:
+        """Why tracking ended for good (an alert kind), or ``None``."""
+        return self._tracking_lost
+
+    def stop_tracking_for_good(self, kind: str, title: str, detail: str) -> None:
+        """Latch a fault that ends tracking for the rest of the session.
+
+        Freezes the IK pipeline (the grips can't engage again), disengages
+        both arms and raises the alert, once. For faults nothing in the
+        session can recover from: the IK worker died, or the realtime core
+        went limp. Safe from any thread.
+        """
+        with self._alert_lock:
+            if self._tracking_lost is not None:
+                return
+            self._tracking_lost = kind
+        self.pause_ik()
+        self._disengage_all(f"Teleop disabled ({kind})")
+        self.raise_alert(kind, title, detail)
+
+    def check_robot_limp(self, robot: object) -> None:
+        """Stop tracking for good once the realtime core has gone limp.
+
+        A limp core (a motor went silent, or a runaway on the firmware
+        position loop) leaves every arm joint at zero stiffness for the rest
+        of the session and streams gravity comp instead of following the
+        controllers. Call every control tick with the hardware robot; a
+        robot without ``limp`` (the sim) never trips it.
+        """
+        if self._tracking_lost is not None or robot is None:
+            return
+        limp = getattr(robot, "limp", None)
+        if not isinstance(limp, str):
+            return
+        self._logger.warning("Tracking stopped: the motors went limp (%s)", limp)
+        self.stop_tracking_for_good(
+            "limp",
+            "Arms limp: motor fault",
+            "The arms stopped following the controllers and are weightless "
+            "for the rest of the session. Guide them down by hand, then stop "
+            "the session from the control panel.",
+        )
+
+    def clear_alert(self, *kinds: str) -> None:
+        """Take the headset alert down (only if its kind is in ``kinds``, if given)."""
+        with self._alert_lock:
+            if self._alert is None:
+                return
+            if kinds and self._alert["kind"] not in kinds:
+                return
+            self._alert = None
+            push = self._broadcast_alert
+            if push is not None:
+                push(None)
 
     def _disengage_all(self, log_message: str | None = None) -> None:
         """Disengage both arms and clear the edge/ramp state (IK thread).
@@ -2386,22 +2550,27 @@ class VRTeleopCore:
         announce: Callable[[str], None],
         on_contact: Callable[[], None] | None = None,
         hold_tick: Callable[[], None] | None = None,
+        reason: str = "contact",
     ) -> None:
-        """Limp gravity-comp hold after a *tracking-time* contact trip.
+        """Limp gravity-comp hold after a *tracking-time* contact trip or fault.
 
         The tracking-phase counterpart of :meth:`guarded_return`'s contact
         fallback: the flow's control loop tripped its
         ``config.teleop_torque_threshold`` watchdog while the operator was
-        driving the arms. Disengages tracking (re-engaging afterwards needs a
+        driving the arms (``reason="contact"``), or a fault ended a recorded
+        take under the operator, such as a camera that stopped delivering
+        frames (``reason="fault"``). A fault never sends the arms home on its
+        own: the operator may be mid-task with an object in the gripper.
+        Disengages tracking (re-engaging afterwards needs a
         deliberate both-grips engage), drops the arms into the limp hold, and
         waits for a reset press. On reset, the pipeline is re-synced to the
         hand-guided positions and the latched reset is left pending, so the
         caller's normal reset path plans the return-to-rest from wherever the
-        arms were left. Arguments as in :meth:`guarded_return`.
+        arms were left. Other arguments as in :meth:`guarded_return`.
         """
         self.pause_ik()
         self.cancel_reset()
-        self._disengage_all("Teleop disabled (contact)")
+        self._disengage_all(f"Teleop disabled ({reason})")
         hold = await self._contact_hold_until_reset(
             gravity_step=gravity_step,
             reset_command_state=reset_command_state,
@@ -2410,6 +2579,7 @@ class VRTeleopCore:
             announce=announce,
             on_contact=on_contact,
             hold_tick=hold_tick,
+            reason=reason,
         )
         if hold == "reset":
             # The reset press that ended the hold is still latched
@@ -2430,8 +2600,9 @@ class VRTeleopCore:
     ) -> str:
         """Shared limp-hold engine: ``reset`` | ``stopped``.
 
-        ``reason`` is ``"contact"`` or ``"blocked"`` (the planner refused the
-        return path); it only changes the operator prompt. ``on_contact``
+        ``reason`` is ``"contact"``, ``"blocked"`` (the planner refused the
+        return path) or ``"fault"`` (a fault ended a recorded take); it only
+        changes the operator prompt. ``on_contact``
         runs either way: it is the flows' "arms went limp" hook.
 
         Freezes the IK pipeline, holds the arms limp until a reset press
@@ -2450,12 +2621,9 @@ class VRTeleopCore:
         self.cancel_reset()
         if on_contact is not None:
             on_contact()
-        announce(
-            "Return path rejected. The arms are limp. Move them clear by hand, "
-            "then press reset to try again."
-            if reason == "blocked"
-            else "The arms hit something and are now limp. Press reset to continue."
-        )
+        announce(_HOLD_PROMPTS.get(reason, _HOLD_PROMPTS["contact"]))
+        alert_kind = reason if reason in _HOLD_ALERTS else "contact"
+        self.raise_alert(alert_kind, *_HOLD_ALERTS[alert_kind])
         deadline = time.perf_counter()
         while not stopped() and not self.reset_pending:
             deadline += interval
@@ -2464,7 +2632,10 @@ class VRTeleopCore:
                 hold_tick()
             await asyncio.sleep(max(0.0, deadline - time.perf_counter()))
         if stopped():
+            # The session is ending with the arms limp: leave the alert up
+            # for the teardown to replace.
             return "stopped"
+        self.clear_alert(alert_kind)
         # Hand position control back from wherever the operator left
         # the arms: clear the stale command history (max-step safety
         # check) and re-seed the pipeline from the measured
@@ -2779,6 +2950,13 @@ class VRTeleopCore:
                 continue
 
             if not process_alive():
+                self.stop_tracking_for_good(
+                    "ik",
+                    "Tracking stopped: IK failed",
+                    "The arms are holding where they are and won't follow "
+                    "the controllers. Stop the session from the control "
+                    "panel and start it again.",
+                )
                 # Rate-limited: this used to log per iteration (~120 Hz).
                 if t0 - last_dead_warn >= 5.0:
                     last_dead_warn = t0
@@ -3419,6 +3597,7 @@ class VRTeleopCore:
                 gap,
             )
             self._disengage_all()
+            self.raise_alert("link", *self._LINK_ALERT)
             # Also deactivate the IK worker so its next engaged frame performs
             # a fresh engage-snap. Without this, a client that resumes already
             # holding both grips (or a reconnecting SDK client streaming

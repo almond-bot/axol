@@ -237,13 +237,35 @@ When it trips, tracking disengages, the take is discarded and the arms go limp. 
 
 These stops apply to Axol's arms. Mantis has no arms to return home. Each Mantis take starts with the source's [start gesture](/mantis/tracking#start-gesture-and-recovery), and the grippers are off between takes.
 
+### Camera and recorder faults
+
+Recording stops if a camera sends no frames for 1 second, or if the recorder fails to capture the take. The arms never return to rest on their own after a fault:
+
+1. The episode is discarded. The **Episode control** box shows why.
+2. The arms go limp in a gravity-compensation hold, like after a contact stop. The headset shows **Arms limp: recording stopped**, and the panel shows the phase **Limp**.
+3. Guide the arms clear by hand. Support an arm that holds an object, because the hold doesn't carry its weight.
+4. Press **X**, or **Return to rest** in the panel.
+
+If an error ends the whole session during a take, the arms don't park. The motors stay on and hold the arms where they are. The headset shows **Collection stopped: arms holding**. To lower the arms, start **Gravity compensation** and guide them down by hand.
+
+### When tracking can't resume
+
+If the motors go limp or the IK process stops, the arms stop following the controllers for the rest of the session:
+
+| Cause | Arms | Headset |
+|---|---|---|
+| The motors went limp, for example a motor stopped responding | Weightless, in gravity compensation | **Arms limp: motor fault** |
+| The IK process stopped | Holding where they are | **Tracking stopped: IK failed** |
+
+A take in progress is discarded, and no new take starts. The panel shows the phase **Faulted** with no episode buttons. Guide limp arms down by hand, then press **Stop** and start the session again.
+
 ## Driving from the panel
 
 When you start from the [control panel](/guides/control-panel), it also works as an operator display. It shows the camera feeds the headset receives, with a full-screen option. The **Episode control** box shows the phase, the episode number and the saved count, with these buttons:
 
 - **Start recording** starts the same 3-second countdown as the headset. Click it again to cancel.
 - **Save episode** and **Discard episode** ask you to click again to confirm.
-- **Return to rest** appears during a contact hold. It does the same as **X**.
+- **Return to rest** appears while the arms are limp after a contact stop or a fault. It does the same as **X**.
 
 The controllers keep working. Whichever input arrives first ends the take. Anything you start on the controllers, such as a confirmation or a countdown, also shows in the panel. See [Episode controls](/guides/control-panel#episode-controls).
 

@@ -164,6 +164,7 @@ def _run_take(
         "teleop_interval": 1 / 120,
         "run_blocking_with_control_ticks": blocking,
         "tracking_attempt": [],
+        "take_active": threading.Event(),
         "dataset_root": dataset_root,
         "_run_on_robot_loop": asyncio.run,
         "_disable_mantis_grippers": Mock(),
