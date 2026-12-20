@@ -27,9 +27,8 @@ so the calibration sees exactly the images episodes get. Each recording:
    adds views aimed at what its camera still lacks, until it has the
    checks' limits plus a margin. A camera still under the limits is guided
    by hand: the arms float, the operator points the camera at the board and
-   lets go at each view, and the control panel shows what it still needs.
-   Only if that runs out of time does the run stop, then and there, not at
-   the end.
+   lets go at each view, and the control panel shows what it still needs,
+   until it has the views. So a recording never ends short.
 
 Recording A uses two board placements, Recording B one. At the end the arms
 float again and the operator lowers them before they turn off. Then
@@ -706,23 +705,6 @@ class RecordingFailed(StopRun):
         )
 
 
-class TooFewViews(StopRun):
-    """A wrist camera saw the board in too few views for the checks."""
-
-    def __init__(self, label: str, low: dict[str, dict[str, tuple[int, int]]]) -> None:
-        detail = " ".join(
-            f"The {side} wrist camera has {short_text(short)}."
-            for side, short in low.items()
-        )
-        super().__init__(
-            f"Recording {label} stopped: too few wrist camera views. {detail} "
-            f"Recording {label} was not saved.",
-            f"The wrist cameras need more views of the board. {detail} Check that "
-            "each wrist camera's lens is clean and the board is well lit. Then run "
-            "Calibrate cameras again.",
-        )
-
-
 def _joint_label(joint: str) -> str:
     """``"left ELBOW"`` as ``"left arm (elbow)"``."""
     side, _, name = joint.partition(" ")
@@ -794,9 +776,7 @@ class RobotPlan:
     cells_margin: int = 2
     fill_rounds: int = 3
     # When a wrist camera is still under the checks' limits after that, the
-    # operator guides it by hand (the arms float) for at most this long (s)
-    # before the run stops.
-    hand_timeout_s: float = 300.0
+    # operator guides it by hand (the arms float) until it has them.
     speed: float = 0.4  # rad/s, the fastest joint
     # How long an arm holds each view (s), so it settles before the frame
     # that counts (see recording._PICK_BEFORE_END_S).
@@ -1940,27 +1920,21 @@ class RobotSession:
                 out[side] = short
         return out
 
-    async def _guide_short(self, label: str, number: int, phases: list[Phase]) -> None:
+    async def _guide_short(self, number: int, phases: list[Phase]) -> None:
         """Before a recording ends: each wrist camera still under the checks'
         limits is guided by hand around the board where it lies (placement
         ``number``), so the run doesn't find out at the end."""
         for side in self._below_floor():
-            await self._guide_by_hand(side, label, number, phases)
+            await self._guide_by_hand(side, number, phases)
 
-    async def _guide_by_hand(
-        self, side: str, label: str, number: int, phases: list[Phase]
-    ) -> None:
+    async def _guide_by_hand(self, side: str, number: int, phases: list[Phase]) -> None:
         """The arms float, and the operator moves this arm's wrist camera
         around the board, letting go at each view. A view counts once the
         arm stays put (:data:`_HAND_HOLD_S`) and it differs from the views
         kept; the control panel shows :func:`wrist_guide`. Ends when the
-        camera has what the recording wants, or after
-        ``plan.hand_timeout_s`` with what the checks need. Then the operator
-        lifts the arms clear and they go back to their raised poses.
-
-        Raises:
-            TooFewViews: Time ran out with the camera under the limits.
-        """
+        camera has what the recording wants: there is no time limit, and
+        the operator can press Stop. Then the operator lifts the arms clear
+        and they go back to their raised poses."""
         camera = self.wrist[side]
         cov = self.wrist_cov[side]
         seen = self.wrist_seen.setdefault(side, [])
@@ -1981,9 +1955,8 @@ class RobotSession:
         done = asyncio.Event()
         floating = asyncio.create_task(self._gravity(done))
         start = time.time_ns()
-        deadline = time.monotonic() + self.plan.hand_timeout_s
         try:
-            await self._collect_by_hand(side, camera, cov, seen, deadline, floating)
+            await self._collect_by_hand(side, camera, cov, seen, floating)
         except asyncio.CancelledError:
             await self._countdown()
             raise
@@ -1993,8 +1966,6 @@ class RobotSession:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await floating
         phases.append(Phase("table", start, time.time_ns(), number, side))
-        if short := wrist_short(seen, cov, self.wrist_floor):
-            raise TooFewViews(label, {side: short})
         await self._lift_clear(
             f"Lift the {side} arm by hand until its gripper is at least 20 cm above "
             "the table, clear of the board and away from the robot's head. Then "
@@ -2009,11 +1980,10 @@ class RobotSession:
         camera: _Camera,
         cov: Coverage,
         seen: list[np.ndarray],
-        deadline: float,
         floating: asyncio.Task[None],
     ) -> None:
         """Keep the views the operator holds this wrist camera still at,
-        while the arms float, until it has ``wrist_want`` or time is up."""
+        while the arms float, until it has ``wrist_want``."""
         want = self.wrist_want
         held: np.ndarray | None = None
         held_q: np.ndarray | None = None
@@ -2080,7 +2050,6 @@ class RobotSession:
                         current=current,
                         hold=hold,
                         hold_progress=progress,
-                        time_left_s=deadline - now,
                     )
                 )
             if now - last_report > 2.0:
@@ -2088,9 +2057,6 @@ class RobotSession:
                 self.say(
                     f"  {side} wrist camera: {short_text(wrist_short(seen, cov, want))}"
                 )
-            if now > deadline:
-                self.say(f"  Time is up for the {side} wrist camera's views.")
-                return
             await asyncio.sleep(0.1)
 
     def _check_recording(self) -> None:
@@ -2143,7 +2109,7 @@ class RobotSession:
                     last=number == placements,
                     first=label == "A" and number == 1,
                 )
-            await self._guide_short(label, placements, phases)
+            await self._guide_short(placements, phases)
         except BaseException:
             # Already stopping (a Stop, an error, a contact): the recorder and
             # relay may be gone too, and their errors mustn't hide why.
