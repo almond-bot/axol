@@ -7,6 +7,7 @@ import {
   type HeadGuide,
   type HoldState,
   type TableGuide,
+  type WristGuide,
 } from "@/lib/board-guide"
 import { cn } from "@/lib/utils"
 
@@ -14,6 +15,7 @@ import { cn } from "@/lib/utils"
 export function BoardGuideView({ guide }: { guide: BoardGuide }) {
   switch (guide.kind) {
     case "head":
+    case "wrist":
       return <HeadGuideView guide={guide} />
     case "table":
       return <TableGuideView guide={guide} />
@@ -31,6 +33,15 @@ const HOLD_TEXT: Record<HoldState, string> = {
   same: "You have this spot. Move or turn the board.",
 }
 
+/** The same, while the operator moves a wrist camera by hand. */
+const WRIST_HOLD_TEXT: Record<HoldState, string> = {
+  none: "Board not seen",
+  moving: "Let go of the arm",
+  holding: "Leave the arm still",
+  captured: "View added. Point the camera from a new angle.",
+  same: "You have this view. Move or turn the camera.",
+}
+
 /**
  * The head camera's view as the operator holding the board sees it: they
  * face the robot, so the image is drawn mirrored (the image's left, the
@@ -38,13 +49,18 @@ const HOLD_TEXT: Record<HoldState, string> = {
  * the run still needs are amber, and the outline is where the board is now:
  * it fills while the board is held still, and turns green when the spot is
  * added. Under it, the tilt dial and what the step still needs.
+ *
+ * A wrist camera guided by hand is drawn the same way, as its image (not
+ * mirrored: the operator holds the camera, not the board).
  */
-function HeadGuideView({ guide }: { guide: HeadGuide }) {
+function HeadGuideView({ guide }: { guide: HeadGuide | WristGuide }) {
+  const wrist = guide.kind === "wrist"
+  const mirror = !wrist
   const h = W / guide.aspect
   const cw = W / guide.grid
   const ch = h / guide.grid
-  // Image x (0 to 1, left to right) to the mirrored drawing's x.
-  const x = (u: number) => (1 - u) * W
+  // Image x (0 to 1, left to right) to the drawing's x.
+  const x = (u: number) => (mirror ? 1 - u : u) * W
   const half = guide.grid / 2
   const outline = guide.board?.length ? guide.board : null
   const hold: HoldState = guide.hold?.state ?? (outline ? "moving" : "none")
@@ -53,26 +69,36 @@ function HeadGuideView({ guide }: { guide: HeadGuide }) {
   const needs = headNeeds(guide)
   const twoEyes = guide.eyes > 1
 
+  const holdText = wrist ? WRIST_HOLD_TEXT : HOLD_TEXT
+
   return (
-    <div className="flex flex-col gap-1.5" data-testid="board-guide">
-      <span className="text-center text-[0.65rem] text-white/40">Higher</span>
+    <div className="flex flex-col gap-1.5" data-testid="board-guide" data-kind={guide.kind}>
+      <span className="text-center text-[0.65rem] text-white/40">
+        {wrist ? `${guide.side === "left" ? "Left" : "Right"} wrist camera` : "Higher"}
+      </span>
       <div className="flex items-center gap-1.5">
-        <span className="w-8 shrink-0 text-right text-[0.65rem] leading-tight text-white/40">
-          Your left
-        </span>
+        {!wrist && (
+          <span className="w-8 shrink-0 text-right text-[0.65rem] leading-tight text-white/40">
+            Your left
+          </span>
+        )}
         <svg
           viewBox={`0 0 ${W} ${h}`}
           className="min-w-0 flex-1 rounded-md border border-white/15 bg-black/40"
           role="img"
-          aria-label="Where to hold the board in the head camera's view"
+          aria-label={
+            wrist
+              ? `Where the board is in the ${guide.side} wrist camera's view`
+              : "Where to hold the board in the head camera's view"
+          }
         >
           {guide.cells.map((row, r) =>
             row.map((seen, c) => (
               <rect
                 key={`${r}-${c}`}
                 data-cell={seen >= guide.eyes ? "covered" : seen > 0 ? "partial" : "open"}
-                // Column c of the image lands mirrored.
-                x={(guide.grid - 1 - c) * cw}
+                // Column c of the image, mirrored for the head camera.
+                x={(mirror ? guide.grid - 1 - c : c) * cw}
                 y={r * ch}
                 width={cw}
                 height={ch}
@@ -92,8 +118,8 @@ function HeadGuideView({ guide }: { guide: HeadGuide }) {
             <rect
               key={`t-${right}-${bottom}`}
               data-target=""
-              // The image's right half is the drawing's left half.
-              x={right ? 0 : half * cw}
+              // Mirrored, the image's right half is the drawing's left half.
+              x={right === (mirror ? 0 : 1) ? half * cw : 0}
               y={bottom ? half * ch : 0}
               width={half * cw}
               height={half * ch}
@@ -132,9 +158,13 @@ function HeadGuideView({ guide }: { guide: HeadGuide }) {
             />
           )}
         </svg>
-        <span className="w-8 shrink-0 text-[0.65rem] leading-tight text-white/40">Your right</span>
+        {!wrist && (
+          <span className="w-8 shrink-0 text-[0.65rem] leading-tight text-white/40">
+            Your right
+          </span>
+        )}
       </div>
-      <span className="text-center text-[0.65rem] text-white/40">Lower</span>
+      {!wrist && <span className="text-center text-[0.65rem] text-white/40">Lower</span>}
       <div className="flex items-center gap-3 text-[0.7rem]">
         <span
           data-testid="hold-status"
@@ -145,7 +175,7 @@ function HeadGuideView({ guide }: { guide: HeadGuide }) {
           )}
         >
           {/* Older robots send no hold state: say only when the board is lost. */}
-          {guide.hold || hold === "none" ? HOLD_TEXT[hold] : ""}
+          {guide.hold || hold === "none" ? holdText[hold] : ""}
         </span>
         {guide.time_left != null && (
           <span className="ml-auto text-white/40 tabular-nums">
@@ -154,21 +184,22 @@ function HeadGuideView({ guide }: { guide: HeadGuide }) {
         )}
       </div>
       <div className="flex items-center gap-3">
-        <TiltDial guide={guide} />
+        <TiltDial guide={guide} mirror={mirror} />
         <ul className="flex min-w-0 flex-col gap-1 text-[0.7rem] text-white/70">
           <Need done={!needs.includes("spots")}>
-            Spots {guide.spots[0]} of {guide.spots[1]}
+            {wrist ? "Views" : "Spots"} {guide.spots[0]} of {guide.spots[1]}
           </Need>
           <Need done={!needs.includes("tilts")}>
-            Tilted sides {guide.tilts[0]} of {guide.tilts[1]}
+            {wrist ? "Tilted views" : "Tilted sides"} {guide.tilts[0]} of {guide.tilts[1]}
           </Need>
           <Need done={!needs.includes("areas")}>{areasText(guide)}</Need>
         </ul>
       </div>
       {needs.includes("tilts") && guide.tilt_min != null && (
         <p className="text-[0.65rem] leading-snug text-white/45">
-          Tip one edge of the board toward the camera until the dot crosses the ring. Green marks
-          show the sides you have.
+          {wrist
+            ? "Point the camera at the board from one side until the dot crosses the ring. Green marks show the sides you have."
+            : "Tip one edge of the board toward the camera until the dot crosses the ring. Green marks show the sides you have."}
         </p>
       )}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.65rem] text-white/45">
@@ -183,8 +214,8 @@ function HeadGuideView({ guide }: { guide: HeadGuide }) {
         )}
         {guide.targets.length > 0 && (
           <span className="flex items-center gap-1">
-            <span className="size-2 rounded-sm border border-dashed border-amber-300" /> Move the
-            board here
+            <span className="size-2 rounded-sm border border-dashed border-amber-300" />
+            {wrist ? "Aim so the board is here" : "Move the board here"}
           </span>
         )}
       </div>
@@ -300,7 +331,7 @@ function Need({ done, children }: { done: boolean; children: ReactNode }) {
 }
 
 /** The image coverage line: cells while short of them, then the quarters. */
-function areasText(guide: HeadGuide): string {
+function areasText(guide: HeadGuide | WristGuide): string {
   if (!guide.areas) return guide.targets.length ? "Board in the amber areas" : "Every area covered"
   const [have, want] = guide.areas
   if (have < want) return `Grid squares ${have} of ${want}`
@@ -319,10 +350,10 @@ const RING = EDGE / 2
 // A new side's tilt must be this far (degrees) from every side kept.
 const APART = 10
 
-/** A point on the dial at `r` toward an image direction (degrees), mirrored. */
-function dialPoint(r: number, direction: number): [number, number] {
+/** A point on the dial at `r` toward an image direction (degrees). */
+function dialPoint(r: number, direction: number, mirror = true): [number, number] {
   const a = (direction * Math.PI) / 180
-  return [-r * Math.cos(a), r * Math.sin(a)]
+  return [(mirror ? -r : r) * Math.cos(a), r * Math.sin(a)]
 }
 
 /**
@@ -331,12 +362,12 @@ function dialPoint(r: number, direction: number): [number, number] {
  * the board faces the camera and crosses the ring at the tilt a side needs.
  * Green wedges are the sides already kept.
  */
-function TiltDial({ guide }: { guide: HeadGuide }) {
+function TiltDial({ guide, mirror }: { guide: HeadGuide | WristGuide; mirror: boolean }) {
   const min = guide.tilt_min
   if (min == null) return null
   const tilt = guide.tilt
   const r = tilt ? (Math.min(tilt.angle, 2 * min) / (2 * min)) * EDGE : 0
-  const [dx, dy] = tilt ? dialPoint(r, tilt.direction) : [0, 0]
+  const [dx, dy] = tilt ? dialPoint(r, tilt.direction, mirror) : [0, 0]
   const state = !tilt ? "none" : tilt.angle < min ? "under" : tilt.new ? "new" : "have"
   return (
     <svg
@@ -348,16 +379,17 @@ function TiltDial({ guide }: { guide: HeadGuide }) {
     >
       <circle r={EDGE} className="fill-black/40 stroke-white/15" strokeWidth={1} />
       {(guide.tilt_done ?? []).map((d, i) => {
-        const [x1, y1] = dialPoint(RING, d - APART)
-        const [x2, y2] = dialPoint(EDGE, d - APART)
-        const [x3, y3] = dialPoint(EDGE, d + APART)
-        const [x4, y4] = dialPoint(RING, d + APART)
-        // Mirrored, so the arcs run the other way round.
+        const [x1, y1] = dialPoint(RING, d - APART, mirror)
+        const [x2, y2] = dialPoint(EDGE, d - APART, mirror)
+        const [x3, y3] = dialPoint(EDGE, d + APART, mirror)
+        const [x4, y4] = dialPoint(RING, d + APART, mirror)
+        // Mirrored, the arcs run the other way round.
+        const out = mirror ? 0 : 1
         return (
           <path
             key={i}
             data-tilt-done=""
-            d={`M${x1},${y1} L${x2},${y2} A${EDGE},${EDGE} 0 0 0 ${x3},${y3} L${x4},${y4} A${RING},${RING} 0 0 1 ${x1},${y1} Z`}
+            d={`M${x1},${y1} L${x2},${y2} A${EDGE},${EDGE} 0 0 ${out} ${x3},${y3} L${x4},${y4} A${RING},${RING} 0 0 ${1 - out} ${x1},${y1} Z`}
             className="fill-emerald-400/45"
           />
         )

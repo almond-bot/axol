@@ -265,6 +265,32 @@ describe("ActiveRunPanel", () => {
     expect(status()).toBe("You have this spot. Move or turn the board.")
   })
 
+  it("draws a wrist camera's guide as its image, not mirrored", () => {
+    const wrist = {
+      ...GUIDE,
+      kind: "wrist",
+      side: "right",
+      eyes: 1,
+      spots: [4, 16],
+      hold: { state: "same", progress: 1 },
+    }
+    renderWith([guideLine(wrist)])
+    const guide = container.querySelector("[data-testid=board-guide]")
+    expect(guide?.getAttribute("data-kind")).toBe("wrist")
+    expect(guide?.textContent).toContain("Right wrist camera")
+    expect(guide?.textContent).toContain("Views 4 of 16")
+    expect(guide?.textContent).toContain("Tilted views 1 of 4")
+    expect(guide?.textContent).toContain("Aim so the board is here")
+    expect(guide?.textContent).not.toContain("Your left")
+    expect(container.querySelector("[data-testid=hold-status]")?.textContent).toBe(
+      "You have this view. Move or turn the camera."
+    )
+    // The image's top-left corner stays at the top left.
+    expect(container.querySelector("[data-board]")?.getAttribute("points")).toBe("0,0 40,0 40,25")
+    // The image's right half is the drawing's right half.
+    expect(container.querySelector("[data-target]")?.getAttribute("x")).toBe("80")
+  })
+
   const TABLE = {
     kind: "table",
     aspect: 1.6,

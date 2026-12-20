@@ -299,30 +299,6 @@ class TableStepTest(unittest.TestCase):
         self.assertEqual([p["count"] for p in fills], [5, 5])
         self.assertIn("  left wrist camera: has the views it needs", said)
 
-    def test_a_short_camera_gets_another_place_then_the_run_stops(self) -> None:
-        # The camera never sees the board: no views at all.
-        session, asked, _said, _planned = _table_session(
-            {"left": [], "right": []}, seen_per_view=False
-        )
-        phases: list = []
-        with self.assertRaises(robot_mod.TooFewViews) as stop:
-            asyncio.run(session._more_places("A", 2, 4, phases))
-        self.assertEqual(len(asked), 1)
-        self.assertIn(
-            "The left wrist camera and the right wrist camera need more", asked[0]
-        )
-        self.assertIn("0 of 4 different views", asked[0])
-        self.assertIn("Recording A was not saved", str(stop.exception))
-        self.assertIn("wrist cameras need more views", stop.exception.prompt)
-        self.assertEqual([p.placement for p in phases], [3, 3])
-
-    def test_a_camera_over_the_limits_needs_no_more_places(self) -> None:
-        session, asked, _said, _planned = _table_session({"left": [], "right": []})
-        for side in ("left", "right"):
-            session.wrist_seen[side] = [_view(i) for i in range(4)]
-        asyncio.run(session._more_places("B", 1, 4, []))
-        self.assertEqual(asked, [])
-
     def test_a_board_not_moved_is_asked_for_again(self) -> None:
         session, asked, _said, _planned = _table_session({"left": [], "right": []})
         boards = iter([_board(), _board(x=0.46), _board(x=0.52)])
@@ -341,3 +317,144 @@ class TableStepTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _HandCamera:
+    """A wrist camera the operator moves by hand: each view in ``views`` is
+    seen for ``frames`` reads in a row (the arm left still), then the next.
+    ``None`` in ``views``: the board isn't seen."""
+
+    def __init__(self, views: list[np.ndarray | None], frames: int = 3) -> None:
+        self.script = [v for v in views for _ in range(frames)]
+
+    def view(self):
+        pose = self.script.pop(0) if self.script else None
+        if pose is None:
+            return None
+        n = int(round(pose[0, 3] * 10))
+        pixels = np.array([[100.0 + 450 * (n % 4), 100.0 + 300 * (n // 4 % 4)]] * 4)
+        return pixels, pose
+
+
+def _hand_session(left_views, *, seen_left: int = 2, timeout_s: float = 10.0):
+    session, asked, said, _planned = _table_session({"left": [], "right": []})
+    session.wrist_seen = {
+        "left": [_view(i) for i in range(seen_left)],
+        "right": [_view(i) for i in range(6)],
+    }
+    session.wrist["left"] = _HandCamera(left_views)
+    session.wrist_lens = {"left": SimpleNamespace(width=1920, height=1200)}
+    session.plan = robot_mod.RobotPlan(hand_timeout_s=timeout_s)
+    guides: list = []
+    lifted: list[str] = []
+    floated: list[bool] = []
+
+    async def gravity(done):
+        floated.append(True)
+        await done.wait()
+
+    async def float_arms(text, button, then_hold=True):
+        lifted.append(text)
+
+    session._gravity = gravity
+    session.float_arms = float_arms
+    session._show_guide = guides.append
+    session._clear = lambda side, q: True
+    session._raise = lambda side, q: q
+    return session, asked, said, guides, lifted, floated
+
+
+class GuideByHandTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # A view counts after a short hold here, not 0.8 s.
+        self._hold = robot_mod._HAND_HOLD_S
+        robot_mod._HAND_HOLD_S = 0.05
+
+    def tearDown(self) -> None:
+        robot_mod._HAND_HOLD_S = self._hold
+
+    def test_a_short_camera_is_guided_until_it_has_what_the_recording_wants(
+        self,
+    ) -> None:
+        # Holding view 2 again adds nothing; views 3 to 5 are new.
+        views = [_view(i) for i in (2, 2, 3, 4, 5, 6, 7)]
+        session, asked, said, guides, lifted, floated = _hand_session(views)
+        phases: list = []
+        asyncio.run(session._guide_short("A", 2, phases))
+        self.assertEqual(len(asked), 1)
+        self.assertIn("The left arm can't reach enough views", asked[0])
+        self.assertEqual(floated, [True])
+        self.assertEqual(len(distinct(session.wrist_seen["left"])), 6)
+        self.assertIn("  left wrist camera: has the views it needs", said)
+        # The views go into the recording as the last placement, left arm.
+        self.assertEqual(
+            [(p.kind, p.placement, p.arm) for p in phases], [("table", 2, "left")]
+        )
+        self.assertEqual(len(lifted), 1)
+        self.assertIn("Lift the left arm", lifted[0])
+        shown = [g for g in guides if g]
+        self.assertTrue(
+            all(g["kind"] == "wrist" and g["side"] == "left" for g in shown)
+        )
+        self.assertIn("captured", {g["hold"]["state"] for g in shown})
+        self.assertEqual(shown[0]["spots"], [2, 6])
+        self.assertIsNone(guides[-1])
+
+    def test_time_up_under_the_limits_stops_the_run(self) -> None:
+        session, _asked, _said, guides, lifted, _floated = _hand_session(
+            [None] * 20, timeout_s=0.3
+        )
+        with self.assertRaises(robot_mod.TooFewViews) as stop:
+            asyncio.run(session._guide_short("B", 1, []))
+        self.assertIn("2 of 4 different views", str(stop.exception))
+        self.assertEqual(lifted, [])
+        self.assertIsNone(guides[-1])
+
+    def test_time_up_over_the_limits_carries_on(self) -> None:
+        # The floor is 4, the recording wants 6: two views are enough here.
+        views = [_view(i) for i in (2, 3)] + [None] * 20
+        session, _asked, said, _guides, lifted, _floated = _hand_session(
+            views, timeout_s=1.0
+        )
+        asyncio.run(session._guide_short("A", 2, []))
+        self.assertIn("  Time is up for the left wrist camera's views.", said)
+        self.assertEqual(len(lifted), 1)
+
+    def test_a_camera_over_the_limits_is_not_guided(self) -> None:
+        session, asked, _said, _guides, lifted, _floated = _hand_session(
+            [], seen_left=4
+        )
+        asyncio.run(session._guide_short("B", 1, []))
+        self.assertEqual(asked, [])
+        self.assertEqual(lifted, [])
+
+
+class WristGuideTest(unittest.TestCase):
+    def test_reports_the_camera_like_the_head_guide(self) -> None:
+        cov = Coverage(1920, 1200)
+        cov.add(np.array([[100.0, 100.0]]))
+        want = robot_mod.ViewTargets(6, 2, 12)
+        seen = [_view(0, tilt_deg=0.0), _view(1, tilt_deg=0.0)]
+        guide = robot_mod.wrist_guide(
+            "right",
+            seen,
+            cov,
+            want,
+            [[0.1, 0.1], [0.2, 0.1], [0.2, 0.2]],
+            current=_view(2),
+            hold="holding",
+            hold_progress=0.5,
+            time_left_s=42.4,
+        )
+        self.assertEqual(guide["kind"], "wrist")
+        self.assertEqual(guide["side"], "right")
+        self.assertEqual(guide["eyes"], 1)
+        self.assertEqual(guide["spots"], [2, 6])
+        self.assertEqual(guide["tilts"], [0, 2])
+        self.assertEqual(guide["areas"], [1, 12])
+        self.assertEqual(guide["needs"], ["spots", "tilts", "areas"])
+        self.assertEqual(guide["cells"][0][0], 1)
+        self.assertEqual(len(guide["targets"]), 2)
+        self.assertTrue(guide["tilt"]["new"])
+        self.assertEqual(guide["hold"], {"state": "holding", "progress": 0.5})
+        self.assertEqual(guide["time_left"], 42)

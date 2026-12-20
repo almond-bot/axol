@@ -1,7 +1,8 @@
 /**
  * The board guide a camera calibration run streams while the operator holds
  * the board for a camera: `@@live {"guide": {...}}` lines from
- * `almond_axol/camera_calibration/robot.py` (`head_guide`, `table_guide`), and
+ * `almond_axol/camera_calibration/robot.py` (`head_guide`, `table_guide`,
+ * `wrist_guide`), and
  * `@@live {"guide": null}` when the step ends. Each step's guide has its own
  * `kind`.
  */
@@ -77,7 +78,17 @@ export interface TableGuide {
   ready: boolean
 }
 
-export type BoardGuide = HeadGuide | TableGuide
+/**
+ * The operator guides a wrist camera by hand around the board on the table:
+ * the head guide's fields for that camera (one eye; `spots` counts its
+ * different views).
+ */
+export interface WristGuide extends Omit<HeadGuide, "kind"> {
+  kind: "wrist"
+  side: "left" | "right"
+}
+
+export type BoardGuide = HeadGuide | TableGuide | WristGuide
 
 const PREFIX = "@@live "
 
@@ -101,7 +112,7 @@ export function latestBoardGuide(lines: string[]): BoardGuide | null {
 }
 
 /** What the head camera step still needs, from a guide of any age. */
-export function headNeeds(guide: HeadGuide): HeadNeed[] {
+export function headNeeds(guide: HeadGuide | WristGuide): HeadNeed[] {
   if (Array.isArray(guide.needs)) return guide.needs
   const needs: HeadNeed[] = []
   if (guide.spots[0] < guide.spots[1]) needs.push("spots")
@@ -118,12 +129,16 @@ function isGuide(value: unknown): value is BoardGuide {
       return isHeadGuide(value as Partial<HeadGuide>)
     case "table":
       return isTableGuide(value as Partial<TableGuide>)
+    case "wrist": {
+      const g = value as Partial<WristGuide>
+      return (g.side === "left" || g.side === "right") && isHeadGuide(g)
+    }
     default:
       return false
   }
 }
 
-function isHeadGuide(g: Partial<HeadGuide>): g is HeadGuide {
+function isHeadGuide(g: Partial<HeadGuide> | Partial<WristGuide>): boolean {
   return (
     typeof g.aspect === "number" &&
     g.aspect > 0 &&

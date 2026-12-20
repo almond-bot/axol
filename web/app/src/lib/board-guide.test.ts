@@ -47,6 +47,12 @@ describe("latestBoardGuide", () => {
     expect(latestBoardGuide([line({ ...GUIDE, kind: "table" })])).toBeNull()
   })
 
+  it("reads a wrist camera's guide, and needs its side", () => {
+    const wrist = { ...GUIDE, kind: "wrist", side: "left", eyes: 1 }
+    expect(latestBoardGuide([line(wrist)])).toEqual(wrist)
+    expect(latestBoardGuide([line({ ...wrist, side: "up" })])).toBeNull()
+  })
+
   it("reads the table step's guide", () => {
     const table = {
       kind: "table",
