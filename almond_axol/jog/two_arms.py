@@ -740,6 +740,8 @@ class TwoArmMoves:
                 self._crossing = None
                 done = lane.done and not lane.cancelled
                 self._record_locked(lane.id, arm, "done" if done else STOPPED)
+                if done:
+                    self._settle_after_locked(arm, lane.touch)
                 for other in self._lanes.values():
                     if any(g.ends and lane.t <= g.past for g in other.gates):
                         other.cancelled = True

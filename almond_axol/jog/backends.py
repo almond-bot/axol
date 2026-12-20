@@ -216,6 +216,22 @@ class HardwareBackend:
             right = np.asarray(axol.right.positions, dtype=np.float32)
         return left.copy(), right.copy()
 
+    def measured_arms(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Both arms' ``(8,)`` joints from the telemetry cache, or None when
+        an arm is absent or not reporting (then a move doesn't settle)."""
+        axol = self._axol
+        if axol is None or not self._axol_open:
+            return None
+        if axol.left is None or axol.right is None:
+            return None
+        try:
+            return (
+                np.asarray(axol.left.positions, dtype=np.float64),
+                np.asarray(axol.right.positions, dtype=np.float64),
+            )
+        except Exception:  # noqa: BLE001 - not reporting yet
+            return None
+
     def measured_grip(self) -> tuple[float | None, float | None]:
         """Each gripper's measured opening (0 closed, 1 open) from the
         telemetry cache, or None for an absent arm or one not reporting."""

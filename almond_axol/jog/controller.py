@@ -78,6 +78,8 @@ from ..kinematics.timing import limits_for, resample, retime
 from .planner import Arm, JogPlan, JogPlanner, Pose, Way, base_box, next_move_id
 from .reach import ReachGoal
 from .servo import FRAMES, ArmJog, Frame, JogLimits
+from .settle import DEFAULT as SETTLE_DEFAULT
+from .settle import Settle, SettleConfig, fade
 from .two_arms import TwoArmMoves
 from .ways import Budget
 
@@ -204,6 +206,11 @@ class JogRobot(Protocol):
     def lift_state(self) -> dict[str, Any] | None: ...
     def base_state(self) -> dict[str, Any] | None: ...
     def base_speed(self) -> tuple[float, float] | None: ...
+
+    # A robot that reports its joints may also have ``measured_arms()``:
+    # the ``(8,)`` joints (gripper last) each arm reports now, or None
+    # without a fresh reading. With it, a planned move settles on its
+    # target (jog/settle.py).
 
 
 class BaseAutopilot(Protocol):
@@ -405,6 +412,7 @@ class JogController(TwoArmMoves):
         jog_limits: JogLimits | None = None,
         name: str = "Jog",
         sim_navigation: bool = False,
+        settle: SettleConfig | None = SETTLE_DEFAULT,
     ) -> None:
         """
         Args:
@@ -421,6 +429,8 @@ class JogController(TwoArmMoves):
             name:            The operation's name, for operator messages.
             sim_navigation:  Allow navigation in sim (a simulated lidar
                              drives the simulated base).
+            settle:          How a finished move settles on its target
+                             (jog/settle.py), or None not to.
         """
         self._robot = robot
         self._rate = float(rate)
@@ -432,6 +442,14 @@ class JogController(TwoArmMoves):
         self._sources: dict[str, _Source] = {}
         self._dead_until = -math.inf
         self._command: np.ndarray | None = None  # (14,) joints being held
+        # What a settle adds to the joints sent to the motors (not to the
+        # command the planner and the page see), the settle running, the
+        # arms waiting for one, and how the last one ended.
+        self._settle_config = settle
+        self._offset = np.zeros(2 * ARM_DOF)
+        self._settling: Settle | None = None
+        self._settle_pending: set[str] = set()
+        self._settle_last: dict[str, Any] | None = None
         self._grip = (0.0, 0.0)
         # Openings the page asked each gripper for (0 closed to 1 open); the
         # tick moves the gripper there at GRIP_RATE.
@@ -562,6 +580,10 @@ class JogController(TwoArmMoves):
             self._set_command(left, right)
 
     def _set_command(self, left: np.ndarray, right: np.ndarray) -> None:
+        # Another source's command: it is what the motors get, as is.
+        self._offset = np.zeros(2 * ARM_DOF)
+        self._settling = None
+        self._settle_pending = set()
         self._command = np.concatenate(
             [np.asarray(left[:ARM_DOF]), np.asarray(right[:ARM_DOF])]
         ).astype(np.float32)
@@ -589,8 +611,11 @@ class JogController(TwoArmMoves):
             self._stop_motion_locked()
 
     def _stop_motion_locked(self) -> None:
-        # The grippers stop where they are, like the arms.
+        # The grippers stop where they are, like the arms (and the arm keeps
+        # what a settle had added, so it doesn't move).
         self._grip_goal = {}
+        self._settling = None
+        self._settle_pending = set()
         execution = self._execution
         if execution is not None:
             self._record_locked(execution.id, execution.arm, "stopped")
@@ -608,8 +633,9 @@ class JogController(TwoArmMoves):
     def _arm_command_locked(self) -> tuple[np.ndarray, np.ndarray] | None:
         if self._command is None:
             return None
-        left = np.append(self._command[:ARM_DOF], self._grip[0]).astype(np.float32)
-        right = np.append(self._command[ARM_DOF:], self._grip[1]).astype(np.float32)
+        sent = self._command + self._offset
+        left = np.append(sent[:ARM_DOF], self._grip[0]).astype(np.float32)
+        right = np.append(sent[ARM_DOF:], self._grip[1]).astype(np.float32)
         return left, right
 
     def current_q(self) -> np.ndarray:
@@ -1304,8 +1330,10 @@ class JogController(TwoArmMoves):
 
     def _plan_dict(self, plan: JogPlan, planner: JogPlanner) -> dict[str, Any]:
         """The plan for the page: each arm's result under ``arms``, and the
-        first arm's at the top level as well (the only one for a one-arm plan).
-        """
+        first arm's at the top level as well (the only one for a one-arm
+        plan), except whether it reaches and how far off it is: those are the
+        worse arm's, so a two-arm plan an arm falls short on doesn't read as
+        reachable."""
         arms: dict[str, dict[str, Any]] = {}
         for arm, move in plan.moves.items():
             solution = move.solution
@@ -1322,10 +1350,15 @@ class JogController(TwoArmMoves):
                 "blocked": bool(move.blocked),
             }
         first = next(iter(arms.values()))
+        every = list(arms.values())
         return {
             "id": plan.id,
             "arm": plan.arm,
             **first,
+            "reachable": all(a["reachable"] for a in every),
+            "positionError": max(a["positionError"] for a in every),
+            "orientationError": max(a["orientationError"] for a in every),
+            "blocked": any(a["blocked"] for a in every),
             "arms": arms,
             "duration": float(plan.duration),
             "avoided": bool(plan.avoided),
@@ -2099,6 +2132,8 @@ class JogController(TwoArmMoves):
             hold = self._effective_hold_locked(time.monotonic())
             tips = self._tips
             last = self._last_result
+            settling = self._settling is not None or bool(self._settle_pending)
+            settle_last = None if self._settle_last is None else dict(self._settle_last)
             moves = {
                 side: {
                     "id": lane.id,
@@ -2151,6 +2186,9 @@ class JogController(TwoArmMoves):
             # Each arm's own move, while they have one each.
             "moves": moves,
             "lastExecution": last,
+            # Settling on the last move's target: running (or waiting for
+            # the arm to stop), and how the last settle ended.
+            "settle": {"active": settling, "last": settle_last},
             "scan": None if self._scan is None else self._scan.status(),
             "reach": None if self._reach is None else self._reach.status(),
         }
@@ -2171,6 +2209,8 @@ class JogController(TwoArmMoves):
         """
         if not self._robot.has_arms:
             return None
+        settling = self._settling is not None or bool(self._settle_pending)
+        measured = self._measured_arms() if settling else None
         with self._lock:
             execution = self._execution
             if execution is not None:
@@ -2182,6 +2222,8 @@ class JogController(TwoArmMoves):
                         "stopped" if execution.cancelled else "done",
                     )
                     self._execution = None
+                    if not execution.cancelled:
+                        self._settle_after_locked(execution.arm, execution.touch)
                 else:
                     at = execution.elapsed * execution.rate
                     index = min(len(trajectory) - 1, int(at + 1e-6))
@@ -2197,11 +2239,90 @@ class JogController(TwoArmMoves):
                 self._step_lanes_locked(dt)
             self._step_grips_locked(dt)
             executing = self._execution is not None or bool(self._lanes)
+            jogging = self._jogs is not None and any(
+                jog.moving for jog in self._jogs.values()
+            )
+            if executing or jogging:
+                # The arm moves on: what a settle added fades out.
+                self._settling = None
+                if jogging:
+                    self._settle_pending = set()
+                cfg = self._settle_config or SETTLE_DEFAULT
+                self._offset = fade(self._offset, dt, cfg)
+            else:
+                self._step_settle_locked(measured)
             command = None if self._command is None else self._command.copy()
         if command is None:
             return None
         self._jog_arms(command, None if executing else hold, executing, dt)
         return self.arm_command()
+
+    # -- settling on the target (jog/settle.py) -------------------------------
+
+    def _measured_arms(self) -> np.ndarray | None:
+        """The ``(14,)`` arm joints the robot reports now, or None."""
+        read = getattr(self._robot, "measured_arms", None)
+        if read is None:
+            return None
+        try:
+            got = read()
+        except Exception:  # noqa: BLE001 - no reading: no settle
+            return None
+        if got is None:
+            return None
+        left, right = got
+        q = np.concatenate(
+            [
+                np.asarray(left, np.float64)[:ARM_DOF],
+                np.asarray(right, np.float64)[:ARM_DOF],
+            ]
+        )
+        return q if q.shape == (2 * ARM_DOF,) and np.all(np.isfinite(q)) else None
+
+    def _settle_after_locked(self, arm: str, touch: bool) -> None:
+        """A move of ``arm`` (``"left"``, ``"right"`` or ``"both"``) ended
+        on its target: settle it there once nothing else moves. Not after a
+        move that may touch something, nor for an arm working in contact:
+        there the error is a push, not lag."""
+        if self._settle_config is None or touch:
+            return
+        if getattr(self._robot, "measured_arms", None) is None:
+            return
+        now = time.monotonic()
+        for side in SIDES if arm == "both" else (arm,):
+            contact = self._contact.get(side)
+            if contact is not None and now <= contact[1]:
+                continue
+            self._settle_pending.add(side)
+
+    def _step_settle_locked(self, measured: np.ndarray | None) -> None:
+        if self._command is None or self._settle_config is None:
+            return
+        now = self._tick_clock()
+        if self._settling is None:
+            if not self._settle_pending:
+                return
+            arms = sorted(self._settle_pending, key=SIDES.index)
+            self._settle_pending = set()
+            self._settling = Settle.of_arms(
+                arms, self._command, now, self._settle_config
+            )
+        settle = self._settling
+        self._offset, ended = settle.step(now, measured, self._offset)
+        if ended is not None:
+            self._settling = None
+            self._settle_last = {
+                "status": ended,
+                "rounds": settle.rounds,
+                "errorDeg": None
+                if settle.error_rad is None
+                else round(math.degrees(settle.error_rad), 3),
+                "offsetDeg": round(
+                    math.degrees(float(np.max(np.abs(self._offset)))), 3
+                ),
+            }
+            if ended != "settled":
+                _logger.info("jog: settle ended: %s", self._settle_last)
 
     def _step_grips_locked(self, dt: float) -> None:
         """Move each gripper with a goal toward it, at most GRIP_RATE per second."""

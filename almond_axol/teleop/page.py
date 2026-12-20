@@ -131,10 +131,19 @@ class _RobotLink:
         self._snap_deg = float(snap_deg)
         self.enabled = False
         self._pose = [0.0, 0.0, 0.0]
+        # Reads the arms' measured joints (TeleopArbiter.bind_measured).
+        self.read_arms: Callable[[], tuple[np.ndarray, np.ndarray] | None] | None = None
 
     @property
     def has_arms(self) -> bool:
         return self._has_arms
+
+    def measured_arms(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Both arms' ``(8,)`` joints as the motors report them, or None in
+        sim or without a reading. A page move settles on its target with it."""
+        if self.mode != "hardware" or not self._has_arms or self.read_arms is None:
+            return None
+        return self.read_arms()
 
     @property
     def has_lift(self) -> bool:
@@ -339,6 +348,13 @@ class TeleopArbiter:
         self._server = server
         if core is not None:
             core.handover = self
+
+    def bind_measured(
+        self, read: Callable[[], tuple[np.ndarray, np.ndarray] | None]
+    ) -> None:
+        """Attach what reads the arms' measured joints (``VRTeleop``), so a
+        page move settles on its target."""
+        self._link.read_arms = read
 
     def bind_motors(self, motors: Any) -> None:
         """Attach the session's Motors switch (``VRTeleop``: ``motors_state``,

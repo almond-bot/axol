@@ -314,6 +314,7 @@ class VRTeleop:
         if arbiter is not None:
             arbiter.bind(self._core, self._vr_server)
             arbiter.bind_motors(self)
+            arbiter.bind_measured(self.measured_arms)
 
         self._scene_warned = False
         # The Motors switch (request_motors): the control loop owns every
@@ -1665,6 +1666,26 @@ class VRTeleop:
         self._core.maybe_broadcast_haptics(self._robot)
         self._publish_scene_joints(left, right, lift)
         return left, right
+
+    def measured_arms(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Both arms' ``(8,)`` joints as the motors report them, or None in
+        sim, with the motors off, or without a reading (never the command:
+        a page move settles on its target with these)."""
+        if not self._motors_on:
+            return None
+        out = []
+        for side in ("left", "right"):
+            arm = getattr(self._robot, side, None)
+            if arm is None or not hasattr(arm, "positions"):
+                return None
+            try:
+                q = np.asarray(arm.positions, dtype=np.float64)
+            except Exception:  # noqa: BLE001 - no reading yet
+                return None
+            if q.shape != (8,) or not np.all(np.isfinite(q)):
+                return None
+            out.append(q)
+        return out[0], out[1]
 
     def _publish_scene_joints(
         self, left: np.ndarray, right: np.ndarray, lift: float | None
