@@ -1697,13 +1697,39 @@ def _run(
     # if someone configures an unusually low dataset/policy frame rate.
     boundary_period = min(1.0 / float(fps), 1.0 / float(teleop_hz), 0.05)
 
+    def _alert(
+        kind: str, title: str, detail: str, timeout: float | None = None
+    ) -> None:
+        """Show a fault alert in the headset (no-op for a teleop without one)."""
+        raise_alert = getattr(teleop, "raise_alert", None)
+        if raise_alert is None:
+            return
+        try:
+            raise_alert(kind, title, detail, timeout=timeout)
+        except Exception:  # noqa: BLE001 - the alert must never end a session
+            _logger.exception("headset alert failed")
+
+    def _clear_alert(*kinds: str) -> None:
+        clear_alert = getattr(teleop, "clear_alert", None)
+        if clear_alert is not None:
+            clear_alert(*kinds)
+
     def _gate_retry() -> bool:
         """Contact-hold retry via the continue gate (terminal Enter / panel)."""
-        return control.await_continue(
-            "Contact during return to rest. Free the arms, then continue to retry.",
-            label="Return to rest",
-            phase=_GATE_CONTACT,
+        _alert(
+            "contact",
+            "Arms limp: contact stop",
+            "An arm hit something on the way to rest. Move the arms clear by "
+            "hand, then press Return to rest in the control panel.",
         )
+        try:
+            return control.await_continue(
+                "Contact during return to rest. Free the arms, then continue to retry.",
+                label="Return to rest",
+                phase=_GATE_CONTACT,
+            )
+        finally:
+            _clear_alert("contact")
 
     def _idle_gate_message() -> str:
         """The idle phase's gate instruction, for opening and restoring it."""
@@ -1733,6 +1759,12 @@ def _run(
         _logger.info(
             "Contact during return to rest. Free the arms, then press the "
             "VR reset button (or continue in the panel) to retry."
+        )
+        _alert(
+            "contact",
+            "Arms limp: contact stop",
+            "An arm hit something on the way to rest. Move the arms clear by "
+            "hand, then press X to return to rest.",
         )
         announce_gate = (
             control.begin_gate
@@ -1768,6 +1800,7 @@ def _run(
                 control.end_gate()
                 final_decision = control.poll_gate()
             control.note_gate(_idle_gate_message())
+            _clear_alert("contact")
         return retry and final_decision is None
 
     session_error: BaseException | None = None
@@ -2071,6 +2104,8 @@ def _run(
                     flush=True,
                 )
 
+            # A new episode: whatever the last one ended on is resolved.
+            _clear_alert("fault", "time", "link")
             teleop.set_intervention_allowed(True)
             # Retain the exact worker and mark its resources owned before
             # start(), so a partial thread-start failure also reaches the
@@ -2235,6 +2270,12 @@ def _run(
                 # retrying the unchanged dataset episode index.
                 recorder.cancel_episode()
                 teleop.send_feedback_state(VRState.SAVING)
+                _alert(
+                    "fault",
+                    "Recording stopped: camera fault",
+                    "Tracking is off. The episode was discarded and the arms "
+                    "return to rest. Stand clear.",
+                )
                 _logger.info(
                     f"Episode discarded because camera capture failed: {capture_error}"
                 )
@@ -2246,6 +2287,12 @@ def _run(
             if timed_out and choice is None:
                 _logger.info(
                     f"Episode time cap ({episode_time_s}s) reached; saving the episode."
+                )
+                _alert(
+                    "time",
+                    "Episode time limit reached",
+                    "Tracking is off. The episode is saved and the arms return "
+                    "to rest. Stand clear.",
                 )
                 choice = "s"
 
@@ -2310,6 +2357,16 @@ def _run(
 
         _logger.info("Stopping.")
         cleanup_failures: list[tuple[str, BaseException]] = []
+        if session_error is not None or (
+            control_thread is not None and control_thread.fatal_error is not None
+        ):
+            # Tell the headset before the park and the disconnect.
+            _alert(
+                "session",
+                "Collection stopped on an error",
+                "Tracking is off. Stand clear of the arms and check the control panel.",
+                timeout=2.0,
+            )
 
         if not control_worker_stopped:
             control_worker_stopped, final_worker_error = _stop_dagger_control_worker(

@@ -1487,6 +1487,34 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(results["/head/imu"].status, "PASS")
         self.assertIn("200 Hz", results["/head/imu"].detail)
 
+    def test_failures_number_like_saves(self) -> None:
+        """A discard kept as a failure takes the next number; a deleted one doesn't."""
+
+        def take(outcome: str | None, keep: bool = True) -> None:
+            self.session.start("task")
+            self._record(time.perf_counter())
+            time.sleep(0.05)
+            self.session.stop_capture()
+            if keep:
+                self.session.save(outcome, {})
+            else:
+                self.session.cancel()
+
+        take(None)  # a save: the collector leaves the outcome unset
+        take("failure")  # an operator discard, kept
+        take(None, keep=False)  # an automatic rejection
+        take("success")
+        self.assertEqual(episode_indices(self.root), [0, 1, 2])
+        self.assertEqual(self.session.episode_count, 3)
+        self.assertEqual(list(self.root.glob("*.partial")), [])
+        outcomes = []
+        for index in range(3):
+            with (self.root / f"episode_{index:06d}.mcap").open("rb") as f:
+                metadata = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+            self.assertEqual(metadata["episode"]["index"], str(index))
+            outcomes.append(metadata["episode"]["outcome"])
+        self.assertEqual(outcomes, ["success", "failure", "success"])
+
     def test_episode_metadata_adds_to_the_session_pairs(self) -> None:
         self.session.config["episode_metadata"] = {"site": "lab-2", "object": "cup"}
         self.session.start("task")
@@ -1888,6 +1916,39 @@ class CollectDataSetupTest(unittest.TestCase):
         self.assertEqual(
             CollectDataConfig(repo_id="a/b", task="t").mcap_keyframe_interval, 1
         )
+
+    def test_save_discarded_takes_is_an_off_by_default_robot_setting(self) -> None:
+        from almond_axol.cli.collect_data import CollectDataConfig
+        from almond_axol.serve.commands import COMMANDS, build_argv
+        from almond_axol.serve.settings import SettingsStore, settings_schema
+
+        # A robot-wide Recording setting, not a field of the Collect data form.
+        self.assertNotIn(
+            "save_discards_as_failure", COMMANDS["collect-data"].per_run_fields
+        )
+        (entry,) = [
+            setting
+            for category in settings_schema()
+            if category["key"] == "recording"
+            for setting in category["settings"]
+            if setting["key"] == "recording.save_discards_as_failure"
+        ]
+        self.assertEqual(entry["label"], "Save discarded takes")
+        self.assertEqual(entry["type"], "boolean")
+        self.assertIs(entry["default"], False)
+        self.assertIs(CollectDataConfig.save_discards_as_failure, False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = SettingsStore(Path(directory) / "settings.json")
+            self.assertNotIn(
+                "save_discards_as_failure", store.merged_args("collect-data", {})
+            )
+            store.update(values={"recording.save_discards_as_failure": True})
+            args = store.merged_args("collect-data", {})
+            self.assertIs(args["save_discards_as_failure"], True)
+            argv = build_argv("collect-data", {**args, "repo_id": "a/b", "task": "t"})
+            flag = argv.index("--save_discards_as_failure")
+            self.assertEqual(argv[flag + 1].lower(), "true")
 
 
 class StateListenerTest(unittest.TestCase):

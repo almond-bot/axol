@@ -139,3 +139,15 @@ canvas {
 .animate-toast-in {
   animation: toast-in 160ms ease-out;
 }
+
+/* The board guide's outline when a spot is added (see diagnostics/board-guide.tsx). */
+@keyframes board-flash {
+  from {
+    fill-opacity: 1;
+    stroke-width: 3;
+  }
+}
+
+.animate-board-flash {
+  animation: board-flash 500ms ease-out;
+}

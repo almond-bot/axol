@@ -62,21 +62,29 @@ def _save_attempt(
         if isinstance(node, ast.While) and qa_branch in node.body
     )
     empty_branch = outer_loop.body[outer_loop.body.index(qa_branch) - 1]
-    wrap = next(
-        node
-        for node in session.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_wrap_up_episode"
+    save, wrap = (
+        next(
+            node
+            for node in session.body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+        for name in ("_save_take", "_wrap_up_episode")
     )
     # The test's fake session counter lives in this namespace, not a closure.
-    for index, node in enumerate(wrap.body):
-        if isinstance(node, ast.Nonlocal):
-            wrap.body[index] = ast.copy_location(ast.Global(names=node.names), node)
+    for function in (save, wrap):
+        for index, node in enumerate(function.body):
+            if isinstance(node, ast.Nonlocal):
+                function.body[index] = ast.copy_location(
+                    ast.Global(names=node.names), node
+                )
     reject = next(
         node
         for node in session.body
         if isinstance(node, ast.FunctionDef) and node.name == "_reject_take"
     )
-    code = ast.Module(body=[reject, empty_branch, qa_branch, wrap], type_ignores=[])
+    code = ast.Module(
+        body=[reject, empty_branch, qa_branch, save, wrap], type_ignores=[]
+    )
     exec(compile(code, "<episode-save>", "exec"), namespace)
     namespace["_wrap_up_episode"](True, namespace["rerecord"], rows, capture_error)
     control.note_returning()

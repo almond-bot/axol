@@ -118,7 +118,23 @@ Click a grip during the move to stop it, and both arms freeze where they are. In
 
 ### If the link drops
 
-The arms disengage after about half a second and hold their position if the headset stops sending poses. This happens when you take the headset off, open the system menu, exit the app or lose Wi-Fi. Engaging again never jerks the arms toward the controllers (see [Re-engaging](#re-engaging)). Press **X** to return them to rest.
+The arms disengage after about half a second and hold their position if the headset stops sending poses. This happens when you take the headset off, open the system menu, exit the app or lose Wi-Fi. When you come back, the headset shows **Tracking stopped**. Engaging again never jerks the arms toward the controllers (see [Re-engaging](#re-engaging)). Press **X** to return them to rest.
+
+### Fault alerts
+
+Whenever something other than you stops the arms following the controllers, a red panel appears in the middle of the view. It names what happened and what to do next. It stays up until you recover, for example by pressing **X** or engaging again.
+
+| Alert | What happened | What to do |
+|---|---|---|
+| **Arms limp: contact stop** | An arm pushed against something. The arms are limp. | Move the arms clear by hand, then press **X**. |
+| **Arms limp: no path to rest** | Axol can't plan a safe path home. The arms are limp. | Move the arms clear by hand, then press **X** to try again. |
+| **Arms limp: recording stopped** | A camera or the recorder failed during a take. The take was discarded and the arms are limp. | Move the arms clear by hand, then press **X**. |
+| **Tracking stopped** | The headset stopped sending poses. The arms hold where they are. | Squeeze both grips to engage again, or press **X**. |
+| **Arms limp: motor fault** | The motors went limp for the rest of the session. | Guide the arms down by hand, then stop the session. |
+| **Tracking stopped: IK failed** | The IK process stopped. The arms hold where they are. | Stop the session and start it again. |
+| **Collection stopped** or **Teleop stopped** | An error ended the session. The alert says whether the arms hold or park. | Stand clear, then check the control panel. |
+
+In **Collect DAgger**, the headset also shows an alert when a camera fault or the episode time limit ends an episode. The arms then return to rest.
 
 ### Teleop or data collection
 
@@ -362,7 +378,7 @@ In data collection, record with **A** and **X**:
 
 1. Press **A**. Recording starts after a 3-second countdown. Press **X** during the countdown to cancel.
 2. To finish, press **A**. **Save episode?** appears. Press **A** again to save, or **X** to keep recording.
-3. To throw the take away, press **X**. **Discard episode?** appears. Press **X** again to discard it and record again, or **A** to keep recording.
+3. To throw the take away, press **X**. **Discard episode?** appears. Press **X** again to discard it and record again, or **A** to keep recording. With [Save discarded takes](/operations/mcap#discarded-takes) on, the popup reads **Save as failure?** and the take is saved as a failure episode.
 
 Nothing is saved until you confirm. While an episode is being saved, every control except **Y** is blocked. The HUD shows **Episode N** at the top right, the number of the episode you are about to record. If the robot reports an error, the headset shows an error indicator. For the messages behind these states, see the [VR server API](/api/vr).
 

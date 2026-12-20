@@ -1208,6 +1208,16 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 targets={"collect-data": ("allow_failed_camera_calibration",)},
             ),
             SettingDef(
+                key="recording.save_discards_as_failure",
+                label="Save discarded takes",
+                type="boolean",
+                help=(
+                    "Save discarded MCAP takes as failure episodes instead of "
+                    "deleting them."
+                ),
+                targets={"collect-data": ("save_discards_as_failure",)},
+            ),
+            SettingDef(
                 key="recording.fps",
                 label="Recording fps",
                 type="number",

@@ -139,6 +139,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(
             list(nodes),
             [
+                "resume",
                 "board.id",
                 "board.size",
                 "board.squares_x",

@@ -31,17 +31,21 @@ whole offsets, not what is left after the earlier file's.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
-from collections import defaultdict
-from collections.abc import Iterable, Mapping
+import os
+import struct
+import threading
+from collections import defaultdict, deque
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .board import Board, Detection
+from .board import Board, BoardConfig, Detection
 from .optics import Lens
 
 # The phases where the board stays still while an arm moves around it. Each
@@ -77,6 +81,8 @@ _UP_MIN_SAMPLES = 5
 # A table view is the frame this long before the arm moves on (s), or the
 # middle of a shorter still span: the arm has settled longest by then.
 _PICK_BEFORE_END_S = 0.15
+# Bytes the SHA-256 reads at a time.
+_HASH_BLOCK = 8 << 20
 
 
 @dataclass
@@ -122,14 +128,49 @@ class Recording:
     removed_offsets: dict[str, float] = field(default_factory=dict)
 
 
-def _sha256(path: Path) -> str:
-    import hashlib
-
+def _sha256(path: Path, stop: threading.Event | None = None) -> str | None:
+    """The file's SHA-256 (``None`` if ``stop`` is set before the end)."""
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    buffer = bytearray(_HASH_BLOCK)
+    view = memoryview(buffer)
+    with open(path, "rb", buffering=0) as f:
+        while stop is None or not stop.is_set():
+            n = f.readinto(buffer)
+            if not n:
+                return digest.hexdigest()
+            digest.update(view[:n])
+    return None
+
+
+class _Hash:
+    """A file's SHA-256, worked out in a thread while the passes run (file
+    reads and hashlib release the GIL)."""
+
+    def __init__(self, path: Path) -> None:
+        self._stop = threading.Event()
+        self._digest: str | None = None
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(
+            target=self._run, args=(path,), name="recording-sha256", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self, path: Path) -> None:
+        try:
+            self._digest = _sha256(path, self._stop)
+        except BaseException as e:  # noqa: BLE001 - raised in result()
+            self._error = e
+
+    def result(self) -> str:
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        if self._digest is None:
+            raise RuntimeError("the recording's SHA-256 was cancelled")
+        return self._digest
+
+    def cancel(self) -> None:
+        self._stop.set()
 
 
 def _lens(info: Any) -> tuple[Lens, dict[str, Any]]:
@@ -241,29 +282,566 @@ def _messages(path: Path, topics: list[str]) -> Iterable[tuple[str, Any, Any]]:
             yield channel.topic, message, decoder
 
 
+# -- reading only the messages a pass needs --------------------------------
+
+_OP_MESSAGE = 0x05
+_OP_MESSAGE_INDEX = 0x07
+# A Message record's opcode, length, channel, sequence, log and publish time.
+_MESSAGE_HEAD = struct.Struct("<BQHIQQ")
+# A MessageIndex record's opcode, length, channel and entries' byte length.
+_INDEX_HEAD = struct.Struct("<BQHI")
+# An uncompressed Chunk record's bytes before its records: opcode, length,
+# start and end time, size, CRC, the empty compression name, records' length.
+_CHUNK_HEAD = 1 + 8 + 8 + 8 + 8 + 4 + 4 + 8
+# Bytes read with a message's header (most non-video messages fit).
+_PEEK = 4096
+
+
+class _Index:
+    """Where each message of some topics lies in an MCAP file, from the
+    file's chunk and message indexes, so a pass reads the messages it needs
+    instead of the whole file.
+
+    It works on files written like the recorder's (chunked, uncompressed,
+    indexed, with statistics); :meth:`open` returns ``None`` for any other
+    and the reader reads the file through instead. A topic's messages are
+    numbered in the order ``iter_messages(log_time_order=True)`` gives
+    them: by log time, then by place in the file.
+    """
+
+    def __init__(self, f: Any, summary: Any) -> None:
+        self._file = f
+        self._fd = f.fileno()
+        self._summary = summary
+        self._decoders: dict[int, Any] = {}
+        self._factory: Any = None
+        # Per topic, in order: log time, file offset, channel.
+        self._times: dict[str, np.ndarray] = {}
+        self._places: dict[str, np.ndarray] = {}
+        self._channels: dict[str, np.ndarray] = {}
+
+    @classmethod
+    def open(cls, path: Path, topics: Iterable[str]) -> _Index | None:
+        if not hasattr(os, "pread"):
+            return None
+        f = open(path, "rb")  # noqa: SIM115 - closed by close()
+        try:
+            index = cls(f, None)
+            if index._build(set(topics)):
+                return index
+        except Exception:  # noqa: BLE001 - read the file through instead
+            pass
+        f.close()
+        return None
+
+    def _build(self, topics: set[str]) -> bool:
+        from mcap.reader import SeekingReader
+
+        summary = SeekingReader(self._file).get_summary()
+        if summary is None or not summary.chunk_indexes or summary.statistics is None:
+            return False
+        self._summary = summary
+        wanted = {cid for cid, ch in summary.channels.items() if ch.topic in topics}
+        times: dict[int, list[np.ndarray]] = defaultdict(list)
+        places: dict[int, list[np.ndarray]] = defaultdict(list)
+        for chunk in summary.chunk_indexes:
+            if chunk.compression:
+                return False
+            offsets = chunk.message_index_offsets
+            here = [cid for cid in offsets if cid in wanted]
+            if not here:
+                continue
+            first = min(offsets.values())
+            block = os.pread(self._fd, chunk.message_index_length, first)
+            if len(block) != chunk.message_index_length:
+                return False
+            records = chunk.chunk_start_offset + _CHUNK_HEAD
+            for cid in here:
+                at = offsets[cid] - first
+                if at < 0 or at + _INDEX_HEAD.size > len(block):
+                    return False
+                opcode, _length, channel, size = _INDEX_HEAD.unpack_from(block, at)
+                at += _INDEX_HEAD.size
+                if (
+                    opcode != _OP_MESSAGE_INDEX
+                    or channel != cid
+                    or size % 16
+                    or at + size > len(block)
+                ):
+                    return False
+                entries = np.frombuffer(
+                    block, dtype="<u8", count=size // 8, offset=at
+                ).reshape(-1, 2)
+                times[cid].append(entries[:, 0].astype(np.int64))
+                places[cid].append(entries[:, 1].astype(np.int64) + records)
+        # Every message must be in a chunk the index lists.
+        counts = summary.statistics.channel_message_counts
+        by_topic: dict[str, list[int]] = defaultdict(list)
+        for cid in wanted:
+            found = sum(len(t) for t in times[cid])
+            if found != counts.get(cid, 0):
+                return False
+            by_topic[summary.channels[cid].topic].append(cid)
+        for topic, cids in by_topic.items():
+            t = np.concatenate(
+                [np.zeros(0, np.int64), *(a for c in cids for a in times[c])]
+            )
+            p = np.concatenate(
+                [np.zeros(0, np.int64), *(a for c in cids for a in places[c])]
+            )
+            c = np.concatenate(
+                [np.zeros(0, np.int64)]
+                + [np.full(len(a), cid, np.int64) for cid in cids for a in times[cid]]
+            )
+            order = np.lexsort((p, t))
+            self._times[topic] = t[order]
+            self._places[topic] = p[order]
+            self._channels[topic] = c[order]
+        # Check the offsets land on the messages they name.
+        for topic in self._times:
+            if len(self._times[topic]):
+                self._read(topic, 0)
+        return True
+
+    def close(self) -> None:
+        self._file.close()
+
+    def times(self, topic: str) -> np.ndarray:
+        """Log times of the topic's messages, in order."""
+        return self._times.get(topic, np.zeros(0, np.int64))
+
+    def first(self, topic: str) -> tuple[int, int] | None:
+        """The topic's first message's log time and place in the file."""
+        t = self._times.get(topic)
+        if t is None or not len(t):
+            return None
+        return int(t[0]), int(self._places[topic][0])
+
+    def messages(self, topic: str) -> Iterator[tuple[int, bytes, Any]]:
+        """``(log time, data, decoder)`` of the topic's messages, in order."""
+        for row in range(len(self.times(topic))):
+            yield self._read(topic, row)
+
+    def select(
+        self, rows: dict[str, Iterable[int]]
+    ) -> Iterator[tuple[str, int, bytes, Any]]:
+        """``(topic, number, data, decoder)`` of the messages numbered in
+        ``rows`` per topic, in log-time order across the topics."""
+        picked: list[tuple[int, int, str, int]] = []
+        for topic, numbers in rows.items():
+            t, p = self.times(topic), self._places.get(topic)
+            picked.extend((int(t[n]), int(p[n]), topic, int(n)) for n in set(numbers))
+        picked.sort()
+        for _t, _p, topic, n in picked:
+            _time, data, decoder = self._read(topic, n)
+            yield topic, n, data, decoder
+
+    def _read(self, topic: str, row: int) -> tuple[int, bytes, Any]:
+        place = int(self._places[topic][row])
+        channel = int(self._channels[topic][row])
+        log_time = int(self._times[topic][row])
+        head = os.pread(self._fd, _MESSAGE_HEAD.size + _PEEK, place)
+        if len(head) < _MESSAGE_HEAD.size:
+            raise ValueError(f"MCAP index points past the end of the file ({place})")
+        opcode, length, cid, _seq, t, _publish = _MESSAGE_HEAD.unpack_from(head)
+        size = length - (_MESSAGE_HEAD.size - 9)
+        if opcode != _OP_MESSAGE or cid != channel or t != log_time or size < 0:
+            raise ValueError(f"MCAP index doesn't match the message at byte {place}")
+        if _MESSAGE_HEAD.size + size <= len(head):
+            data = head[_MESSAGE_HEAD.size : _MESSAGE_HEAD.size + size]
+        else:
+            data = os.pread(self._fd, size, place + _MESSAGE_HEAD.size)
+            if len(data) != size:
+                raise ValueError(f"MCAP message at byte {place} is cut short")
+        return log_time, data, self._decoder(channel)
+
+    def _decoder(self, channel: int) -> Any:
+        decoder = self._decoders.get(channel)
+        if decoder is None:
+            from mcap_ros2.decoder import DecoderFactory
+
+            if self._factory is None:
+                self._factory = DecoderFactory()
+            ch = self._summary.channels[channel]
+            schema = self._summary.schemas.get(ch.schema_id)
+            if schema is not None:
+                decoder = self._factory.decoder_for(ch.message_encoding, schema)
+                self._decoders[channel] = decoder
+        return decoder
+
+
+# -- CDR fast paths -----------------------------------------------------
+
+_CDR_LE = b"\x00\x01"
+
+
+def _cdr_string(data: bytes, at: int) -> tuple[str, int] | None:
+    """A CDR string at ``at`` (4-aligned first) and the offset after it."""
+    at += -(at - 4) % 4
+    if at + 4 > len(data):
+        return None
+    n = int.from_bytes(data[at : at + 4], "little")
+    end = at + 4 + n
+    if n < 1 or end > len(data):
+        return None
+    try:
+        return data[at + 4 : end - 1].decode(), end
+    except UnicodeDecodeError:
+        return None
+
+
+class _JointStates:
+    """``/joint_states`` read straight from the CDR bytes: the names once
+    (they repeat every message), then each message's positions. The generic
+    decoder costs ~0.2 ms a message in pure Python, a minute over a long
+    recording. Falls back to the decoder for a message laid out any other
+    way."""
+
+    def __init__(self) -> None:
+        self.names: list[str] = []
+        self.times: list[int] = []
+        self.positions: list[Any] = []
+        self._block = b""  # the bytes from the stamp's end through the names
+        self._block_names: list[str] = []
+
+    def add(self, log_time: int, data: bytes, decoder: Any) -> None:
+        parsed = self._parse(data)
+        if parsed is None:
+            msg = decoder(data)
+            names, position = list(msg.name), list(msg.position)
+        else:
+            names, position = parsed
+        if not self.names:
+            self.names = list(names)
+        self.times.append(log_time)
+        self.positions.append(position)
+
+    def _parse(self, data: bytes) -> tuple[list[str], np.ndarray] | None:
+        if data[:2] != _CDR_LE:
+            return None
+        block = self._block
+        if block and data[12 : 12 + len(block)] == block:
+            at = 12 + len(block)
+            names = self._block_names
+        else:
+            # header.stamp (8 bytes) then header.frame_id, then name[].
+            parsed = _cdr_string(data, 12)
+            if parsed is None:
+                return None
+            at = parsed[1] + (-(parsed[1] - 4) % 4)
+            if at + 4 > len(data):
+                return None
+            count = int.from_bytes(data[at : at + 4], "little")
+            at += 4
+            if count > len(data):
+                return None
+            names = []
+            for _ in range(count):
+                parsed = _cdr_string(data, at)
+                if parsed is None:
+                    return None
+                names.append(parsed[0])
+                at = parsed[1]
+            self._block, self._block_names = data[12:at], names
+        # position[]: a count, then 8-aligned doubles.
+        at += -(at - 4) % 4
+        if at + 4 > len(data):
+            return None
+        n = int.from_bytes(data[at : at + 4], "little")
+        at += 4
+        if n:
+            at += -(at - 4) % 8
+        if at + 8 * n > len(data):
+            return None
+        return names, np.frombuffer(data, "<f8", n, at).astype(np.float64)
+
+
+def _video_parts(data: bytes) -> tuple[bytes, str] | None:
+    """``(data, format)`` of a CDR ``foxglove_msgs/CompressedVideo``, or
+    ``None`` if it isn't laid out as the recorder writes it."""
+    if data[:2] != _CDR_LE:
+        return None
+    frame_id = _cdr_string(data, 12)  # after the timestamp
+    if frame_id is None:
+        return None
+    at = frame_id[1] + (-(frame_id[1] - 4) % 4)
+    if at + 4 > len(data):
+        return None
+    size = int.from_bytes(data[at : at + 4], "little")
+    at += 4
+    if at + size > len(data):
+        return None
+    payload = data[at : at + size]
+    fmt = _cdr_string(data, at + size)
+    # More than padding after the format: some other layout.
+    if fmt is None or fmt[1] + 4 < len(data):
+        return None
+    return payload, fmt[0]
+
+
+def _video(data: bytes, decoder: Any) -> tuple[bytes, str]:
+    parts = _video_parts(data)
+    if parts is not None:
+        return parts
+    msg = decoder(data)
+    return bytes(msg.data), str(msg.format)
+
+
+# -- decoding and finding the board, in worker processes -----------------
+
+
+def _decode(au: bytes, fmt: str) -> np.ndarray | None:
+    import av
+
+    ctx = av.CodecContext.create("hevc" if fmt == "h265" else "h264", "r")
+    frames = ctx.decode(av.Packet(au)) + ctx.decode(None)
+    return frames[0].to_ndarray(format="gray") if frames else None
+
+
+def _detect(board: Board, au: bytes, fmt: str) -> Detection | None:
+    image = _decode(au, fmt)
+    return board.detect(image) if image is not None else None
+
+
+_worker_board: Board | None = None
+
+
+def _worker_start(config: BoardConfig) -> None:
+    global _worker_board
+    import cv2
+
+    # One thread each: the pool already spreads the work over the cores.
+    cv2.setNumThreads(1)
+    _worker_board = Board(config)
+
+
+def _worker_ready() -> None:
+    pass
+
+
+def _worker_detect(au: bytes, fmt: str) -> Detection | None:
+    assert _worker_board is not None
+    return _detect(_worker_board, au, fmt)
+
+
+def default_workers() -> int:
+    """Worker processes :func:`read` uses unless told: all cores but two."""
+    return max(1, (os.cpu_count() or 1) - 2)
+
+
+def _pool(board: Board, workers: int) -> Any:
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    # Spawn, not fork: the caller may hold threads.
+    pool = ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_worker_start,
+        initargs=(board.config,),
+    )
+    # Start the workers now, so they are ready by the time pass 1 ends.
+    for _ in range(workers):
+        pool.submit(_worker_ready)
+    return pool
+
+
+def _detections(
+    jobs: Iterable[tuple[Any, bytes, str]], board: Board, pool: Any, depth: int
+) -> Iterator[tuple[Any, Detection | None]]:
+    """``(tag, detection)`` for each ``(tag, access unit, format)`` job, in
+    the jobs' order. With a pool, at most ``depth`` jobs are in flight."""
+    if pool is None:
+        for tag, au, fmt in jobs:
+            yield tag, _detect(board, au, fmt)
+        return
+    pending: deque[tuple[Any, Any]] = deque()
+    for tag, au, fmt in jobs:
+        pending.append((tag, pool.submit(_worker_detect, au, fmt)))
+        if len(pending) >= depth:
+            done, future = pending.popleft()
+            yield done, future.result()
+    while pending:
+        done, future = pending.popleft()
+        yield done, future.result()
+
+
+def _frames(
+    path: Path,
+    index: _Index | None,
+    topics: dict[str, str],
+    wanted: dict[str, set[int]],
+) -> Iterator[tuple[tuple[str, int], bytes, str]]:
+    """``((camera, number), access unit, format)`` of the ``wanted`` frames
+    (by number in each camera's stream), in log-time order."""
+    if index is not None:
+        rows = {topic: wanted.get(key, set()) for topic, key in topics.items()}
+        for topic, n, data, decoder in index.select(rows):
+            yield (topics[topic], n), *_video(data, decoder)
+        return
+    count: dict[str, int] = defaultdict(int)
+    for topic, message, decoder in _messages(path, list(topics)):
+        key = topics[topic]
+        n = count[key]
+        count[key] += 1
+        if n in wanted.get(key, ()):
+            yield (key, n), *_video(message.data, decoder)
+
+
+@dataclass
+class _Scan:
+    """Pass 1: everything but the video, and each frame's time."""
+
+    stamps: dict[str, np.ndarray]
+    infos: dict[str, Any]
+    joints: _JointStates
+    stereo: np.ndarray | None
+    # Each wrist/head IMU's (log time, ax, ay, az, |gyro|) and frame id, and
+    # every static transform's (parent, rotation), for the up finder.
+    imu_samples: dict[str, list[tuple[int, float, float, float, float]]] = field(
+        default_factory=dict
+    )
+    imu_frames: dict[str, str] = field(default_factory=dict)
+    statics: dict[str, tuple[str, np.ndarray]] = field(default_factory=dict)
+
+
+def _scan(
+    path: Path,
+    index: _Index | None,
+    topic_camera: dict[str, str],
+    info_camera: dict[str, str],
+) -> _Scan:
+    joints = _JointStates()
+    infos: dict[str, Any] = {}
+    stereo = None
+    imu_camera = {topic: key for key, topic in IMUS.items()}
+    imu_samples: dict[str, list[tuple[int, float, float, float, float]]] = defaultdict(
+        list
+    )
+    imu_frames: dict[str, str] = {}
+    statics: dict[str, tuple[str, np.ndarray]] = {}
+
+    def static(msg: Any) -> None:
+        nonlocal stereo
+        if stereo is None:
+            stereo = _stereo(msg)
+        statics.update(_rotations(msg))
+
+    def imu(key: str, log_time: int, msg: Any) -> None:
+        imu_frames.setdefault(key, str(msg.header.frame_id))
+        a, g = msg.linear_acceleration, msg.angular_velocity
+        imu_samples[key].append((log_time, a.x, a.y, a.z, math.hypot(g.x, g.y, g.z)))
+
+    def done(stamps: dict[str, np.ndarray]) -> _Scan:
+        return _Scan(
+            stamps, infos, joints, stereo, dict(imu_samples), imu_frames, statics
+        )
+
+    if index is None:
+        frame_times: dict[str, list[int]] = defaultdict(list)
+        for topic, message, decoder in _messages(
+            path,
+            [*topic_camera, *info_camera, "/joint_states", "/tf_static", *imu_camera],
+        ):
+            if topic in topic_camera:
+                frame_times[topic_camera[topic]].append(message.log_time)
+            elif topic in info_camera and info_camera[topic] not in infos:
+                infos[info_camera[topic]] = decoder(message.data)
+            elif topic == "/joint_states":
+                joints.add(message.log_time, message.data, decoder)
+            elif topic == "/tf_static":
+                static(decoder(message.data))
+            elif topic in imu_camera:
+                imu(imu_camera[topic], message.log_time, decoder(message.data))
+        return done(
+            {
+                key: np.asarray(values, dtype=np.int64)
+                for key, values in frame_times.items()
+            }
+        )
+
+    def first(topics: dict[str, str]) -> list[tuple[str, str]]:
+        """``(topic, camera)`` with messages, by their first message (the
+        order reading the file through meets them)."""
+        found = [(index.first(t), t, k) for t, k in topics.items()]
+        return [(t, k) for at, t, k in sorted(f for f in found if f[0] is not None)]
+
+    stamps = {key: index.times(topic) for topic, key in first(topic_camera)}
+    for topic, key in first(info_camera):
+        _t, data, decoder = next(index.messages(topic))
+        infos[key] = decoder(data)
+    for log_time, data, decoder in index.messages("/joint_states"):
+        joints.add(log_time, data, decoder)
+    for _t, data, decoder in index.messages("/tf_static"):
+        static(decoder(data))
+    for topic, key in imu_camera.items():
+        for log_time, data, decoder in index.messages(topic):
+            imu(key, log_time, decoder(data))
+    return done(stamps)
+
+
 def read(
     path: Path,
     board: Board,
     *,
     arm_joints: dict[str, list[str]],
     progress: Any = None,
+    workers: int | None = None,
 ) -> Recording:
     """Every usable still view of the board in the recording at ``path``.
 
     ``arm_joints`` maps ``left`` / ``right`` to that arm's URDF joint names
     (what ``/joint_states`` calls them).
 
-    The file is read in passes and only the frames looked at are decoded, one
-    at a time: a recording holds tens of GB of video, more than the robot's
-    memory. The first pass takes the joint states, the cameras' info and each
-    frame's time; the second decodes the frames at the arms' still moments
-    and every head camera frame of a head phase; the third decodes the head
-    camera's right eye at the moments the left eye found the board held.
+    The file is read in passes and only the frames looked at are decoded: a
+    recording holds tens of GB of video, more than the robot's memory. The
+    first pass takes the joint states, the cameras' info and each frame's
+    time; the second decodes the frames at the arms' still moments and every
+    head camera frame of a head phase; the third decodes the head camera's
+    right eye at the moments the left eye found the board held. A file the
+    recorder wrote is indexed, so the passes read only the messages they use.
+
+    ``workers`` processes decode the frames and find the board, while this
+    process keeps the frames in order (default :func:`default_workers`; 0
+    does it all in this process). The result is the same either way. The
+    file's SHA-256 is worked out in a thread meanwhile.
     """
-    import av
+    path = Path(path)
+    workers = default_workers() if workers is None else max(0, int(workers))
+    topics = [
+        *(f"{prefix}/video" for prefix in CAMERAS.values()),
+        *(f"{prefix}/camera_info" for prefix in CAMERAS.values()),
+        "/joint_states",
+        "/tf_static",
+        *IMUS.values(),
+    ]
+    digest = _Hash(path)
+    pool = index = None
+    try:
+        pool = _pool(board, workers) if workers else None
+        index = _Index.open(path, topics)
+        out = _read(path, board, arm_joints, progress, index, pool, 4 * workers)
+        out.sha256 = digest.result()
+        return out
+    finally:
+        digest.cancel()
+        if index is not None:
+            index.close()
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _read(
+    path: Path,
+    board: Board,
+    arm_joints: dict[str, list[str]],
+    progress: Any,
+    index: _Index | None,
+    pool: Any,
+    depth: int,
+) -> Recording:
     from mcap.reader import make_reader
 
-    path = Path(path)
     topic_camera = {f"{prefix}/video": key for key, prefix in CAMERAS.items()}
     info_camera = {f"{prefix}/camera_info": key for key, prefix in CAMERAS.items()}
 
@@ -272,64 +850,28 @@ def read(
     with open(path, "rb") as f:
         for record in make_reader(f).iter_metadata():
             metadata[record.name] = dict(record.metadata)
-    infos: dict[str, Any] = {}
-    joint_t: list[int] = []
-    joint_q: list[list[float]] = []
-    names: list[str] = []
-    frame_times: dict[str, list[int]] = defaultdict(list)
-    stereo = None
-    imu_camera = {topic: key for key, topic in IMUS.items()}
-    imu_samples: dict[str, list[tuple[int, float, float, float, float]]] = defaultdict(
-        list
-    )
-    imu_frames: dict[str, str] = {}
-    statics: dict[str, tuple[str, np.ndarray]] = {}
-    for topic, message, decoder in _messages(
-        path,
-        [*topic_camera, *info_camera, "/joint_states", "/tf_static", *imu_camera],
-    ):
-        if topic in topic_camera:
-            frame_times[topic_camera[topic]].append(message.log_time)
-        elif topic in info_camera and info_camera[topic] not in infos:
-            infos[info_camera[topic]] = decoder(message.data)
-        elif topic == "/joint_states":
-            msg = decoder(message.data)
-            if not names:
-                names = list(msg.name)
-            joint_t.append(message.log_time)
-            joint_q.append(list(msg.position))
-        elif topic == "/tf_static":
-            msg = decoder(message.data)
-            if stereo is None:
-                stereo = _stereo(msg)
-            statics.update(_rotations(msg))
-        elif topic in imu_camera:
-            msg = decoder(message.data)
-            key = imu_camera[topic]
-            imu_frames.setdefault(key, str(msg.header.frame_id))
-            a, g = msg.linear_acceleration, msg.angular_velocity
-            imu_samples[key].append(
-                (message.log_time, a.x, a.y, a.z, math.hypot(g.x, g.y, g.z))
-            )
+    scan = _scan(path, index, topic_camera, info_camera)
+    infos, statics = scan.infos, scan.statics
+    imu_samples, imu_frames = scan.imu_samples, scan.imu_frames
     episode = metadata.get("episode", {})
     phases = [Phase(**p) for p in json.loads(episode.get("calibration_phases", "[]"))]
     lenses: dict[str, Lens] = {}
     intrinsics: dict[str, dict[str, Any]] = {}
-    for key, info in infos.items():
+    for key, info in scan.infos.items():
         lenses[key], intrinsics[key] = _lens(info)
     out = Recording(
         path=path,
         recording_id=episode.get("uuid", ""),
-        sha256=_sha256(path),
+        sha256="",  # read() fills it in
         metadata=metadata,
         phases=phases,
         lenses=lenses,
         intrinsics=intrinsics,
-        stereo=stereo,
+        stereo=scan.stereo,
     )
-    times = np.asarray(joint_t, dtype=np.int64)
-    q = np.asarray(joint_q, dtype=np.float64)
-    column = {n: i for i, n in enumerate(names)}
+    times = np.asarray(scan.joints.times, dtype=np.int64)
+    q = np.asarray(scan.joints.positions, dtype=np.float64)
+    column = {n: i for i, n in enumerate(scan.joints.names)}
     # The arms' own readings: take back out what the recorder added.
     for name, offset in added_offsets(metadata).items():
         if name in column and q.ndim == 2:
@@ -340,9 +882,7 @@ def read(
             f"{path.name}: took the saved calibration's joint offsets out of "
             "the joint readings"
         )
-    stamps = {
-        key: np.asarray(values, dtype=np.int64) for key, values in frame_times.items()
-    }
+    stamps = scan.stamps
 
     optical = {key: str(info.header.frame_id) for key, info in infos.items()}
     ups = {
@@ -392,16 +932,6 @@ def read(
         for i in np.flatnonzero((at >= phase.start_ns) & (at <= phase.end_ns)):
             head_phase.setdefault(int(i), number)
 
-    def decode(au: bytes, fmt: str) -> np.ndarray | None:
-        ctx = av.CodecContext.create("hevc" if fmt == "h265" else "h264", "r")
-        frames = ctx.decode(av.Packet(au)) + ctx.decode(None)
-        return frames[0].to_ndarray(format="gray") if frames else None
-
-    def detect(message: Any, decoder: Any) -> Detection | None:
-        msg = decoder(message.data)
-        image = decode(bytes(msg.data), str(msg.format))
-        return board.detect(image) if image is not None else None
-
     # Corners and frames per camera, in the order the single-pass reader
     # listed them: the still moments, the right eye's head moments, then the
     # head phases.
@@ -430,22 +960,14 @@ def read(
 
     # Pass 2: the frames at the still moments (and either side of them), and
     # the head phases.
+    looked_at = {key: set(picked) | beside[key] for key, picked in picks.items()}
+    looked_at.setdefault("head_left", set()).update(head_phase)
     decoded: dict[str, dict[int, Detection | None]] = defaultdict(dict)
-    index: dict[str, int] = defaultdict(int)
-    for topic, message, decoder in _messages(path, list(topic_camera)):
-        key = topic_camera[topic]
-        i = index[key]
-        index[key] += 1
-        picked_here = picks.get(key, {}).get(i)
-        in_head = key == "head_left" and i in head_phase
-        near = i in beside.get(key, ())
-        if picked_here is None and not in_head and not near:
-            continue
-        detection = detect(message, decoder)
-        stamp = int(stamps[key][i])
-        if picked_here is not None or near:
+    jobs = _frames(path, index, topic_camera, looked_at)
+    for (key, i), detection in _detections(jobs, board, pool, depth):
+        if i in picks.get(key, {}) or i in beside.get(key, ()):
             decoded[key][i] = detection
-        if in_head:
+        if key == "head_left" and i in head_phase:
             if head_phase[i] != current:
                 close()
                 run, previous, current = [], None, head_phase[i]
@@ -506,14 +1028,9 @@ def read(
             i = int(np.argmin(np.abs(at - moment)))
             if abs(int(at[i]) - moment) <= 2_000_000:
                 targets[i] += 1
-        i = -1
-        for _topic, message, decoder in _messages(
-            path, [f"{CAMERAS['head_right']}/video"]
-        ):
-            i += 1
-            if i not in targets:
-                continue
-            detection = detect(message, decoder)
+        right = {f"{CAMERAS['head_right']}/video": "head_right"}
+        jobs = _frames(path, index, right, {"head_right": set(targets)})
+        for (_key, i), detection in _detections(jobs, board, pool, depth):
             stamp = int(at[i])
             for _ in range(targets[i]):
                 moment_corners.append(

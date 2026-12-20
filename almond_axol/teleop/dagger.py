@@ -73,6 +73,14 @@ class DaggerTeleopCore(VRTeleopCore):
     snapshot (which would jump on VR re-entry).
     """
 
+    # A lost link ends the intervention: the policy (or, with
+    # hold-to-intervene, a hold) has the arms, not a frozen engage.
+    _LINK_ALERT = (
+        "Tracking stopped",
+        "The headset stopped sending poses, so your intervention ended. "
+        "Squeeze the grips to take over again.",
+    )
+
     def __init__(
         self,
         config: VRTeleopConfig,
@@ -81,6 +89,7 @@ class DaggerTeleopCore(VRTeleopCore):
         robot_model: str | None = None,
         *,
         jelly_design: str | None = None,
+        broadcast_alert: Callable[[dict[str, str] | None], None] | None = None,
     ) -> None:
         super().__init__(
             config,
@@ -88,6 +97,7 @@ class DaggerTeleopCore(VRTeleopCore):
             broadcast_tracking,
             robot_model=robot_model,
             jelly_design=jelly_design,
+            broadcast_alert=broadcast_alert,
         )
         # Set while a policy episode is live; grips are inert otherwise.
         self.intervention_allowed = threading.Event()

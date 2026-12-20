@@ -25,6 +25,7 @@ This command is configured through draccus. The robot and teleop settings live i
 | `--mcap_video_codec {h264,h265}` | Video codec of MCAP episodes (default: `h264`). |
 | `--mcap_keyframe_interval INT` | Frames between video keyframes in MCAP episodes, from 1 to 600 (default: `1`, every frame). See [MCAP Recording](/operations/mcap). |
 | `--allow_failed_camera_calibration` | Record MCAP episodes with a camera calibration that failed its checks, for test recordings only. See [Camera mounts](/operations/mcap#camera-mounts). |
+| `--save_discards_as_failure true` | Save each take you discard as an MCAP episode marked as a failure (default: `false`). See [Discarded takes](/operations/mcap#discarded-takes). |
 | `--mcap_topics TEXT` | Rename MCAP topics, as `default=new` pairs separated by commas. See [Rename topics](/operations/mcap#rename-topics). |
 | `--mcap_frames TEXT` | Rename MCAP transform frames, as `default=new` pairs separated by commas. See [Rename frames](/operations/mcap#rename-frames). |
 | `--fps INT` | Dataset frame rate (default: 30). It can't be higher than the camera capture rate. The headset stream is separate. |
@@ -100,7 +101,7 @@ Axol and Quest-source Mantis episodes are driven from the Quest controllers. The
 | Button | Action |
 |---|---|
 | **A** | Start a take after a 3-second countdown. While recording, press **A** to ask **Save episode?**, then **A** again to save or **X** to keep recording. The headset shows `Saving` until the write completes. |
-| **X** | During the countdown, cancel it. Otherwise, reset the arms to the rest pose, including from a contact hold. While recording, press **X** to ask **Discard episode?**, then **X** again to discard or **A** to keep recording. |
+| **X** | During the countdown, cancel it. Otherwise, reset the arms to the rest pose, including from a contact hold. While recording, press **X** to ask **Discard episode?**, then **X** again to discard or **A** to keep recording. With `--save_discards_as_failure true`, it asks **Save as failure?** and saves the take as a failure episode. |
 
 With a Lighthouse Mantis source, the rig triggers control the takes:
 
@@ -123,6 +124,8 @@ On Axol, the arms return to the rest pose after each episode. A torque watchdog 
 - You can't start recording while the arms are limp. Reset first.
 
 With `--teleop_config.vr_teleop_config.teleop_torque_threshold` set, the watchdog also guards the arms while you drive them. A stop mid-take discards the episode and drops the arms limp. Press **X** to return to rest and record again.
+
+If a camera sends no frames for 1 second, or the recorder fails to capture the take, recording stops and the episode is discarded. The arms go limp in the same hold and don't return to rest on their own. Guide them clear by hand, then press **X**.
 
 Mantis has no arms to return. It turns off both gripper motors between takes, and you must engage the rigs again before the next recording.
 
@@ -159,7 +162,9 @@ If a move runs out of time or hits something, the arms hold where they stopped a
 
 In the control panel, **Stop** asks what the arms should do when they are not at rest: **Go to rest**, **Hold position** or **Gravity comp**. See [Stopping](/operations/teleop#stopping). The choice doesn't change what happens to an episode in progress. With **Gravity comp**, gravity compensation starts once the session finishes saving, and the motors hold the arms until then.
 
-The park is skipped on Mantis, when a contact hold has left the arms limp, when the IK process has stopped, or when the CAN bus has stopped reporting positions.
+**An error during a take holds the arms.** If an error ends the session after a take starts recording and before the arms are back at rest, the arms don't park. The motors stay on and hold the arms where they are. Arms that were limp stay limp. To lower them, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand.
+
+The park is also skipped on Mantis, when a contact hold has left the arms limp, when the IK process has stopped, or when the CAN bus has stopped reporting positions.
 
 ## Saving and resuming
 

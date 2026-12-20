@@ -36,6 +36,27 @@ export type AxolPoseSourceKind = "webxr" | "tracker" | null
  */
 export type ConfirmAction = "save" | "discard"
 
+/**
+ * A fault alert pushed by the server whenever something other than the
+ * operator stopped the arms following the controllers (a contact stop, a
+ * camera fault during recording, a lost headset signal, a session error).
+ * `title` says what happened and `detail` what to do next. `kind` names the
+ * cause. The headset shows it until the server clears it (null).
+ */
+export type AxolAlert = { kind: string; title: string; detail: string }
+
+/** Parse a server `alert` value; anything malformed reads as no alert. */
+export function parseAxolAlert(value: unknown): AxolAlert | null {
+  if (value === null || typeof value !== "object") return null
+  const { kind, title, detail } = value as Record<string, unknown>
+  if (typeof title !== "string" || title === "") return null
+  return {
+    kind: typeof kind === "string" ? kind : "",
+    title,
+    detail: typeof detail === "string" ? detail : "",
+  }
+}
+
 export enum AxolConnectionStatus {
   Idle = "idle",
   Connecting = "connecting",

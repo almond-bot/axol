@@ -74,7 +74,13 @@ class ProcedureLimits:
     head_table_views: bool = False
     cross_median_px: float = 1.5
     cross_p95_px: float = 5.0
-    distinct_a: int = 20
+    # Distinct wrist views each arm needs in A (the fit) and B (the check).
+    # Refitting a run's A from random subsets of its wrist views moved the
+    # wrist cameras' mounts at most 3.6 mm and the joint offsets at most 0.9
+    # degrees from the full fit with 14 views; with 10, up to 9.5 mm. The
+    # session aims above these (RobotPlan's margins), and a camera still under
+    # them is guided by hand, so a run doesn't end short.
+    distinct_a: int = 14
     distinct_b: int = 10
     simultaneous_a: int = 10
     simultaneous_b: int = 10

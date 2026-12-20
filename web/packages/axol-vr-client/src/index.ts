@@ -13,8 +13,9 @@ export type { AxolSettingValue } from "./useAxolSettings"
 export { useAxolUrdfState } from "./useAxolUrdfState"
 export type { AxolUrdfBase, AxolUrdfState } from "./useAxolUrdfState"
 export { axolWsUrl, axolHttpsOrigin, resolveAuthority } from "./serverUrl"
-export { AxolConnectionStatus, AxolState } from "./types"
+export { AxolConnectionStatus, AxolState, parseAxolAlert } from "./types"
 export type {
+  AxolAlert,
   AxolPoseData,
   AxolJointState,
   AxolMode,

@@ -23,6 +23,9 @@ The cameras, image mode and encoder come from Collect data's settings, and the a
 | `--board.paper {letter,a4,a3}` | `a3` | Paper size of the printable board. |
 | `--sim` | `false` | Run the two-recording calibration procedure on the sim's robot. See [Try the procedure in the sim](/operations/camera-calibration#try-the-procedure-in-the-sim). |
 | `--sim_workers` | `4` | With `--sim`: processes that render video. |
+| `--resume` | `false` | Continue the last run that stopped after saving Recording A. See [Continue a stopped run](/operations/camera-calibration#continue-a-stopped-run). |
+| `--resume_within_h` | `24` | Hours after Recording A is saved that a run can continue from it. |
+| `--recordings DIR` | | Check two saved recordings again, without the robot. |
 | `--hand_guided` | `false` | A quick session where you move the arms by hand, without the two recordings or an evidence package. |
 | `--wall` | `false` | Add the wall step to each recording: the board taped flat on a wall in front of the robot, for arms that work reaching forward. With `--sim`, the sim's robot does it too. See [The wall step](/operations/camera-calibration#the-wall-step). |
 | `--recordings DIR` | | Check a run's two saved recordings again, without the robot. Give the same board settings as the run. |

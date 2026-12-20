@@ -49,6 +49,7 @@ axol collect-data --repo_id myorg/pick --task "pick up the cup" \
 | `--mcap_video_codec` | `h264` | Video codec of MCAP episodes: `h264` or `h265`. |
 | `--mcap_keyframe_interval` | `1` | Frames between video keyframes in MCAP episodes, from 1 to 600. `1` makes every frame a keyframe. |
 | `--allow_failed_camera_calibration` | `false` | Record MCAP episodes with a camera calibration that failed its checks, for test recordings only. See [Camera mounts](/operations/mcap#camera-mounts). |
+| `--save_discards_as_failure` | `false` | Save each take you discard as an MCAP episode with `outcome` set to `failure`. `false` deletes discarded takes. See [Discarded takes](/operations/mcap#discarded-takes). |
 | `--mcap_topics` | empty | Rename MCAP topics, as `default=new` pairs separated by commas. See [Rename topics](/operations/mcap#rename-topics). |
 | `--mcap_frames` | empty | Rename MCAP transform frames, as `default=new` pairs separated by commas. See [Rename frames](/operations/mcap#rename-frames). |
 | `--fps` | `30` | Recording rate. Cameras capture at 60 and drop frames to match. `60` doubles the recording load on a Jetson. |

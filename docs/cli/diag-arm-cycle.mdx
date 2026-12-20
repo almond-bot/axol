@@ -43,18 +43,20 @@ The test also checks the cameras while the arms move. A camera cable that is pin
 
 1. Before the arms move, the test restarts the camera service and finds every connected camera.
 2. It streams all of them at 1920x1200 and 60 fps for the whole test.
-3. When a camera stops sending frames for 10 seconds, the test restarts the camera service and starts the stream again. The arms keep moving.
+3. When a camera stops sending frames for 10 seconds, the test fails. The arms stop sweeping and return home, and a grasped item stays in the grippers.
 
-When the test ends, it prints a camera report. This happens when the time is up, when you press **Stop** or Ctrl-C, and when the test stops on an error. The report lists:
+The test also fails if the cameras don't all start streaming within 2 minutes. A failed camera check shows as **Failed** in the run history, even if you pressed **Stop**.
+
+When the test ends, it prints a camera report. This happens when the time is up, when you press **Stop** or Ctrl-C, when a camera stops, and when the test stops on an error. The report lists:
 
 - each camera's frame count and lowest frame rate,
-- each time the stream stopped, which camera stopped first, which joint was sweeping, and how long the camera took to come back,
+- when the stream stopped, which camera stopped first and which joint was sweeping,
 - 2-second windows below 54 fps,
 - camera errors from the kernel log, such as `GAIN control error` or a camera IMU `I/O error`.
 
 The report is also saved as `cameras_<time>.txt` under `~/.almond/diagnostics/captures`. If no cameras are found, or the camera software isn't installed, the test runs without the check and prints why. The message names the install command to run, such as [`axol gst.install`](/cli/gst-install). While the test runs, the control panel's camera preview and camera detection wait until it ends.
 
-If a camera stops at the same sweep in every cycle, check that arm's camera cable at that joint. The 5-second [`diag.zed-cable`](/cli/diag-zed-cable) check tests one camera on a still robot.
+After a camera stops, check that camera's cable at the joint the report names, then run the test again to see if it stops at the same sweep. The 5-second [`diag.zed-cable`](/cli/diag-zed-cable) check tests one camera on a still robot.
 
 ## Testing part of an arm
 

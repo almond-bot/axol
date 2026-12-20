@@ -55,6 +55,7 @@ class DaggerVRTeleop(AxolVRTeleop):
             self._broadcast_tracking,
             robot_model=config.kinematics_config.robot_model,
             jelly_design=config.kinematics_config.jelly_design,
+            broadcast_alert=self._broadcast_alert,
         )
         self._position_source: Callable[[], tuple[np.ndarray, np.ndarray]] | None = None
 

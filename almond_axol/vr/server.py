@@ -633,6 +633,28 @@ class VRServer:
             except Exception as exc:
                 _logger.warning("Failed to send feedback to client: %s", exc)
 
+    def set_alert(self, alert: dict[str, str] | None) -> None:
+        """Store the headset alert that is current, or clear it with ``None``.
+
+        ``alert`` is ``{"kind", "title", "detail"}``: a fault stopped the arms
+        following the operator (see ``VRTeleopCore.raise_alert``). It is
+        replayed to every client on connect, so a headset that rejoins after
+        a dropped link still sees it. Push it to connected clients with
+        :meth:`broadcast_alert`. Safe from any thread.
+        """
+        self.set_announce("alert", alert)
+
+    async def broadcast_alert(self) -> None:
+        """Send the current alert (or ``null``) to every connected client.
+
+        Sends the value stored when this runs rather than one passed in, so
+        pushes scheduled from different threads can't leave a stale alert on
+        the headset.
+        """
+        await self.broadcast_text(
+            json.dumps({"type": "alert", "value": self._announce.get("alert")})
+        )
+
     async def broadcast_tracking(self, enabled: bool) -> None:
         """Store and broadcast the teleop core's current tracking state."""
         self._tracking = bool(enabled)
