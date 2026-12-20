@@ -1,16 +1,16 @@
 import {
   Fragment,
   Suspense,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ComponentProps,
+  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from "react"
 import { Canvas, useFrame, useThree } from "@react-three/fiber"
-import { Text } from "@react-three/drei"
 import { createXRStore, XR, XRLayer, useXR, useXRSessionFeatureEnabled } from "@react-three/xr"
 import * as THREE from "three"
 import {
@@ -22,6 +22,7 @@ import {
   type AxolSettings,
   type AxolPoseMode,
   type AxolPoseSourceKind,
+  type AxolViewMode,
   AxolVRClient,
   AxolState,
   type ConfirmAction,
@@ -46,11 +47,16 @@ import { LiveRobot } from "@/components/live-robot"
 import { RobotModel } from "@/components/robot-model"
 import { SiteNav } from "@/components/site-nav"
 import { SuggestInput } from "@/components/suggest-input"
+import { HudText } from "@/components/vr/hud-text"
+import { MapPanel } from "@/components/vr/map-panel"
 import { authorizeCert } from "@/lib/cert-accept"
 import { confirmDisplayFor } from "@/lib/confirm-display"
 import { VR_HOST_HISTORY_STORAGE, loadHostHistory, recordHost } from "@/lib/host-history"
 import { hostCertAuthorizeVisible, usbCertOrigin } from "@/lib/usb-transport"
 import { cn } from "@/lib/utils"
+import { stepHold, type HoldState, useVrMap } from "@/lib/vr-map"
+import { useSceneAnnounce, useVrSideSockets } from "@/lib/vr-side-sockets"
+import { cameraFeed } from "@/lib/vr-feeds"
 
 // Pin drei's <Text> (troika) to a locally-bundled font. By default troika
 // fetches its font from a jsdelivr CDN, which hangs forever on an offline LAN
@@ -62,67 +68,6 @@ import { cn } from "@/lib/utils"
 // (brotli), so a .woff2 fails with "woff2 fonts not supported" and no HUD
 // text renders.
 configureTextBuilder({ defaultFontURL: interFontUrl })
-
-// Code-point ranges the bundled Inter .woff above actually contains — the
-// "latin" subset from @fontsource/inter (its unicode.json). Any character
-// outside this set isn't in our font, so troika hands it to its unicode-font
-// fallback, which fetches descriptors + font files from a jsdelivr CDN *inside
-// a web worker* (so a main-thread fetch override can't stop it, and pointing it
-// at a bad URL just makes it retry the CDN). On an offline LAN that fetch never
-// resolves and the <Text> hangs forever, blanking the whole XR scene. We avoid
-// it entirely by never feeding <Text> a glyph we can't draw: see HudText.
-const INTER_LATIN_RANGES: ReadonlyArray<readonly [number, number]> = [
-  [0x0000, 0x00ff],
-  [0x0131, 0x0131],
-  [0x0152, 0x0153],
-  [0x02bb, 0x02bc],
-  [0x02c6, 0x02c6],
-  [0x02da, 0x02da],
-  [0x02dc, 0x02dc],
-  [0x0304, 0x0304],
-  [0x0308, 0x0308],
-  [0x0329, 0x0329],
-  [0x2000, 0x206f],
-  [0x20ac, 0x20ac],
-  [0x2122, 0x2122],
-  [0x2191, 0x2191],
-  [0x2193, 0x2193],
-  [0x2212, 0x2212],
-  [0x2215, 0x2215],
-  [0xfeff, 0xfeff],
-  [0xfffd, 0xfffd],
-]
-
-function interCovers(codePoint: number): boolean {
-  for (const [lo, hi] of INTER_LATIN_RANGES) {
-    if (codePoint >= lo && codePoint <= hi) return true
-  }
-  return false
-}
-
-// Replace any glyph the bundled font can't draw with U+FFFD ("□", itself in the
-// latin subset) so unsupported text degrades to a visible placeholder instead
-// of triggering the offline-hanging CDN fallback described above.
-function sanitizeHudText(text: string): string {
-  let out = ""
-  for (const ch of text) {
-    out += interCovers(ch.codePointAt(0)!) ? ch : "\uFFFD"
-  }
-  return out
-}
-
-// Drop-in replacement for drei's <Text> for anything rendered in-headset: it
-// strips its string children to glyphs the bundled font can actually draw, so
-// the troika unicode fallback (and its CDN fetch) can never fire. Use this
-// instead of <Text> for HUD content, especially anything dynamic.
-function HudText({ children, ...props }: ComponentProps<typeof Text>) {
-  const safe = Array.isArray(children)
-    ? children.map((c) => (typeof c === "string" ? sanitizeHudText(c) : c))
-    : typeof children === "string"
-      ? sanitizeHudText(children)
-      : children
-  return <Text {...props}>{safe}</Text>
-}
 
 // The VR teleop WebSocket server runs on this port (see useAxolVRClient default).
 const VR_WS_PORT = 8000
@@ -296,11 +241,12 @@ function PoseVisualizer({ poseMode }: { poseMode: AxolPoseMode }) {
 // directly, so no per-frame VideoTexture upload ever crosses the WebGL
 // pipeline — the main-thread render loop cost of a feed is ~zero, which is
 // what keeps the headset's render (and thus the VR pose stream driving IK) at
-// full rate with several cameras live. A stereo overhead arrives as a single
-// side-by-side track ("overhead_sbs", packed on the robot so the headset runs
-// one decoder session instead of two) and is displayed with the
-// "stereo-left-right" layer layout — each lens sees its own eye. On a session
-// without layer support <XRLayer> falls back to an ordinary textured plane.
+// full rate with several cameras live. A stereo camera streaming both eyes
+// arrives as a single side-by-side track ("overhead_sbs", "left_arm_sbs",
+// packed on the robot so the headset runs one decoder session instead of two)
+// and is displayed with the "stereo-left-right" layer layout — each lens sees
+// its own eye. On a session without layer support it falls back to an
+// ordinary textured plane (see FeedScreen).
 //
 // All three feeds are shown at once: the overhead in the centre (true stereo
 // when the packed track streams) with the two wrist cams as bottom-corner
@@ -314,7 +260,8 @@ function PoseVisualizer({ poseMode }: { poseMode: AxolPoseMode }) {
 //     and move your hands apart (bigger) or together (smaller).
 //   - Reset: press B (right controller) to re-anchor every screen to the
 //     current gaze and clear all moves + resizes. (The thumbstick clicks are
-//     reserved for box mode and the Jelly's lift.)
+//     reserved for box mode and the Jelly's lift. Holding B opens the map
+//     instead, see ControllerShortcuts.)
 //
 // The screens behave like TVs: they are world-anchored where the operator was
 // looking when the session started, so the head can move freely while the
@@ -362,14 +309,74 @@ const _handRay = {
   right: { origin: new THREE.Vector3(), dir: new THREE.Vector3(), valid: false },
 }
 
+/**
+ * One feed screen: a compositor media layer (true stereo for a side-by-side
+ * track). On a session without layer support, <XRLayer> falls back to a plain
+ * video-textured mesh that ignores layout="stereo-left-right" and would
+ * squeeze the whole side-by-side frame into the screen, so a side-by-side
+ * feed there gets our own mesh with the texture cropped to the left eye
+ * (mono: WebGL can't split one quad across lenses).
+ */
+function FeedScreen({
+  meshRef,
+  video,
+  sbs,
+  layers,
+  renderOrder,
+  position,
+}: {
+  meshRef: RefObject<THREE.Mesh | null>
+  video: HTMLVideoElement
+  sbs: boolean
+  layers: boolean
+  renderOrder: number
+  position: [number, number, number]
+}) {
+  const fallback = sbs && !layers
+  const texture = useMemo(() => {
+    if (!fallback) return null
+    const tex = new THREE.VideoTexture(video)
+    tex.colorSpace = THREE.SRGBColorSpace
+    tex.repeat.set(0.5, 1)
+    return tex
+  }, [fallback, video])
+  useEffect(() => () => texture?.dispose(), [texture])
+  if (texture) {
+    return (
+      <mesh ref={meshRef} renderOrder={renderOrder} position={position}>
+        <planeGeometry />
+        <meshBasicMaterial map={texture} toneMapped={false} />
+      </mesh>
+    )
+  }
+  return (
+    <XRLayer
+      ref={meshRef}
+      src={video}
+      shape="quad"
+      layout={sbs ? "stereo-left-right" : "mono"}
+      renderOrder={renderOrder}
+      position={position}
+    />
+  )
+}
+
 function ImmersiveCameraFeed({
   wsRef,
   hostname,
   jointsRef,
+  reanchorSeq,
+  grabBlockedRef,
 }: {
   wsRef: RefObject<WebSocket | null>
   hostname: string
   jointsRef: RefObject<AxolJointSample | null>
+  // Bumped by a short press of B (see ControllerShortcuts): re-anchor every
+  // screen to the current gaze.
+  reanchorSeq: number
+  // True while the map is open: the trigger points at the map then, so it
+  // must not grab screens.
+  grabBlockedRef: RefObject<boolean>
 }) {
   const { gl } = useThree()
   const session = useXR((s) => s.session)
@@ -426,8 +433,8 @@ function ImmersiveCameraFeed({
   // it over the WebSocket). Screen grabbing is blocked while engaged, since the
   // trigger drives the gripper then.
   const robotEngagedRef = useAxolTracking(wsRef)
-  // Right-controller B button last frame, for rising-edge re-anchor detection.
-  const reanchorPrevRef = useRef(false)
+  // Last re-anchor request handled.
+  const reanchorSeenRef = useRef(reanchorSeq)
   // Seconds the feed has been continuously "connecting". Used to debounce the
   // connecting spinner so a transient reconnect blip (a single-frame spike
   // after we've already gone live) doesn't flash the arc over the feed.
@@ -558,20 +565,17 @@ function ImmersiveCameraFeed({
 
     const xrSession = gl.xr.getSession()
     const sources = xrSession ? Array.from(xrSession.inputSources) : []
-    const right = sources.find((s) => s.handedness === "right")
 
-    // Pressing B on the right controller (buttons[5]) re-anchors the screens
-    // to the current gaze and clears every move + resize. The thumbstick
-    // clicks (buttons[3]) are reserved for box mode and the Jelly's lift.
-    const reanchorPressed = right?.gamepad?.buttons?.[5]?.pressed ?? false
-    if (reanchorPressed && !reanchorPrevRef.current) {
+    // A short press of B (see ControllerShortcuts) re-anchors the screens to
+    // the current gaze and clears every move + resize.
+    if (reanchorSeenRef.current !== reanchorSeq) {
+      reanchorSeenRef.current = reanchorSeq
       anchoredRef.current = false
       grabsRef.current = { left: null, right: null }
       resizeRef.current = null
       dragOffsetsRef.current = {}
       scalesRef.current = {}
     }
-    reanchorPrevRef.current = reanchorPressed
 
     // "Connecting cameras…" is a global indicator: show it while video is still
     // being negotiated (available === null), or while any camera that IS being
@@ -629,11 +633,12 @@ function ImmersiveCameraFeed({
     // Overhead in the centre, wrist cams as bottom-corner PiPs (left →
     // bottom-left, right → bottom-right). Screens mount/unmount with their
     // streams; here we only (re)size and place whichever exist.
-    const sbs = !!videos["overhead_sbs"]
-    const overheadVideo = videos["overhead_sbs"] ?? videos["overhead"] ?? videos["overhead_left"]
-    fitWidth(overheadMesh, overheadVideo, sbs, "overhead", OVERHEAD_WIDTH, 0, FEED_Y)
-    fitWidth(aMesh, videos["left_arm"], false, "left", PIP_WIDTH, -PIP_X, PIP_Y)
-    fitWidth(bMesh, videos["right_arm"], false, "right", PIP_WIDTH, PIP_X, PIP_Y)
+    const head = cameraFeed(videos, "overhead")
+    const leftWrist = cameraFeed(videos, "left_arm")
+    const rightWrist = cameraFeed(videos, "right_arm")
+    fitWidth(overheadMesh, head.video, head.sbs, "overhead", OVERHEAD_WIDTH, 0, FEED_Y)
+    fitWidth(aMesh, leftWrist.video, leftWrist.sbs, "left", PIP_WIDTH, -PIP_X, PIP_Y)
+    fitWidth(bMesh, rightWrist.video, rightWrist.sbs, "right", PIP_WIDTH, PIP_X, PIP_Y)
     const robotGroup = robotGroupRef.current
     const robotHit = robotGroup?.visible ? robotHitRef.current : null
     if (robotGroup) {
@@ -667,7 +672,8 @@ function ImmersiveCameraFeed({
     // a grab would fight the teleop.
     const grabs = grabsRef.current
     const scaleOf = (slot: GrabSlot) => scalesRef.current[slot] ?? 1
-    if (robotEngagedRef.current) {
+    const grabBlocked = robotEngagedRef.current || grabBlockedRef.current
+    if (grabBlocked) {
       grabs.left = null
       grabs.right = null
       resizeRef.current = null
@@ -677,7 +683,7 @@ function ImmersiveCameraFeed({
       const pressed = src?.gamepad?.buttons?.[0]?.pressed ?? false
       const wasPressed = triggerPrevRef.current[hand]
       triggerPrevRef.current[hand] = pressed
-      if (robotEngagedRef.current) continue
+      if (grabBlocked) continue
       if (!pressed) {
         grabs[hand] = null
         continue
@@ -785,29 +791,12 @@ function ImmersiveCameraFeed({
 
   // The screens mount/unmount with their videos: hiding a compositor media
   // layer requires destroying it (a placeholder mesh's `visible` flag has no
-  // effect on compositing), so each <XRLayer> exists exactly while its camera
+  // effect on compositing), so each screen exists exactly while its camera
   // has a (sticky) <video>.
-  const sbsVideo = videos["overhead_sbs"]
-  // Preference order: packed SBS (true stereo) > mono > legacy per-eye left
-  // (an older robot streaming separate overhead_left/right tracks — shown
-  // mono, since a media layer can't split across two videos).
-  const overheadVideo = sbsVideo ?? videos["overhead"] ?? videos["overhead_left"]
-
-  // On a session without compositor layers <XRLayer> falls back to a plain
-  // video-textured mesh that ignores layout="stereo-left-right", which would
-  // squeeze the full side-by-side frame into the panel. Render our own
-  // fallback mesh instead, with the texture cropped to the left eye — mono,
-  // like the legacy per-eye case (WebGL can't split one quad across lenses).
-  const layersEnabled = useXRSessionFeatureEnabled("layers")
-  const sbsFallback = session != null && !layersEnabled && sbsVideo != null
-  const sbsFallbackTexture = useMemo(() => {
-    if (!sbsFallback) return null
-    const tex = new THREE.VideoTexture(sbsVideo)
-    tex.colorSpace = THREE.SRGBColorSpace
-    tex.repeat.set(0.5, 1)
-    return tex
-  }, [sbsFallback, sbsVideo])
-  useEffect(() => () => sbsFallbackTexture?.dispose(), [sbsFallbackTexture])
+  const layers = useXRSessionFeatureEnabled("layers")
+  const head = cameraFeed(videos, "overhead")
+  const leftWrist = cameraFeed(videos, "left_arm")
+  const rightWrist = cameraFeed(videos, "right_arm")
 
   return (
     <>
@@ -821,38 +810,32 @@ function ImmersiveCameraFeed({
         {/* Distinct renderOrders keep the compositing order deterministic
             where the PiPs overlap the overhead (higher composites on top; the
             WebGL projection layer with the HUD is always last, i.e. above). */}
-        {session && overheadVideo && !sbsFallback && (
-          <XRLayer
-            ref={overheadMeshRef}
-            src={overheadVideo}
-            shape="quad"
-            layout={sbsVideo ? "stereo-left-right" : "mono"}
+        {session && head.video && (
+          <FeedScreen
+            meshRef={overheadMeshRef}
+            video={head.video}
+            sbs={head.sbs}
+            layers={layers}
             renderOrder={1}
             position={[0, FEED_Y, -FEED_DISTANCE]}
           />
         )}
-        {sbsFallback && (
-          <mesh ref={overheadMeshRef} renderOrder={1} position={[0, FEED_Y, -FEED_DISTANCE]}>
-            <planeGeometry />
-            <meshBasicMaterial map={sbsFallbackTexture} toneMapped={false} />
-          </mesh>
-        )}
-        {session && videos["left_arm"] && (
-          <XRLayer
-            ref={dualAMeshRef}
-            src={videos["left_arm"]}
-            shape="quad"
-            layout="mono"
+        {session && leftWrist.video && (
+          <FeedScreen
+            meshRef={dualAMeshRef}
+            video={leftWrist.video}
+            sbs={leftWrist.sbs}
+            layers={layers}
             renderOrder={2}
             position={[-PIP_X, PIP_Y, -FEED_DISTANCE]}
           />
         )}
-        {session && videos["right_arm"] && (
-          <XRLayer
-            ref={dualBMeshRef}
-            src={videos["right_arm"]}
-            shape="quad"
-            layout="mono"
+        {session && rightWrist.video && (
+          <FeedScreen
+            meshRef={dualBMeshRef}
+            video={rightWrist.video}
+            sbs={rightWrist.sbs}
+            layers={layers}
             renderOrder={3}
             position={[PIP_X, PIP_Y, -FEED_DISTANCE]}
           />
@@ -1087,9 +1070,16 @@ function ToolsRow({
   squeeze,
   trim,
   onOpenSettings,
+  mapAvailable,
+  mapOpen,
+  onToggleMap,
 }: {
   settings: AxolSettings | null
   onSet: (key: string, value: boolean | number | string) => void
+  // The map button shows only with a lidar and a saved map.
+  mapAvailable: boolean
+  mapOpen: boolean
+  onToggleMap: () => void
   aligned: boolean
   // Pair grasp ("flush" / "straight"); shown on the Box button while box
   // mode is on so the stick-click toggle has a readout.
@@ -1129,13 +1119,16 @@ function ToolsRow({
       )}
       {reengage !== null && reengage !== "" && (
         <HudButton
-          x={-0.02}
+          x={-0.035}
           label={reengage === "ramp" ? "Ramp: ON" : "Ramp: OFF"}
           active={reengage === "ramp"}
           onClick={() => onSet("reengage", reengage === "ramp" ? "clutch" : "ramp")}
         />
       )}
-      {settings !== null && <HudButton x={0.1} label="Settings" onClick={onOpenSettings} />}
+      {/* Headset settings (Scene, Controllers only) always exist, so the
+          panel opens even on a server without live settings. */}
+      <HudButton x={0.07} label="Settings" onClick={onOpenSettings} />
+      {mapAvailable && <HudButton x={0.155} label="Map" active={mapOpen} onClick={onToggleMap} />}
     </>
   )
 }
@@ -1144,16 +1137,15 @@ function ToolsRow({
 // setting with its label, current value, and [-] / [+] steppers (a boolean
 // toggles and a select cycles on either). Values are the server's — a click
 // sends a `set` and the row updates when the server echoes the change.
-function SettingsPanel({
-  settings,
-  onStep,
-  onDismiss,
-}: {
-  settings: AxolSettings
-  onStep: (def: AxolSettingDef, direction: 1 | -1) => void
-  onDismiss: () => void
-}) {
-  const rows = settings.schema
+// The headset's own settings (Scene, Controllers only) follow as more rows;
+// they change at once and are not sent to the server.
+type SettingsRow = {
+  def: AxolSettingDef
+  value: boolean | number | string | undefined
+  onStep: (direction: 1 | -1) => void
+}
+
+function SettingsPanel({ rows, onDismiss }: { rows: SettingsRow[]; onDismiss: () => void }) {
   const rowH = 0.02
   const W = 0.34
   const H = 0.03 + rows.length * rowH
@@ -1187,9 +1179,9 @@ function SettingsPanel({
       >
         SESSION SETTINGS
       </HudText>
-      {rows.map((def, i) => {
+      {rows.map(({ def, value, onStep: step }, i) => {
         const y = -0.024 - i * rowH
-        const value = settings.values[def.key]
+        const onStep = (_def: AxolSettingDef, direction: 1 | -1) => step(direction)
         const shown = formatSettingValue(def, value)
         return (
           <group key={def.key}>
@@ -1282,6 +1274,10 @@ function HudTools({
   onOpenSettings,
   onCloseSettings,
   onStep,
+  headsetRows,
+  mapAvailable,
+  mapOpen,
+  onToggleMap,
 }: {
   settings: AxolSettings | null
   onSet: (key: string, value: boolean | number | string) => void
@@ -1290,8 +1286,20 @@ function HudTools({
   onOpenSettings: () => void
   onCloseSettings: () => void
   onStep: (def: AxolSettingDef, direction: 1 | -1) => void
+  headsetRows: SettingsRow[]
+  mapAvailable: boolean
+  mapOpen: boolean
+  onToggleMap: () => void
 }) {
   const { aligned, grasp, squeeze, trim } = usePairStatus(jointsRef)
+  const rows: SettingsRow[] = [
+    ...(settings?.schema ?? []).map((def) => ({
+      def,
+      value: settings?.values[def.key],
+      onStep: (direction: 1 | -1) => onStep(def, direction),
+    })),
+    ...headsetRows,
+  ]
   return (
     <>
       <ToolsRow
@@ -1302,11 +1310,90 @@ function HudTools({
         squeeze={squeeze}
         trim={trim}
         onOpenSettings={onOpenSettings}
+        mapAvailable={mapAvailable}
+        mapOpen={mapOpen}
+        onToggleMap={onToggleMap}
       />
-      {settingsOpen && settings && (
-        <SettingsPanel settings={settings} onStep={onStep} onDismiss={onCloseSettings} />
-      )}
+      {settingsOpen && <SettingsPanel rows={rows} onDismiss={onCloseSettings} />}
     </>
+  )
+}
+
+// Headset-only settings, shown under the server's in the settings panel.
+const HEADSET_SETTING_DEFS: Record<"controllers_only", AxolSettingDef> = {
+  controllers_only: {
+    key: "controllers_only",
+    label: "Controllers only",
+    type: "boolean",
+    help: "Keep sending the controllers but hide the cameras and the map.",
+    options: [],
+    min: null,
+    max: null,
+    step: null,
+    unit: "",
+  },
+}
+
+/**
+ * Reads B and X for the headset's own shortcuts: a short press of B resets
+ * the screens (and closes the map when it's open), holding B opens or closes
+ * the map, and X stops the robot while the map is open.
+ */
+function ControllerShortcuts({
+  onShortB,
+  onLongB,
+  onX,
+}: {
+  onShortB: () => void
+  onLongB: () => void
+  onX: () => void
+}) {
+  const { gl } = useThree()
+  const holdRef = useRef<HoldState>({ downAt: null, fired: false })
+  const prevXRef = useRef(false)
+  useFrame(() => {
+    const session = gl.xr.getSession()
+    if (!session) {
+      holdRef.current = { downAt: null, fired: false }
+      prevXRef.current = false
+      return
+    }
+    const sources = Array.from(session.inputSources)
+    const right = sources.find((s) => s.handedness === "right")
+    const left = sources.find((s) => s.handedness === "left")
+    const b = right?.gamepad?.buttons?.[5]?.pressed ?? false
+    const press = stepHold(holdRef.current, b, performance.now())
+    if (press === "short") onShortB()
+    else if (press === "long") onLongB()
+    const x = left?.gamepad?.buttons?.[4]?.pressed ?? false
+    if (x && !prevXRef.current) onX()
+    prevXRef.current = x
+  })
+  return null
+}
+
+/** "Press both grips to move the arms." for a few seconds after the map closes. */
+function ReengageHint({ until }: { until: number | null }) {
+  const [visible, setVisible] = useState(false)
+  useFrame(() => {
+    const next = until !== null && Date.now() < until
+    if (next !== visible) setVisible(next)
+  })
+  if (!visible) return null
+  return (
+    <HudText
+      position={[0, -0.06, -0.5]}
+      fontSize={0.018}
+      fontWeight="bold"
+      color="#eff483"
+      anchorX="center"
+      anchorY="middle"
+      renderOrder={999}
+      material-depthTest={false}
+      {...hudBg}
+    >
+      Press both grips to move the arms.
+    </HudText>
   )
 }
 
@@ -1318,6 +1405,7 @@ function HelpPanel({
   rampAvailable,
   settingsAvailable,
   poseSourceKind,
+  mapAvailable,
 }: {
   onDismiss: () => void
   mode: AxolMode | null
@@ -1327,17 +1415,18 @@ function HelpPanel({
   rampAvailable: boolean
   settingsAvailable: boolean
   poseSourceKind: AxolPoseSourceKind
+  mapAvailable: boolean
 }) {
   const W = 0.44
-  const H = 0.175
   const col = 0.11
   const viewOnly = poseSourceKind === "tracker"
   // Recording only exists in data collection; teleop drops the [A] hint.
-  const rightRows = [
+  const rightRowList = [
     ...(mode === "teleop" || viewOnly ? [] : ["[A]  Start / stop recording"]),
     "[Trigger]  Move screen",
     "[2× Trigger]  Resize screen",
     "[B]  Reset screens",
+    ...(mapAvailable ? ["[Hold B]  Open map"] : []),
     ...(viewOnly
       ? []
       : boxMode
@@ -1348,13 +1437,14 @@ function HelpPanel({
             "[Stick hold]  Raise lift",
           ]
         : ["[Grip]  Engage / freeze arm", ...(boxAvailable ? ["[Both clicks]  Box mode"] : [])]),
-  ].join("\n")
-  const leftRows = [
+  ]
+  const leftRowList = [
     "[Y]  Exit VR",
     ...(viewOnly
       ? ["[Tracker]  Controls robot"]
       : [
           "[X]  Reset pose",
+          ...(mapAvailable ? ["[X]  Stop the robot (map open)"] : []),
           ...(boxMode
             ? [
                 "[Grip]  Lead / freeze both arms",
@@ -1368,7 +1458,11 @@ function HelpPanel({
                 ...(settingsAvailable ? ["[Settings]  Session settings"] : []),
               ]),
         ]),
-  ].join("\n")
+  ]
+  const rightRows = rightRowList.join("\n")
+  const leftRows = leftRowList.join("\n")
+  // Sized to the longer column (rows are 1.6 x 0.013 m apart).
+  const H = 0.04 + Math.max(rightRowList.length, leftRowList.length) * 0.0208
 
   return (
     <group position={[0, -0.038, 0]}>
@@ -1456,6 +1550,7 @@ function HelpIcon({
   rampAvailable,
   settingsAvailable,
   poseSourceKind,
+  mapAvailable,
 }: {
   mode: AxolMode | null
   boxMode: boolean
@@ -1463,6 +1558,7 @@ function HelpIcon({
   rampAvailable: boolean
   settingsAvailable: boolean
   poseSourceKind: AxolPoseSourceKind
+  mapAvailable: boolean
 }) {
   const [open, setOpen] = useState(false)
 
@@ -1490,6 +1586,7 @@ function HelpIcon({
           rampAvailable={rampAvailable}
           settingsAvailable={settingsAvailable}
           poseSourceKind={poseSourceKind}
+          mapAvailable={mapAvailable}
         />
       )}
     </group>
@@ -1741,6 +1838,60 @@ export default function App() {
   const boxAvailable = settings != null && "box_mode" in settings.values
   const reengage = settings ? String(settings.values.reengage ?? "") : null
   const [xrError, setXrError] = useState<string | null>(null)
+
+  // Headset-only setting: Controllers only (this session only), which keeps
+  // poses streaming but closes the camera feeds and the map for a headset on
+  // a stand.
+  const [controllersOnly, setControllersOnly] = useState(false)
+  const viewRef = useRef<AxolViewMode>("full")
+  useEffect(() => {
+    viewRef.current = controllersOnly ? "controllers" : "full"
+  }, [controllersOnly])
+  const presenting = useSyncExternalStore(
+    store.subscribe,
+    () => store.getState().session != null,
+    () => false
+  )
+  const fullView = presenting && !controllersOnly
+
+  // The lidar socket for the map, offered by the host's `scene` announce. A
+  // host without one (older, or no lidar) leaves it closed.
+  const announce = useSceneAnnounce(wsRef, status === AxolConnectionStatus.Open)
+  const side = useVrSideSockets({
+    hostname,
+    lidarPath: fullView && announce?.nav ? (announce?.lidar ?? null) : null,
+  })
+  // The map needs a lidar on a saved map with navigation, and no recording
+  // in progress (the map pauses the pose stream).
+  const recordingBusy =
+    recordingPendingAt !== null || vrState === AxolState.Recording || vrState === AxolState.Saving
+  const mapAvailable =
+    fullView &&
+    announce?.nav === true &&
+    side.mapStatus?.source != null &&
+    side.mapStatus.nav != null &&
+    poseSourceKind !== "tracker" &&
+    !recordingBusy
+  const vrMap = useVrMap(side.sendNav, side.navReplies, mapAvailable)
+  const [reanchorSeq, setReanchorSeq] = useState(0)
+  const handleShortB = useCallback(() => {
+    if (vrMap.openRef.current) vrMap.setOpen(false)
+    else setReanchorSeq((n) => n + 1)
+  }, [vrMap])
+  const handleLongB = useCallback(() => {
+    if (mapAvailable || vrMap.openRef.current) vrMap.toggle()
+    else setReanchorSeq((n) => n + 1)
+  }, [mapAvailable, vrMap])
+  const handleX = useCallback(() => {
+    if (vrMap.openRef.current) vrMap.stop()
+  }, [vrMap])
+  const headsetRows: SettingsRow[] = [
+    {
+      def: HEADSET_SETTING_DEFS.controllers_only,
+      value: controllersOnly,
+      onStep: () => setControllersOnly((v) => !v),
+    },
+  ]
 
   // Fire the autoconnect once the client is idle with a host set.
   const autoConnectedRef = useRef(false)
@@ -1999,6 +2150,7 @@ export default function App() {
                     ["Trigger", "Move screen"],
                     ["2× Trigger", "Resize screen"],
                     ["B", "Reset screens"],
+                    ...(announce?.nav ? ([["Hold B", "Open the map"]] as [string, string][]) : []),
                     ...(boxMode
                       ? ([
                           ["Grip", "Lead both arms"],
@@ -2017,7 +2169,7 @@ export default function App() {
                 <p className="rounded-lg border border-red-400/25 bg-red-400/10 p-3 text-xs text-red-300">
                   Could not connect to{" "}
                   <span className="font-mono">{hostname || "the Host Computer"}</span>. Check that
-                  Teleoperation or Collect data is running on the Host Computer
+                  Teleop or Collect data is running on the Host Computer
                   {hostCertAuthorizeVisible(hostname)
                     ? ", then authorize its certificate below."
                     : "."}
@@ -2063,8 +2215,22 @@ export default function App() {
               onAlert={setFaultAlert}
               onBothStickClick={handleBothStickClick}
               onExit={() => store.getState().session?.end()}
+              pausedRef={vrMap.frozenRef}
+              viewRef={viewRef}
             />
-            <ImmersiveCameraFeed wsRef={wsRef} hostname={hostname} jointsRef={jointsRef} />
+            <ControllerShortcuts onShortB={handleShortB} onLongB={handleLongB} onX={handleX} />
+            {/* Controllers only unmounts the feeds (closing their video
+                peer) and the map; poses keep streaming. */}
+            {!controllersOnly && (
+              <ImmersiveCameraFeed
+                wsRef={wsRef}
+                hostname={hostname}
+                jointsRef={jointsRef}
+                reanchorSeq={reanchorSeq}
+                grabBlockedRef={vrMap.frozenRef}
+              />
+            )}
+            {vrMap.open && <MapPanel side={side} vrMap={vrMap} />}
             <ControllerHaptics wsRef={wsRef} />
             <XRHud>
               <ExitButton />
@@ -2073,8 +2239,9 @@ export default function App() {
                 boxMode={boxMode}
                 boxAvailable={boxAvailable}
                 rampAvailable={!!reengage}
-                settingsAvailable={settings != null}
+                settingsAvailable
                 poseSourceKind={poseSourceKind}
+                mapAvailable={mapAvailable}
               />
               <StateDisplay
                 state={vrState}
@@ -2084,6 +2251,7 @@ export default function App() {
               <EpisodeDisplay episode={episode} />
               <CountdownDisplay recordingPendingAt={recordingPendingAt} />
               <ConfirmDisplay action={pendingConfirm} discardSaves={discardSaves} />
+              <ReengageHint until={vrMap.reengageHintUntil} />
               <AlertDisplay alert={faultAlert} />
               <HudTools
                 settings={settings}
@@ -2093,6 +2261,10 @@ export default function App() {
                 onOpenSettings={() => setSettingsOpen(true)}
                 onCloseSettings={() => setSettingsOpen(false)}
                 onStep={stepSetting}
+                headsetRows={headsetRows}
+                mapAvailable={mapAvailable}
+                mapOpen={vrMap.open}
+                onToggleMap={vrMap.toggle}
               />
             </XRHud>
             <PoseVisualizer poseMode={poseMode} />

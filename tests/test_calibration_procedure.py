@@ -405,6 +405,165 @@ class ProcedureTest(unittest.TestCase):
         }
         cls.rng = np.random.default_rng(3)
         cls.offset_recording = cls._recording(cls.offsets)
+        # Both arms sit turned on the shoulder bar (the way a common shoulder
+        # 1 error and a bent bar would), and each wrist camera's IMU says
+        # where up is.
+        cls.arm_mounts = {
+            names["left"][0]: Rotation.from_rotvec(
+                np.radians([2.6, -0.6, 0.9])
+            ).as_matrix(),
+            names["right"][0]: Rotation.from_rotvec(
+                np.radians([3.1, 0.4, 0.7])
+            ).as_matrix(),
+        }
+        cls.mount_offsets = {
+            k: v for k, v in cls.offsets.items() if k not in cls.arm_mounts
+        }
+        # Two joints turn about an axis a little off the drawing's.
+        from almond_axol.camera_calibration.solve import tilted_axis
+
+        cls.joint_axes = {
+            names["left"][1]: tilted_axis(
+                cls.tree.joints[names["left"][1]].axis, np.radians([0.0, 0.6])
+            ),
+            names["right"][3]: tilted_axis(
+                cls.tree.joints[names["right"][3]].axis, np.radians([0.5, 0.0])
+            ),
+        }
+        cls.rng = np.random.default_rng(3)
+        cls.mount_recording = cls._recording(
+            cls.mount_offsets, mounts=cls.arm_mounts, up=True, axes=cls.joint_axes
+        )
+        # The same arms, with each wrist camera's IMU sitting a little turned
+        # in its camera, and the head camera's IMU read too.
+        cls.imu_turns = {
+            "left_wrist": Rotation.from_rotvec(np.radians([1.5, 0.4, 0.0])).as_matrix(),
+            "right_wrist": Rotation.from_rotvec(
+                np.radians([1.2, -0.6, 0.2])
+            ).as_matrix(),
+        }
+        cls.rng = np.random.default_rng(3)
+        cls.head_imu_recording = cls._recording(
+            cls.mount_offsets,
+            mounts=cls.arm_mounts,
+            up=True,
+            axes=cls.joint_axes,
+            imus=cls.imu_turns,
+            head_up=True,
+        )
+        # The same robot leaning 1.2 degrees back and 0.8 to the right.
+        cls.stance = Rotation.from_rotvec(np.radians([0.8, -1.2, 0.0])).as_matrix()[
+            :, 2
+        ]
+        cls.rng = np.random.default_rng(3)
+        cls.lean_recording = cls._recording(
+            cls.mount_offsets,
+            mounts=cls.arm_mounts,
+            up=True,
+            axes=cls.joint_axes,
+            imus=cls.imu_turns,
+            head_up=True,
+            stance=cls.stance,
+        )
+        # The same arms with the head camera where the drawing puts it, its
+        # IMU not read, and boards held in the grippers.
+        cad_truth = dict(cls.truth)
+        cls.truth = {
+            **cls.truth,
+            "head": cls.tree.fk("root", "head_camera_left_optical", {}),
+        }
+        cls.rng = np.random.default_rng(3)
+        cls.head_at_cad_recording = cls._recording(
+            cls.mount_offsets,
+            mounts=cls.arm_mounts,
+            up=True,
+            axes=cls.joint_axes,
+            imus=cls.imu_turns,
+        )
+        cls.held_frames = cls._held_frames(
+            cls.mount_offsets, cls.arm_mounts, cls.joint_axes
+        )
+        cls.head_at_cad_truth = cls.truth
+        cls.truth = cad_truth
+
+    @classmethod
+    def _held_frames(cls, offsets, mounts, axes) -> list:
+        """The head camera's views of the board clamped in each gripper while
+        the arm moves it, through the true joints, mounts and axes."""
+        from almond_axol.camera_calibration.recording import Frame
+        from almond_axol.camera_calibration.solve import fk_turned
+
+        rng = np.random.default_rng(5)
+        head = cls.truth["head"]
+        w, h = cls.board.size_m
+        frames = []
+        stamp = 10_000
+        for side in ("left", "right"):
+            names = cls.kin.joints[side]
+            ready = dict(zip(names, cls.ready[side], strict=True))
+            link = f"{side}_gripper"
+            # The board faces the head camera with the arm at ready.
+            grip = cls.tree.fk("root", link, ready)
+            center = grip[:3, 3] + grip[:3, :3] @ np.array([0.0, 0.0, -0.13])
+            z = center - head[:3, 3]
+            z /= np.linalg.norm(z)
+            x = np.cross([0.0, 0.0, 1.0], z)
+            x /= np.linalg.norm(x)
+            r = np.column_stack([x, np.cross(z, x), z])
+            board = _pose(r, center - r @ np.array([w / 2, h / 2, 0.0]))
+            in_grip = np.linalg.inv(grip) @ board
+            for _ in range(14):
+                q = {n: v + rng.normal(0.0, 0.2) for n, v in ready.items()}
+                true = {n: v + (offsets or {}).get(n, 0.0) for n, v in q.items()}
+                holder = fk_turned(cls.tree, "root", link, true, mounts, axes)
+                det = cls._detect(cls.lenses["head_left"], head, holder @ in_grip)
+                if det is not None:
+                    stamp += 1
+                    frames.append(Frame("head_left", stamp, det, q, f"held_{side}", 1))
+        return frames
+
+    def test_held_boards_measure_the_arms_against_the_head_camera(self) -> None:
+        """Wrist IMUs that sit turned in their cameras turn the arms and the
+        head camera together, and without the head camera's IMU nothing in
+        the table views tells. The board held in each gripper, with the head
+        camera at its CAD pose, measures each arm's turn directly."""
+        import dataclasses
+
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        recording = self.head_at_cad_recording
+        mounts, solution = fit(recording, self.board, self.tree, self.arm_joints)
+        worst = max(
+            np.degrees(Rotation.from_matrix(solution.arm_mounts[n] @ t.T).magnitude())
+            for n, t in self.arm_mounts.items()
+        )
+        self.assertGreater(worst, 0.3)
+        held = self.held_frames
+        self.assertGreaterEqual(sum(f.phase == "held_left" for f in held), 8)
+        self.assertGreaterEqual(sum(f.phase == "held_right" for f in held), 8)
+        mounts, solution = fit(
+            recording, self.board, self.tree, self.arm_joints, held=held
+        )
+        for name, true in self.arm_mounts.items():
+            off = Rotation.from_matrix(solution.arm_mounts[name] @ true.T).magnitude()
+            self.assertLess(np.degrees(off), 0.1, name)
+        for name, value in solution.joint_offsets.items():
+            self.assertAlmostEqual(
+                np.degrees(value),
+                np.degrees(self.mount_offsets.get(name, 0.0)),
+                delta=0.1,
+            )
+        for key in ("left_wrist", "right_wrist"):
+            mm, deg = change(self.truth[key], mounts[key])
+            self.assertLess(mm, 1.0, key)
+            self.assertLess(deg, 0.1, key)
+        mm, deg = change(self.head_at_cad_truth["head"], mounts["head"])
+        self.assertLess(mm, 0.5)
+        self.assertLess(deg, 0.05)
+        # A view the camera can't place in a grip is left out, not an error.
+        odd = dataclasses.replace(held[0], phase="table")
+        fit(recording, self.board, self.tree, self.arm_joints, held=[odd])
 
     def test_wrist_views_keep_shoulder_2_off_the_top(self) -> None:
         from almond_axol.camera_calibration.poses import MAX_SHOULDER_2_RAD
@@ -442,15 +601,32 @@ class ProcedureTest(unittest.TestCase):
         return Detection(np.nonzero(ok)[0], px[ok], markers=20)
 
     @classmethod
-    def _recording(cls, offsets=None):
+    def _recording(
+        cls,
+        offsets=None,
+        mounts=None,
+        up=False,
+        axes=None,
+        imus=None,
+        head_up=False,
+        stance=None,
+    ):
         """Views projected through the true mounts. With ``offsets``, the
-        arm's true joint angles are each reading plus its offset."""
+        arm's true joint angles are each reading plus its offset. With
+        ``mounts``, the arms sit turned on the shoulder bar, and with
+        ``axes`` those joints turn about those axes. With ``up``, each wrist
+        view carries where its IMU says up is (root's z), turned in the
+        camera by ``imus[camera]`` when given. With ``head_up``, so does each
+        of the head camera's table views. With ``stance`` (up, in root), the
+        robot leans: each IMU reads that up instead of root's z."""
         from almond_axol.camera_calibration.poses import head_board_poses, wrist_poses
         from almond_axol.camera_calibration.recording import Frame, Recording
+        from almond_axol.camera_calibration.solve import fk_turned
 
         frames: dict[str, list] = {k: [] for k in cls.lenses}
         stamp = 0
         table_z = 0.417
+        world_up = np.array([0.0, 0.0, 1.0]) if stance is None else np.asarray(stance)
         for placement, (x, y, yaw) in enumerate(
             ((0.56, 0.06, 8.0), (0.54, -0.07, -14.0)), start=1
         ):
@@ -484,21 +660,47 @@ class ProcedureTest(unittest.TestCase):
                         n: v + (offsets or {}).get(n, 0.0)
                         for n, v in pose.joints.items()
                     }
-                    camera = cls.tree.fk("root", f"{side}_w2", true) @ cls.truth[key]
+                    camera = (
+                        fk_turned(cls.tree, "root", f"{side}_w2", true, mounts, axes)
+                        @ cls.truth[key]
+                    )
                     det = cls._detect(cls.lenses[key], camera, board)
+                    reading = (imus or {}).get(key, np.eye(3)) @ (
+                        camera[:3, :3].T @ world_up
+                    )
                     if det is not None:
                         frames[key].append(
                             Frame(
-                                key, stamp, det, dict(pose.joints), "table", placement
+                                key,
+                                stamp,
+                                det,
+                                dict(pose.joints),
+                                "table",
+                                placement,
+                                reading if up else None,
                             )
                         )
-            stamp += 1
-            for eye, camera in (
-                ("head_left", cls.truth["head"]),
-                ("head_right", cls.truth["head"] @ cls.stereo),
-            ):
-                det = cls._detect(cls.lenses[eye], camera, board)
-                frames[eye].append(Frame(eye, stamp, det, {}, "table", placement))
+            # The head camera sees the board at each still moment; with its
+            # IMU read, keep a few of them.
+            for _ in range(3 if head_up else 1):
+                stamp += 1
+                for eye, camera in (
+                    ("head_left", cls.truth["head"]),
+                    ("head_right", cls.truth["head"] @ cls.stereo),
+                ):
+                    det = cls._detect(cls.lenses[eye], camera, board)
+                    level = camera[:3, :3].T @ world_up
+                    frames[eye].append(
+                        Frame(
+                            eye,
+                            stamp,
+                            det,
+                            {},
+                            "table",
+                            placement,
+                            level if head_up and eye == "head_left" else None,
+                        )
+                    )
         for board in head_board_poses(
             cls.lenses["head_left"],
             cls.truth["head"],
@@ -619,6 +821,273 @@ class ProcedureTest(unittest.TestCase):
         _mounts, clean = fit(self.recording, self.board, self.tree, self.arm_joints)
         for name, value in clean.joint_offsets.items():
             self.assertLess(abs(np.degrees(value)), 0.01, name)
+
+    def test_the_imus_level_the_arms_mounts(self) -> None:
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        mounts, solution = fit(
+            self.mount_recording, self.board, self.tree, self.arm_joints
+        )
+        # Each arm's turn on the shoulder bar, shoulder 1's offset in it.
+        self.assertEqual(set(solution.arm_mounts), set(self.arm_mounts))
+        for name, true in self.arm_mounts.items():
+            off = Rotation.from_matrix(solution.arm_mounts[name] @ true.T).magnitude()
+            self.assertLess(np.degrees(off), 0.1, name)
+            self.assertNotIn(name, solution.joint_offsets)
+        self.assertEqual(len(solution.joint_offsets), 10)
+        for name, value in solution.joint_offsets.items():
+            self.assertAlmostEqual(
+                np.degrees(value),
+                np.degrees(self.mount_offsets.get(name, 0.0)),
+                # The pull on the axis tilts leaves a little in the offsets.
+                delta=0.1,
+            )
+        # The tilted axes are found, and the others stay as drawn.
+        self.assertEqual(len(solution.joint_axes), 10)
+        for name, axis in solution.joint_axes.items():
+            true = self.joint_axes.get(name, self.tree.joints[name].axis)
+            off = np.degrees(np.arccos(np.clip(axis @ true, -1.0, 1.0)))
+            self.assertLess(off, 0.1, name)
+        # The head camera keeps its own place: it doesn't take the arms' tilt
+        # (about 3 degrees here, as the next test shows).
+        for key, true in self.truth.items():
+            mm, deg = change(true, mounts[key])
+            self.assertLess(mm, 1.0, key)
+            self.assertLess(deg, 0.15, key)
+
+    def test_without_a_level_the_head_camera_takes_the_arms_tilt(self) -> None:
+        import dataclasses
+
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        blind = dataclasses.replace(
+            self.mount_recording,
+            frames={
+                k: [dataclasses.replace(f, up=None) for f in v]
+                for k, v in self.mount_recording.frames.items()
+            },
+        )
+        mounts, solution = fit(blind, self.board, self.tree, self.arm_joints)
+        self.assertEqual(solution.arm_mounts, {})
+        self.assertIn(self.arm_joints["left"][0], solution.joint_offsets)
+        _mm, deg = change(self.truth["head"], mounts["head"])
+        self.assertGreater(deg, 2.0)
+
+    def test_the_head_imu_holds_the_level_when_the_wrist_imus_sit_turned(
+        self,
+    ) -> None:
+        """A wrist IMU turned in its camera turns the arms and the head
+        camera together, which the board can't see. Leveled on the wrist
+        IMUs alone, the head camera took that turn (about a degree here). The
+        head camera's IMU holds it, and each wrist IMU's turn is fitted."""
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        import dataclasses
+
+        recording = self.head_imu_recording
+        # Without the head camera's IMU, the wrist IMUs' turn tilts it.
+        blind = dataclasses.replace(
+            recording,
+            frames={
+                key: [
+                    dataclasses.replace(f, up=None) if key == "head_left" else f
+                    for f in frames
+                ]
+                for key, frames in recording.frames.items()
+            },
+        )
+        mounts, solution = fit(blind, self.board, self.tree, self.arm_joints)
+        self.assertEqual(solution.imu_turns, {})
+        _mm, deg = change(self.truth["head"], mounts["head"])
+        self.assertGreater(deg, 0.5)
+        # With it, everything comes back.
+        mounts, solution = fit(recording, self.board, self.tree, self.arm_joints)
+        for key, true in self.truth.items():
+            mm, deg = change(true, mounts[key])
+            self.assertLess(mm, 1.0, key)
+            self.assertLess(deg, 0.1, key)
+        for name, true in self.arm_mounts.items():
+            off = Rotation.from_matrix(solution.arm_mounts[name] @ true.T).magnitude()
+            self.assertLess(np.degrees(off), 0.1, name)
+        for name, value in solution.joint_offsets.items():
+            self.assertAlmostEqual(
+                np.degrees(value),
+                np.degrees(self.mount_offsets.get(name, 0.0)),
+                delta=0.1,
+            )
+        # Each wrist IMU's turn takes its readings back to the camera's up
+        # (the part of the turn about up changes no reading).
+        self.assertEqual(set(solution.imu_turns), set(self.imu_turns))
+        for key, true in self.imu_turns.items():
+            for frame in recording.frames[key]:
+                fitted = solution.imu_turns[key] @ frame.up
+                want = true.T @ frame.up
+                angle = np.degrees(np.arccos(np.clip(fitted @ want, -1.0, 1.0)))
+                self.assertLess(angle, 0.1, key)
+
+    def test_a_leaning_robot_is_leveled_on_its_stance(self) -> None:
+        """Taken for straight, a robot that leans turns the arms and the head
+        camera by the lean. Leveled on its stance, everything comes back,
+        and the level check passes."""
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            Rig,
+            change,
+            level_and_reach,
+            reach_poses,
+        )
+        from almond_axol.camera_calibration.procedure import fit
+
+        recording = self.lean_recording
+        mounts, solution = fit(recording, self.board, self.tree, self.arm_joints)
+        _mm, deg = change(self.truth["head"], mounts["head"])
+        self.assertGreater(deg, 1.0)
+        mounts, solution = fit(
+            recording, self.board, self.tree, self.arm_joints, self.stance
+        )
+        for key, true in self.truth.items():
+            mm, deg = change(true, mounts[key])
+            self.assertLess(mm, 1.0, key)
+            self.assertLess(deg, 0.1, key)
+        for name, true in self.arm_mounts.items():
+            off = Rotation.from_matrix(solution.arm_mounts[name] @ true.T).magnitude()
+            self.assertLess(np.degrees(off), 0.1, name)
+        # The level check judges the head camera against the stance.
+        rig = Rig(
+            self.tree,
+            self.truth,
+            self.stereo,
+            self.mount_offsets,
+            self.arm_mounts,
+            self.joint_axes,
+        )
+        poses = reach_poses(self.tree, ("left",))
+        limits = ProcedureLimits()
+        checks, block = level_and_reach(limits, rig, recording, rig, poses)
+        self.assertGreater(block["head"]["tilt_deg"], 1.0)
+        checks, block = level_and_reach(
+            limits, rig, recording, rig, poses, stance=self.stance
+        )
+        self.assertLess(block["head"]["tilt_deg"], 0.01)
+        self.assertLess(abs(block["head"]["floor_offset_mm"]), 0.5)
+        self.assertTrue(next(c for c in checks if c.name == "head camera level").passed)
+        np.testing.assert_allclose(block["stance_up"], self.stance, atol=1e-6)
+
+    def test_a_head_imu_read_in_the_wrong_frame_is_not_used(self) -> None:
+        import dataclasses
+
+        from almond_axol.camera_calibration.procedure import head_imu_usable
+
+        self.assertTrue(head_imu_usable(self.head_imu_recording, self.tree))
+        # No head camera IMU readings.
+        self.assertFalse(head_imu_usable(self.mount_recording, self.tree))
+        # Readings in a frame turned a quarter turn from the camera's.
+        turn = Rotation.from_rotvec(np.radians([90.0, 0.0, 0.0])).as_matrix()
+        wrong = dataclasses.replace(
+            self.head_imu_recording,
+            frames={
+                key: [
+                    dataclasses.replace(f, up=turn @ f.up)
+                    if key == "head_left" and f.up is not None
+                    else f
+                    for f in frames
+                ]
+                for key, frames in self.head_imu_recording.frames.items()
+            },
+        )
+        self.assertFalse(head_imu_usable(wrong, self.tree))
+
+    def test_the_level_check_sees_a_tilted_head_camera(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            FLOOR_RANGE_M,
+            ProcedureLimits,
+            Rig,
+            level_and_reach,
+            level_lines,
+            reach_poses,
+        )
+
+        recording = self.head_imu_recording
+        rig = Rig(
+            self.tree,
+            self.truth,
+            self.stereo,
+            self.mount_offsets,
+            self.arm_mounts,
+            self.joint_axes,
+        )
+        poses = reach_poses(self.tree, ("left", "right"))
+        self.assertEqual(
+            set(poses),
+            {"left rest", "left forward reach", "right rest", "right forward reach"},
+        )
+        limits = ProcedureLimits()
+        # The true values: level, and the cameras agree at every pose.
+        checks, block = level_and_reach(limits, rig, recording, rig, poses, other=rig)
+        self.assertLess(block["head"]["tilt_deg"], 0.01)
+        self.assertLess(abs(block["head"]["floor_offset_mm"]), 0.5)
+        head = next(c for c in checks if c.name == "head camera level")
+        self.assertTrue(head.passed)
+        for row in block["reach"].values():
+            self.assertLess(row["distance_mm"], 0.1)
+            self.assertLess(row["a_and_b_apart_mm"], 0.1)
+        # The wrist IMUs read their turn in the camera.
+        for key, turn in self.imu_turns.items():
+            most = np.degrees(Rotation.from_matrix(turn).magnitude())
+            self.assertGreater(block[key]["median_tilt_deg"], 0.3)
+            self.assertLess(block[key]["median_tilt_deg"], most + 0.01)
+        # The head camera tilted 2 degrees down, as a fit leveled on turned
+        # wrist IMUs leaves it: the check fails, and the floor at 1.5 m moves.
+        tilted = dict(self.truth)
+        turn = np.eye(4)
+        turn[:3, :3] = Rotation.from_rotvec(np.radians([2.0, 0.0, 0.0])).as_matrix()
+        tilted["head"] = self.truth["head"] @ turn
+        bad = Rig(
+            self.tree,
+            tilted,
+            self.stereo,
+            self.mount_offsets,
+            self.arm_mounts,
+            self.joint_axes,
+        )
+        checks, block = level_and_reach(limits, bad, recording, rig, poses)
+        self.assertAlmostEqual(block["head"]["tilt_deg"], 2.0, delta=0.01)
+        floor = abs(block["head"]["floor_offset_mm"])
+        self.assertGreater(floor, 1000 * FLOOR_RANGE_M * np.radians(2.0) * 0.4)
+        self.assertLess(floor, 1000 * FLOOR_RANGE_M * np.radians(2.0) * 1.01)
+        head = next(c for c in checks if c.name == "head camera level")
+        self.assertFalse(head.passed)
+        # The arms no longer agree with the head camera away from the table.
+        for row in block["reach"].values():
+            self.assertGreater(row["distance_mm"], 10.0)
+        lines = level_lines(block)
+        self.assertIn("Head camera: 2.00 degrees from level by its IMU.", lines[0])
+        self.assertTrue(
+            any(line.startswith("Left arm, forward reach:") for line in lines)
+        )
+
+    def test_the_checks_apply_the_arm_mounts(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            Rig,
+            camera_errors,
+            placements,
+        )
+
+        for arms, worst in ((self.arm_mounts, 0.05), ({}, 2.0)):
+            axes = self.joint_axes if arms else {}
+            rig = Rig(
+                self.tree, self.truth, self.stereo, self.mount_offsets, arms, axes
+            )
+            places = placements(rig, self.mount_recording, self.board)
+            errors = camera_errors(rig, self.mount_recording, self.board, places)
+            p95 = max(errors[k]["p95_px"] for k in ("left_wrist", "right_wrist"))
+            if arms:
+                self.assertLess(p95, worst)
+            else:
+                self.assertGreater(p95, worst)
 
     def test_shoulder_1_is_fitted_only_with_both_arms(self) -> None:
         from almond_axol.camera_calibration.procedure import offset_joints
@@ -1562,3 +2031,120 @@ class WristViewStillnessTest(unittest.TestCase):
         )
         self.assertEqual(found, [])
         self.assertEqual(kin.solved, 6)
+
+
+class RecordedJointOffsetsTest(unittest.TestCase):
+    """A recording made while a camera calibration file was in use carries
+    that file's joint offsets in its joint positions. The reader takes them
+    back out, so a second calibration fits the arms' own readings."""
+
+    NAMES = ("left_s1_0", "left_s2_0", "left_w2_0", "right_s1_0")
+    RAW = (0.10, 0.20, 0.30, 0.40)
+
+    def _recording(self, folder: Path, added: dict[str, float] | None):
+        """A recording of the board in the left wrist camera while the left
+        arm holds still, written as the recorder writes one."""
+        import json
+        from fractions import Fraction
+
+        import av
+
+        from almond_axol.camera_calibration.recording import Phase, phases_json, read
+        from almond_axol.recording.mcap import messages
+        from almond_axol.recording.mcap.writer import EpisodeFile
+
+        board = Board()
+        image = board.image(60)
+        height, width = (n - n % 2 for n in image.shape)
+        image = np.ascontiguousarray(image[:height, :width])
+        ctx = av.CodecContext.create("libx264", "w")
+        ctx.width, ctx.height, ctx.pix_fmt = width, height, "yuv420p"
+        ctx.time_base = Fraction(1, 10)
+        ctx.options = {"preset": "ultrafast", "x264-params": "keyint=1:annexb=1"}
+        frame = av.VideoFrame.from_ndarray(image, format="gray")
+        frame = frame.reformat(format="yuv420p")
+        frame.pts = 0
+        video = b"".join(bytes(p) for p in ctx.encode(frame) + ctx.encode(None))
+
+        start = 1_000_000_000
+        written = [
+            raw + (added or {}).get(name, 0.0)
+            for name, raw in zip(self.NAMES, self.RAW, strict=True)
+        ]
+        file = EpisodeFile(folder / "A.mcap", clock_offset_ns=0)
+        file.write(
+            "/wrist/left/camera_info",
+            "sensor_msgs/CameraInfo",
+            messages.camera_info(
+                start,
+                "left_wrist_camera_optical",
+                width=width,
+                height=height,
+                distortion_model="plumb_bob",
+                d=[0.0] * 5,
+                k=[800.0, 0.0, width / 2, 0.0, 800.0, height / 2, 0.0, 0.0, 1.0],
+                r=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                p=[800.0, 0.0, width / 2, 0.0, 0.0, 800.0, height / 2, 0.0]
+                + [0.0, 0.0, 1.0, 0.0],
+            ),
+            start,
+        )
+        for i in range(500):
+            stamp = start + i * 4_000_000
+            file.write(
+                "/joint_states",
+                "sensor_msgs/JointState",
+                messages.joint_state(stamp, self.NAMES, written),
+                stamp,
+            )
+        for i in range(20):
+            stamp = start + i * 100_000_000
+            file.write(
+                "/wrist/left/video",
+                "foxglove_msgs/CompressedVideo",
+                messages.compressed_video(
+                    stamp, "left_wrist_camera_optical", video, "h264"
+                ),
+                stamp,
+            )
+        phase = Phase("table", start, start + 2_000_000_000, 1, "left")
+        file.metadata(
+            "episode", {"uuid": "u", "calibration_phases": phases_json([phase])}
+        )
+        file.metadata("calibration", {"joint_offsets_rad": json.dumps(added or {})})
+        said: list[str] = []
+        recording = read(
+            file.finish(),
+            board,
+            arm_joints={"left": list(self.NAMES[:3]), "right": list(self.NAMES[3:])},
+            progress=said.append,
+        )
+        return recording, said
+
+    def test_the_views_carry_the_arms_own_readings(self) -> None:
+        added = {"left_s2_0": 0.02, "right_s1_0": -0.03}
+        for offsets in (added, None):
+            with tempfile.TemporaryDirectory() as tmp:
+                recording, said = self._recording(Path(tmp), offsets)
+            frames = recording.frames["left_wrist"]
+            self.assertEqual(len(frames), 1)
+            for name, raw in zip(self.NAMES, self.RAW, strict=True):
+                self.assertAlmostEqual(frames[0].joints[name], raw, places=9)
+            self.assertEqual(recording.removed_offsets, offsets or {})
+            self.assertEqual(
+                any("joint offsets" in line for line in said), offsets is not None
+            )
+
+    def test_added_offsets_reads_the_recorders_metadata(self) -> None:
+        from almond_axol.camera_calibration.recording import added_offsets
+
+        def meta(text: str) -> dict[str, dict[str, str]]:
+            return {"calibration": {"joint_offsets_rad": text}}
+
+        self.assertEqual(
+            added_offsets(meta('{"left_s2_0": 0.02, "right_e1_0": 0}')),
+            {"left_s2_0": 0.02},
+        )
+        for text in ("{}", "", "not json", "[1]", '{"left_s2_0": "x"}'):
+            self.assertEqual(added_offsets(meta(text)), {}, text)
+        self.assertEqual(added_offsets({}), {})

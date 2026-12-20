@@ -34,6 +34,7 @@ import { CanAdapterDialog } from "@/components/diagnostics/can-adapter-dialog"
 import { ControlHealth } from "@/components/diagnostics/control-health"
 import { HardwareOverview } from "@/components/diagnostics/hardware-overview"
 import { TuningWorkbench } from "@/components/diagnostics/tuning-workbench"
+import { IdleTeleopNotice } from "@/components/diagnostics/idle-teleop-notice"
 import {
   TelemetryChart,
   type ChartSeries,
@@ -46,6 +47,7 @@ import {
   autoConnectSignature,
   canDiscoveryAttemptSignature,
   canDiscoveryBlocksAutoConnect,
+  jellyDiscoveryBlocksAutoConnect,
   canServerEpoch,
   chooseDiagnosticsAutoConnectProfile,
   claimCanInventoryPollResponse,
@@ -195,7 +197,7 @@ const HARDWARE_DEFAULTS: Record<HardwareProfile, Record<"left" | "right", string
 const DIAGNOSTICS_TABS = [
   { key: "", label: "Live" },
   { key: "tests", label: "Tests and helpers" },
-  { key: "tuning", label: "Tuning" },
+  { key: "calibration", label: "Calibration" },
   { key: "history", label: "Run history" },
 ] as const
 
@@ -908,25 +910,19 @@ export default function Diagnostics() {
   ])
 
   // Bring up each detected Jelly device once per (device, interface, server
-  // epoch), like the control panel does: only from an idle page, only after
-  // CAN discovery has settled, and never for a device the operator
+  // epoch), like the control panel does: only from an idle page, only once
+  // discovery no longer holds that device, and never for a device the operator
   // disconnected by hand (the server refuses those, and this tab stops
   // asking). Absence is not latched — a replug gets a fresh attempt.
   useEffect(() => {
     if (!serverOk || !jelly || !jellySupported || !canDevices || !sessionInventoryReady) return
-    if (
-      canDiscoveryBlocksAutoConnect(canDiscovery) ||
-      activeRun ||
-      hardwareSessionBusy ||
-      launchBusy ||
-      !autoRobotPollStateKnown()
-    )
-      return
+    if (activeRun || hardwareSessionBusy || launchBusy || !autoRobotPollStateKnown()) return
     const serverEpoch = currentCanServerEpoch()
     for (const device of JELLY_DEVICES) {
       const presence = canDevices[device]
       const status = jelly[device]
       if (!presence?.present || presence.automaticConnectSuppressed) continue
+      if (jellyDiscoveryBlocksAutoConnect(canDiscovery, presence)) continue
       if (status.state !== "disconnected" && status.state !== "error") continue
       if (jellyBusy[device] || manualJellyOverrideRef.current.has(device)) continue
       const signature = `${device}:${presence.channel}:host-${serverEpoch}`
@@ -999,12 +995,17 @@ export default function Diagnostics() {
       ),
     [commands, robot?.profile]
   )
-  // The Diagnostics category splits into three dashboard sections: Tests and
-  // Helpers here, and the tuning workbench's tabs for "tuning". A host that
+  // The Diagnostics category splits into dashboard sections: Tests and
+  // Helpers on the Tests tab, and on the Calibration tab the "calibration"
+  // cards above the tuning workbench's tabs for "tuning". A host that
   // predates the section field sends none — everything then lands under
   // Tests, which matches the old single-section layout.
   const testCommands = useMemo(
     () => diagCommands.filter((c) => (c.section ?? "test") === "test"),
+    [diagCommands]
+  )
+  const calibrationCommands = useMemo(
+    () => diagCommands.filter((c) => c.section === "calibration"),
     [diagCommands]
   )
   // The safety board helper only makes sense on a Jelly that has one.
@@ -1260,6 +1261,8 @@ export default function Diagnostics() {
   const lastT = Math.max(motorLastT, timingLastT) || windowSec
   const view: ChartView = pinnedView ?? { t0: lastT - windowSec, t1: lastT }
 
+  // The Calibration tab was called Tuning; keep old links working.
+  if (tabKey === "tuning") return <Navigate to="/diagnostics/calibration" replace />
   if (tab === undefined) return <Navigate to="/diagnostics" replace />
 
   const storedHost = localStorage.getItem("axolServerHost") ?? ""
@@ -1286,6 +1289,9 @@ export default function Diagnostics() {
         }}
         notices={
           <>
+            {/* An idle Teleop (arm motors off) holds the robot: say so, and
+                offer to stop it, instead of leaving every launch disabled. */}
+            <IdleTeleopNotice enabled={serverOk && activeRun === null} />
             {serverOk && canDiscoveryNeedsRetry && hardwareNotice && (
               <div className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.05] p-3">
                 <p
@@ -1580,9 +1586,9 @@ export default function Diagnostics() {
         )}
 
         {/* Each Diagnostics command has exactly one home: Tests or Helpers
-            below, or a tab of the tuning workbench for the "tuning" section
-            (a tuning command without a tab, like the retired offline filter
-            test, stays CLI-only). */}
+            below, a Calibration card, or a tab of the tuning workbench for the
+            "tuning" section (a tuning command without a tab, like the retired
+            offline filter test, stays CLI-only). */}
 
         {/* Tests: pass/fail checks (ROM soak, lift cycle, camera cable). */}
         {tab === "tests" && testCommands.length === 0 && helperCommands.length === 0 && (
@@ -1628,11 +1634,30 @@ export default function Diagnostics() {
           </section>
         )}
 
+        {/* Calibration: Factory and camera calibration cards, above the
+            tuning workbench on the same tab. */}
+        {tab === "calibration" && calibrationCommands.length > 0 && (
+          <section className="flex flex-col gap-3">
+            <h2 className="font-heading text-base font-semibold">Calibration</h2>
+            <DiagnosticActions
+              commands={calibrationCommands}
+              activeCommand={activeRun?.command ?? null}
+              activeSince={activeRun?.session.startedAt ?? null}
+              busy={launchBusy}
+              disabled={!serverOk || busyElsewhere}
+              hiddenKeys={configHiddenKeys}
+              pickerJoints={joints}
+              onLaunch={launch}
+              onStop={stopActive}
+            />
+          </section>
+        )}
+
         {/* Tuning workbench: inline sine/step/motion/analysis launches with
             the resulting graphs, scorecards, and A/B compare in place. */}
         {/* Kept mounted on every tab so a run's charts and A/B picks survive a
             look at another page. */}
-        <div className={cn(tab !== "tuning" && "hidden")}>
+        <div className={cn(tab !== "calibration" && "hidden")}>
           <TuningWorkbench
             enabled={serverOk}
             commands={commands}

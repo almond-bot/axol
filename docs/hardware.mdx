@@ -36,7 +36,7 @@ Axol works with two grippers:
 - **Parallel**: the standard two-finger gripper.
 - **Parcel**: a gripper with hinged plates, used by [box mode](/guides/vr-interface#box-mode). It comes in two versions, v1 and v2, whose jaw motors turn opposite ways.
 
-Tell the software which gripper is fitted. Use the **Gripper** setting under **Axol settings → Robot** in the control panel, or pass `--axol.gripper` on the command line (see [`AxolConfig.gripper`](/api/robot)). The values are `parallel`, `parcel_v1` and `parcel_v2`. `parcel` is read as `parcel_v1`.
+Tell the software which gripper is fitted. Use the **Gripper** setting under **Axol settings → Robot** in the [control panel](/guides/control-panel#settings), or pass `--axol.gripper` on the command line (see [`AxolConfig.gripper`](/api/robot)). The values are `parallel`, `parcel_v1` and `parcel_v2`. `parcel` is read as `parcel_v1`.
 
 When the arms first enable after power-up, Axol measures each gripper's travel against its end stops. The jaws finish open. If the parcel jaws finish closed, select the other parcel version.
 
@@ -92,7 +92,7 @@ The **60 × 60 cm** footprint fits through standard doors. The frame is **powder
 
 Jelly Mobile is a **powered mobile base** for Axol. It has omni-wheels that drive in any direction, a **telescoping lift**, and a **2.4 kWh battery**, so Axol can work all day without a power cable. Its universal mounting plate also fits other robots, and its **600 × 600 mm** footprint fits through standard doors.
 
-During teleoperation you drive the base and the lift with the headset thumbsticks. Axol detects Jelly on its own when Jelly is connected. See [Jelly in the VR interface guide](/guides/vr-interface#jelly).
+During Teleop you drive the base and the lift with the headset thumbsticks, or from the control panel with the on-screen controls, the keyboard or a game controller. Axol detects Jelly when Jelly is connected. See [Jelly in the VR interface guide](/guides/vr-interface#jelly) and [Teleop in the control panel](/guides/control-panel#teleop).
 
 | | |
 |---|---|

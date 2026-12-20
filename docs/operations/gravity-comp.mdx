@@ -9,6 +9,7 @@ Gravity compensation holds both arms weightless so you can move them by hand. Th
 
 - Install Axol with the [one-command install](/installation) and power on the robot.
 - Bring up CAN and check the motors. The control panel does this when it connects. On the CLI, run [`axol can.setup`](/cli/can-setup) once, then check a motor with [`axol motor.info`](/cli/motor-info).
+- If Teleop is running with the arm motors off (see [Keep Teleop ready](/guides/control-panel#keep-teleop-ready)), **Start** in the control panel stops it first. Before you run the command from a terminal, press **Stop** on the running Teleop in the control panel.
 
 <Warning>
   The arms go limp as soon as gravity compensation starts. Be ready to support them so they don't drop.
@@ -25,6 +26,8 @@ Gravity compensation holds both arms weightless so you can move them by hand. Th
 
       <Step title="Select Gravity compensation and Start">
         Pick **Gravity compensation** from the operation selector and press **Start**. The arms go weightless. Press **Stop** to hold them stiff again.
+
+        You can also start it from a running Teleop. Press **Stop** with the arms away from rest and choose **Gravity comp**. The arms stay where they are, then go weightless.
 
         To record what you do by hand, fill in **Record** before you start. The recording is saved when you stop. Press **Build motion** in the diagnostics dashboard to turn it into a [reference motion](/cli/motion-build) you can replay.
       </Step>
@@ -61,7 +64,7 @@ Gravity compensation holds both arms weightless so you can move them by hand. Th
   <Card title="Config Parameters" icon="sliders" href="/operations/gravity-comp-config">
     Every setting for gravity comp, with its default.
   </Card>
-  <Card title="Teleoperation" icon="gamepad" href="/operations/teleop">
+  <Card title="Teleop" icon="gamepad" href="/operations/teleop">
     Drive the arms from a VR headset instead of by hand.
   </Card>
   <Card title="gravity-comp reference" icon="terminal" href="/cli/gravity-comp">

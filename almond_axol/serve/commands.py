@@ -99,6 +99,8 @@ class CommandDef:
         settings_like: str | None = None,
         module: str = "almond_axol",
         section: str | None = None,
+        alias_of: str | None = None,
+        hidden: bool = False,
         form_fields: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self.id = id
@@ -225,17 +227,22 @@ class CommandDef:
         # Dashboard grouping within the Diagnostics category — each command
         # renders in exactly one: "test" (pass/fail checks like the ROM
         # soak), "helper" (utility moves like the lift or the ROM cleanup),
-        # or "tuning" (the tuning workbench's suites). Meaningless outside
-        # that category; leave it None there.
+        # "calibration" (cards on the Calibration tab, like the cameras), or
+        # "tuning" (the tuning workbench's suites, on the same tab).
+        # Meaningless outside that category; leave it None there.
         self.section = section
-        # A draccus command whose form shows only these config keys, each as
-        # a top-level field with the given overrides (label, help, required).
-        # Every other field keeps its default, or comes from the shared
-        # settings the command reads itself, and can't be set from the panel.
-        # For a config too deep to show whole (calibration.cameras embeds the
-        # arms' and the solver's configs).
-        if form_fields is not None and kind != "draccus":
-            raise ValueError(f"{id}: form_fields applies to draccus commands only")
+        # Another command's id this one is an old name for: starting it starts
+        # that command (the runner maps the id and the args, see
+        # ``serve.runner``). ``hidden`` keeps it off the panel's tiles.
+        self.alias_of = alias_of
+        self.hidden = hidden
+        # A command whose form shows only these keys, each as a top-level
+        # field with the given overrides (label, help, required). Every other
+        # field keeps its default, or comes from the shared settings the
+        # command reads itself, and can't be set from the panel. For a config
+        # too deep to show whole (calibration.cameras embeds the arms' and the
+        # solver's configs), or an argparse command with expert-only options
+        # (tune.factory).
         self.form_fields: dict[str, dict[str, Any]] | None = (
             None
             if form_fields is None
@@ -358,14 +365,14 @@ def _waypoints_run() -> Callable[..., Any]:
     return _run
 
 
-def _jog() -> type:
-    from ..cli.jog import JogCmdConfig
+def _sensors() -> type:
+    from ..cli.sensors import SensorsCmdConfig
 
-    return JogCmdConfig
+    return SensorsCmdConfig
 
 
-def _jog_run() -> Callable[..., Any]:
-    from ..cli.jog import _run
+def _sensors_run() -> Callable[..., Any]:
+    from ..cli.sensors import _run
 
     return _run
 
@@ -450,11 +457,11 @@ COMMANDS: dict[str, CommandDef] = {
     "teleop": CommandDef(
         "teleop",
         "teleop",
-        "Teleoperation",
-        "Drive Axol from a VR headset, along with Jelly's wheels and lift when Jelly "
-        "is attached. Turn on sim to preview in the browser without hardware. "
-        "With Mantis, the triggers open and close the grippers, and nothing is "
-        "tracked.",
+        "Teleop",
+        "Drive Axol from the control panel, the agent page or a VR headset, along with Jelly's "
+        "wheels and lift when Jelly is attached. Turn on sim to try it in the "
+        "browser without hardware. With Mantis, the triggers open and close the "
+        "grippers, and nothing is tracked.",
         "Operate",
         "draccus",
         _teleop,
@@ -512,29 +519,44 @@ COMMANDS: dict[str, CommandDef] = {
             "speed_scale": {"widget": "slider", "min": 0.1, "max": 1.0, "step": 0.05}
         },
     ),
+    # Jog's old id: Teleop drives from its page now. Starting ``jog`` starts
+    # ``teleop`` with the same args, so saved commands and older panels work.
     "jog": CommandDef(
         "jog",
         "jog",
-        "Jog",
-        "Move a gripper to a pose you drag in 3D, raise or lower the lift, and "
-        "drive Jelly, all from the Jog page. Turn on sim to jog a simulated Axol.",
+        "Teleop",
+        "Drive Axol from the control panel, the agent page or a VR headset.",
         "Operate",
         "draccus",
-        _jog,
+        _teleop,
         sim_capable=True,
-        entrypoint=_jog_run,
-        sim_flag="sim",
-        # The Jog page shows the cameras' live video, streamed like teleop's
-        # (from the camera settings' stream branch).
+        entrypoint=_teleop_run,
+        execution="async",
         camera_mode="teleop",
         streams_video=True,
-        # Arm gains and channels are the robot's shared settings, the same
-        # ones gravity compensation and waypoints use.
-        settings_like="gravity-comp",
-        # The Robot tab's "Axol arms" switch (settings ``robot.arms``), as for
-        # teleop: off jogs just Jelly, with no Axol connection needed.
+        sim_flag="sim",
+        settings_like="teleop",
         arms_flag="arms",
+        uses_headset=True,
         per_run_fields=("sim",),
+        alias_of="teleop",
+        hidden=True,
+    ),
+    "sensors": CommandDef(
+        "sensors",
+        "sensors",
+        "Sensors",
+        "Stream the cameras to the Sensors page, next to the lidar and the "
+        "live map. Nothing moves.",
+        "Operate",
+        "draccus",
+        _sensors,
+        entrypoint=_sensors_run,
+        # Opens only the cameras: the motors' idle telemetry keeps streaming
+        # and no motor-fault gate applies.
+        uses_can_bus=False,
+        camera_mode="teleop",
+        streams_video=True,
     ),
     "collect-data": CommandDef(
         "collect-data",
@@ -782,17 +804,33 @@ COMMANDS: dict[str, CommandDef] = {
     "tune.factory": CommandDef(
         "tune.factory",
         "tune.factory",
-        "Factory calibration (all joints)",
-        "Measure friction and gravity for all 14 joints of both arms, starting at the "
-        "wrists. Takes about 1.5 hours. The result is saved to this robot's "
-        "calibration, and uploaded to the cloud when an upload key is set.",
+        "Factory calibration",
+        "Measure friction and gravity for all 14 joints, on both arms at the same "
+        "time, starting at the wrists. Takes about 50 minutes. Run it before Joint "
+        "Tracker calibration. On "
+        "Axol on Jelly, Jelly's wheels are held in place. The result is saved to "
+        "this robot's calibration, and uploaded to the cloud when an upload key is "
+        "set.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..cli.tune.factory"),
         requires_hardware=True,
         drives_motors=True,
         hardware_profiles=("axol",),
-        section="tuning",
+        section="calibration",
+        form_fields={
+            "arms": {"label": "Arms"},
+            "velocities": {
+                "label": "Velocities (°/s)",
+                "help": "Fewer velocities make the run faster and the friction "
+                "fit coarser. Leave empty for 1 2 3 5 8 15 30.",
+            },
+            "hub_serial": {
+                "label": "Hub serial",
+                "help": "Robot ID for the cloud upload. Leave empty to use the "
+                "attached hub's serial.",
+            },
+        },
     ),
     "calibration.pull": CommandDef(
         "calibration.pull",
@@ -902,7 +940,7 @@ COMMANDS: dict[str, CommandDef] = {
         requires_cameras=True,
         uses_cameras=True,
         hardware_profiles=("axol",),
-        section="test",
+        section="calibration",
         field_suggestions={"resume": _calibration_resume_suggestions},
         form_fields={
             # Shown only when there is a stopped run to continue.
@@ -950,6 +988,11 @@ COMMANDS: dict[str, CommandDef] = {
                 "help": "One marker's side, measured on the board.",
                 "showWhen": _OTHER_BOARD,
             },
+            "wall": {
+                "label": "Wall step",
+                "help": "Adds a step with the board taped flat on a wall or shelf "
+                "front, for arms that work reaching forward.",
+            },
             # Form-only: shows the limits below. The command never sees it.
             "pass_limits": {
                 "formOnly": True,
@@ -988,6 +1031,12 @@ COMMANDS: dict[str, CommandDef] = {
                 "label": "Joint offset (degrees)",
                 "help": "The largest zero offset allowed on any arm joint. More "
                 "than this means the joint needs zeroing again.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.max_arm_mount_deg": {
+                "label": "Arm mount turn (degrees)",
+                "help": "How far each arm may sit turned on the shoulder bar. More "
+                "than this means a loose or bent arm mount.",
                 "showWhen": _CUSTOM_LIMITS,
             },
             "checks.median_px": {
@@ -1264,11 +1313,11 @@ def get_schema(command_id: str) -> Schema:
         loaded = cmd.load()
         if cmd.kind == "draccus":
             schema = build_schema(loaded)
-            if cmd.form_fields is not None:
-                schema = restrict_schema(schema, cmd.form_fields)
-            _schema_cache[command_id] = schema
         else:
-            _schema_cache[command_id] = build_argparse_schema(loaded)
+            schema = build_argparse_schema(loaded)
+        if cmd.form_fields is not None:
+            schema = restrict_schema(schema, cmd.form_fields)
+        _schema_cache[command_id] = schema
     return _schema_cache[command_id]
 
 
@@ -1373,6 +1422,8 @@ def command_specs() -> list[dict[str, Any]]:
             "usesHeadset": cmd.uses_headset,
             "streamsVideo": cmd.streams_video,
             "section": cmd.section,
+            "aliasOf": cmd.alias_of,
+            "hidden": cmd.hidden,
         }
         try:
             schema = get_schema(cmd.id)

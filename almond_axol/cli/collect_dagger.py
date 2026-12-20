@@ -97,7 +97,11 @@ from lerobot.teleoperators.config import TeleoperatorConfig
 from .. import progress
 from ..constants import PARK_TIMEOUT_S, PARK_ZERO_TIMEOUT_S
 from ..lerobot.camera.configuration_zed import ZED_RESOLUTION_DIMS, ZedCameraConfig
-from ..lerobot.robot.config_axol import AxolRobotConfig, require_matching_ik_backend
+from ..lerobot.robot.config_axol import (
+    AxolRobotConfig,
+    require_bundled_ik_model,
+    require_matching_ik_backend,
+)
 from ..lerobot.rollout import (
     IKResetController,
     PolicyActionLimiter,
@@ -1287,6 +1291,7 @@ def _run(
         require_matching_ik_backend(
             cfg.robot_config, cfg.teleop_config.kinematics_config.backend
         )
+        require_bundled_ik_model(cfg.teleop_config.kinematics_config)
 
     # Resolve and validate the destination before camera enumeration, workers,
     # the relay, or the robot can start. LeRobotDataset.resume keeps the existing

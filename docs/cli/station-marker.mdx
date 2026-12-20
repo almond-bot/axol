@@ -1,0 +1,19 @@
+---
+title: "station.marker"
+description: "Make a page of printed markers that help the agent find a fixture again."
+---
+
+Makes a page of markers to print and stick on a fixture. The [agent](/guides/agent#taught-stations) uses them to find the fixture again after the robot moved.
+
+```bash
+axol station.marker
+axol station.marker 7 8 --size 40 --out jig.pdf
+```
+
+Print the page at 100% on matte paper. Check that the line at the bottom is 100 mm long. Stick each marker flat on the fixture, within 10 cm of the places the robot works at.
+
+| Argument | Default | What it does |
+|---|---|---|
+| `NUMBERS` | `0 1 2 3` | Which markers to print, from 0 to 49. Use each number once in a room. |
+| `--size MM` | `30` | Width of the black square, from 15 to 120 mm. |
+| `--out FILE` | `markers.pdf` | The file to write, `.pdf` or `.png`. |

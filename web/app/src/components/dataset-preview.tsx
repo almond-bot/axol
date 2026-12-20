@@ -14,6 +14,7 @@ import {
   type DatasetEpisodes,
   type DatasetInfo,
   type GripperType,
+  type JellyDesign,
 } from "@/lib/supervisor"
 import { EpisodeRobotData } from "@/components/episode-robot-data"
 import { Badge } from "@/components/ui/badge"
@@ -97,7 +98,7 @@ export function DatasetPreview({
   connected: boolean
   /** Show each episode's robot data (charts and a 3D replay on this robot
    *  model) under its videos. Off on the operation screen while recording. */
-  robot?: { model?: AxolModel; gripper?: GripperType } | null
+  robot?: { model?: AxolModel; gripper?: GripperType; jelly?: JellyDesign } | null
   /** The body of the Datasets page: always open, with no card header. */
   embedded?: boolean
   /** The running operation's dataset, if it records one. */
@@ -382,7 +383,7 @@ function EpisodePlayer({
   datasetFps: number
   previewFps: number
   onPreviewFps: (fps: number) => void
-  robot: { model?: AxolModel; gripper?: GripperType } | null
+  robot: { model?: AxolModel; gripper?: GripperType; jelly?: JellyDesign } | null
   /** Where the robot data goes (below the list and player). */
   robotSlot: HTMLElement | null
 }) {
@@ -533,6 +534,7 @@ function EpisodePlayer({
         onSeek={seek}
         robotModel={robot.model}
         gripper={robot.gripper}
+        jelly={robot.jelly}
       />,
       robotSlot
     )

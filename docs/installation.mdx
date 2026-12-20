@@ -43,9 +43,11 @@ The command:
 - Installs [`uv`](https://docs.astral.sh/uv/) if it is missing.
 - Installs the latest release of the `axol` command line, with Python 3.13 included.
 - Installs the camera streaming software, `adb` for the [Quest-over-USB](/guides/quest-over-usb) link, and Lighthouse tracking for [Mantis](/mantis/tracking) (see [`axol provision`](/cli/provision)). Steps that need the ZED SDK are skipped when it is not installed.
-- On a **ZED Box** (Duo or Mini), upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
+- Upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)), then an outdated ZED SDK (see [`zed.sdk`](/cli/zed-sdk)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
 - On a Jetson, tunes the system for real-time robot control (see [`jetson.setup`](/cli/jetson-setup)). The tuning is applied again at every boot.
 - Starts the control panel as a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). You can open it at `https://<host-ip>:8001`.
+
+The service starts no operation by itself. To keep Teleop running with the arm motors off at all times, see [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
 
 If an optional step fails, such as Lighthouse tracking, the install finishes with a warning that names it. Axol works without it. Fix the problem and run the install command again to add it. If a required step fails, the install stops with an error. The control panel then shows the failed step, and you can press **Update** to install a fixed release.
 
@@ -65,7 +67,7 @@ The service runs as root, but everything it writes in that folder stays readable
 
 Axol updates to each new [release on GitHub](https://github.com/almond-bot/axol/releases). When a new release is out, the control panel shows a banner with your version and the latest one.
 
-- Press **Update** to install it. Axol installs the new release and restarts once no operation is running.
+- Press **Update** to install it. Axol installs the new release and restarts. **Update** waits until no operation runs. This includes a Teleop the robot [keeps ready](/guides/control-panel#keep-teleop-ready): press **Stop** on **Teleop** first. It starts again after the restart.
 - Axol never updates until you press **Update**.
 - Running the install command again also updates to the latest release.
 - If the Host Computer has no internet access, install each release from its offline bundle. See [Offline updates](/offline-updates).
@@ -74,7 +76,7 @@ To see the service logs or restart the service, run:
 
 ```bash
 journalctl -u axol -f        # follow the service logs
-systemctl restart axol       # restart manually
+sudo systemctl restart axol  # restart the service
 ```
 
 ## First connection
@@ -85,15 +87,17 @@ systemctl restart axol       # restart manually
 
 You can also open `https://<host-ip>:8001` on the Host Computer's network. It serves the same control panel from the Host Computer, so it works without internet access.
 
-On the first connection, the control panel sets up the connection to Axol's arms for you (see [`can.setup`](/cli/can-setup)). See the [Web Control Panel guide](/guides/control-panel) for the rest of the steps.
+On the first connection, the control panel sets up the connection to Axol's arms for you (see [`can.setup`](/cli/can-setup)). See the [control panel guide](/guides/control-panel) for the rest of the steps.
+
+On Axol on Jelly v2, you can also open the agent page at `https://<host-ip>:8001/agent/`, or at [agent.almond.bot](https://agent.almond.bot). See [Agent page](/guides/agent-page).
 
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Teleoperation" icon="gamepad" href="/operations/teleop">
+  <Card title="Teleop" icon="gamepad" href="/operations/teleop">
     Drive the robot from a VR headset.
   </Card>
-  <Card title="Web Control Panel" icon="display" href="/guides/control-panel">
+  <Card title="Control panel" icon="display" href="/guides/control-panel">
     Run every operation from a browser.
   </Card>
 </CardGroup>

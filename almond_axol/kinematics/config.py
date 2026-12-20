@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from ..constants import normalize_jelly_design, normalize_wrist_camera
+
 # IK backends: "jax" (Pyroki, the default) and "mink" (MuJoCo velocity QP).
 KINEMATICS_BACKENDS = ("jax", "mink")
 
@@ -193,6 +195,25 @@ class KinematicsConfig:
             arms are kept clear of the body with; the classic Axol ignores
             it. ``None`` (the default) reads ``axol.gripper`` from the shared
             settings.
+        jelly_design: The Jelly the mobile Axol rides on: ``"v1"`` or
+            ``"v2"`` (``JellyConfig.design``, which teleop passes on).
+            Jelly v2 has its own URDFs. The other versions ignore it.
+            ``None`` (the default) reads ``jelly.design`` from the shared
+            settings.
+        wrist_camera: The camera on each parallel gripper: ``"zed_x_one_s"``
+            or ``"zed_x_nano"`` (``AxolConfig.wrist_camera``, which teleop
+            passes on). Each has its own URDF (the mount IK keeps clear).
+            ``None`` (the default) reads ``axol.wrist_camera`` from the
+            shared settings.
+        use_calibration: Use this robot's camera calibration in Teleop: the
+            fitted camera mounts and arm joint offsets replace the model's
+            (see :mod:`almond_axol.kinematics.calibrated`). ``True`` (the
+            default) uses a valid calibration when there is one.
+        model_urdf: The URDF to solve with in place of the bundled one for
+            this version. Teleop sets it at start to the robot's calibrated
+            model (:func:`almond_axol.kinematics.calibrated.start_session`)
+            and every part of the session loads that file. ``None`` (the
+            default) is the bundled model.
     """
 
     pos_weight: float = 50.0
@@ -219,7 +240,11 @@ class KinematicsConfig:
     robot_model: str | None = None
     mount: str | None = None
     gripper: str | None = None
+    jelly_design: str | None = None
+    wrist_camera: str | None = None
     backend: str = "jax"
+    use_calibration: bool = True
+    model_urdf: str | None = None
 
     def __post_init__(self) -> None:
         # Validate here, not in the IK subprocess, so a typo fails the CLI
@@ -229,6 +254,10 @@ class KinematicsConfig:
                 f"kinematics backend must be one of {KINEMATICS_BACKENDS}, "
                 f"got {self.backend!r}"
             )
+        if self.jelly_design is not None:
+            self.jelly_design = normalize_jelly_design(self.jelly_design)
+        if self.wrist_camera is not None:
+            self.wrist_camera = normalize_wrist_camera(self.wrist_camera)
 
 
 # Solver values the Mantis profile forces (see

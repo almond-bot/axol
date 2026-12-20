@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import json
 import logging
 import math
 import os
@@ -16,7 +18,7 @@ import secrets
 import socket
 import subprocess
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -24,8 +26,14 @@ from typing import Any, Literal
 import numpy as np
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
@@ -65,11 +73,34 @@ from .commands import (
     safety_flags,
 )
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
+from .lidar_link import DEFAULT_POINTS, LidarHub, MapInUseError, lidar_configured
 from .manager import Session, SessionManager
-from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
+from .ready import (
+    MSG_UNEXPECTED,
+    TELEOP_ARGS,
+    ReadyHooks,
+    ReadyKeeper,
+    TeleopPhase,
+    streaming_camera_spec,
+)
+from .robot_link import (
+    STATE_CONNECTED,
+    STATE_DISCONNECTED,
+    STATE_ERROR,
+    RobotLink,
+    scoped_motor_faults,
+)
 from .runner import OperationRunner, prove_motors_torque_free
 from .safety_link import SafetyLink
+from .scene_link import SceneHub
 from .settings import SettingsStore, advanced_schema, settings_schema
+from .sockets import (
+    _stream_until_disconnect,
+    clear_process_hubs,
+    lidar_socket,
+    scene_socket,
+    set_process_hubs,
+)
 from .telemetry import DiagnosticsRunStore, TelemetryHub
 from .update import SelfUpdater
 
@@ -81,6 +112,14 @@ _HOST_POWER_DELAY_S = 0.5
 # Least time (s) between automatic re-checks of a hardware-cleanup lockout,
 # run while the control panel polls /api/op/status.
 _LOCKOUT_RECHECK_S = 3.0
+# How long the keep-ready supervisor waits for a just-connected link's first
+# complete motor survey (the start gate refuses an older one).
+_KEEP_READY_SURVEY_WAIT_S = 5.0
+_KEEP_READY_SILENT = "Axol isn't answering. Turn on its power."
+_KEEP_READY_SOME_SILENT = "Some of Axol's motors aren't answering. Check their power."
+_KEEP_READY_NO_LINK = "Axol could not connect. Check its power and its USB cable."
+# How long the keeper waits after stopping its idle Teleop for something else.
+_FREE_ROBOT_HOLD_S = 15.0
 
 
 class RunRequest(BaseModel):
@@ -123,18 +162,82 @@ class OpStartRequest(BaseModel):
     config (serials, capture/record resolution, per-camera stream/record enable,
     per-eye selection). Whether a slot is stereo is auto-detected from its
     serial, not passed in. The legacy ``"resolution"`` key is still accepted as
-    the streaming resolution.
+    the streaming resolution. Teleop started without ``cameras`` runs with
+    the saved spec, at the default streaming resolution where the saved one
+    is off; a camera opted out of streaming stays out.
+
+    ``prepare`` asks the server to get the hardware ready first: identify the
+    CAN hardware, connect Axol and wait for its motor survey, and connect
+    Jelly. A step that fails answers 409 with the reason and starts nothing.
+    It is ignored for a sim or Mantis run.
+
+    A Teleop Start while Teleop runs on Axol: one that asks for the same run
+    is answered with it (turning its motors on when it asks for them on and
+    they are off). One that asks for another run stops the running Teleop
+    if its motors are off and starts what was asked; with them on it is
+    refused.
     """
 
     op: str
     args: dict[str, Any] = {}
     cameras: dict[str, Any] | None = None
+    prepare: bool = False
+
+
+class JogPoseRequest(BaseModel):
+    position: list[float]
+    quaternion: list[float]
 
 
 class JogPlanRequest(BaseModel):
+    """One arm's target (``arm``, ``position``, ``quaternion``), or a target
+    per arm in ``targets`` to move both together. ``avoidScene`` keeps the
+    arms clear of the 3D scene while it runs."""
+
+    arm: Literal["left", "right"] | None = None
+    position: list[float] | None = None
+    quaternion: list[float] | None = None
+    targets: dict[Literal["left", "right"], JogPoseRequest] | None = None
+    avoidScene: bool = True
+    # An opening (0 closed to 1 open) per gripper to move to during the move.
+    grips: dict[Literal["left", "right"], float] | None = None
+    # When one arm can't reach its target, plan a lift and base move first.
+    reach: bool = False
+
+
+class JogGripRequest(BaseModel):
     arm: Literal["left", "right"]
-    position: list[float]
-    quaternion: list[float]
+    opening: float
+
+
+class AgentKeyRequest(BaseModel):
+    key: str
+    # Whose key it is ("anthropic" or "openai"); None: told from the key.
+    provider: str | None = None
+
+
+class AgentSettingsRequest(BaseModel):
+    model: str | None = None
+    effort: str | None = None
+
+
+class AgentNoteRequest(BaseModel):
+    topic: str
+    text: str
+
+
+class AgentScriptApproveRequest(BaseModel):
+    # The contents the operator read (sha256); approval fails if it changed.
+    sha: str | None = None
+
+
+class AgentScriptRunRequest(BaseModel):
+    inputs: dict[str, Any] | None = None
+
+
+class JogRestRequest(BaseModel):
+    # Go around the 3D scene (the Avoid scene switch).
+    avoidScene: bool = True
 
 
 class JogExecuteRequest(BaseModel):
@@ -202,11 +305,13 @@ class SettingsUpdateRequest(BaseModel):
 class UpdateStartRequest(BaseModel):
     """Which update to apply.
 
-    ``channel`` switches the install to the latest release or to the main
-    branch; omitted, the update stays on the installed channel.
+    ``channel`` switches the install to the latest release, the main branch
+    or (``"branch"`` with ``branch``) another branch; omitted, the update
+    stays on the installed channel.
     """
 
-    channel: Literal["release", "main"] | None = None
+    channel: Literal["release", "main", "branch"] | None = None
+    branch: str | None = Field(default=None, max_length=200)
     # Install the uploaded offline bundle (Install from file) instead.
     bundle: bool = False
 
@@ -234,6 +339,12 @@ class OpStopRequest(BaseModel):
     """
 
     arms: Literal["ask", "rest", "hold"] | None = None
+
+
+class MotorsRequest(BaseModel):
+    """Turn the arm motors of the running Teleop on or off."""
+
+    on: bool
 
 
 class EpisodeRequest(BaseModel):
@@ -292,6 +403,9 @@ class SessionInputRequest(BaseModel):
 # Ports the launched commands expose on the serve host.
 _VIEWER_PORT = 8002  # viser sim 3D viewer
 _VR_PORT = ports.VR_PORT  # VR teleop WebSocket server (shared with the adb tunnel)
+# What this host supports, for a newer web bundle talking to an older host:
+# the merged Teleop page and the fused 3D scene (``/api/scene/ws``).
+FEATURES = ("teleop-page", "scene")
 
 
 def _lan_ip() -> str:
@@ -949,49 +1063,33 @@ def _usb_status_dict(status: adb.AdbStatus) -> dict[str, Any]:
     }
 
 
-async def _wait_for_disconnect(ws: WebSocket) -> None:
-    """Return once the client's close frame arrives."""
+def _calibration_status() -> dict[str, Any]:
+    """The camera calibration's status for the page; never raises."""
     try:
-        while (await ws.receive())["type"] != "websocket.disconnect":
-            pass
-    except (WebSocketDisconnect, RuntimeError):
-        # Starlette reports the close as a disconnect message on a live socket,
-        # but raises once the connection has already gone: WebSocketDisconnect
-        # from its own helpers, RuntimeError from receiving on a socket whose
-        # disconnect it has already delivered. Every case means the same thing.
-        pass
+        from ..kinematics.calibrated import status
+
+        return status()
+    except Exception:  # noqa: BLE001 - a status must not fail the page
+        _logger.exception("calibration: the status can't be read")
+        return {
+            "in_use": False,
+            "session": False,
+            "message": "Not in use by Teleop: the calibration status can't be read.",
+            "reason": "error",
+            "problems": [],
+        }
 
 
-async def _stream_until_disconnect(
-    ws: WebSocket, queue: asyncio.Queue[Any]
-) -> AsyncIterator[Any]:
-    """Yield queued messages until the client disconnects.
+def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> FastAPI:
+    """Build the ``axol serve`` application.
 
-    The streaming endpoints only send, so nothing else reads the socket. Without
-    this race the close frame -- including the one uvicorn sends while draining
-    on SIGTERM -- is never observed, and an idle stream holds its handler task
-    (and the server shutdown) open indefinitely.
+    ``keep_ready`` turns on the supervisor that keeps Axol and Jelly
+    connected with no browser open (see :mod:`.ready`). It never starts an
+    operation or enables a motor: that is an operator's Start. It is off
+    unless the caller asks for it, so an embedded or hand-run server never
+    opens the robot's buses by itself; ``axol serve`` turns it on for the
+    installed service.
     """
-    disconnect = asyncio.ensure_future(_wait_for_disconnect(ws))
-    try:
-        while True:
-            pending = asyncio.ensure_future(queue.get())
-            done, _ = await asyncio.wait(
-                (pending, disconnect), return_when=asyncio.FIRST_COMPLETED
-            )
-            # Check the disconnect first: both can finish in the same wait, and
-            # once ``receive()`` has consumed the close frame uvicorn rejects any
-            # further send with a RuntimeError (not a WebSocketDisconnect), so a
-            # message that raced the close is dropped rather than yielded.
-            if disconnect in done:
-                pending.cancel()
-                return
-            yield pending.result()
-    finally:
-        disconnect.cancel()
-
-
-def create_app(static_dir: Path | None = None) -> FastAPI:
     # ``create_app`` is the public embedding surface as well as the factory
     # used by ``axol serve``. Mark a root embedding before constructing any
     # API-owned state so it cannot silently bypass the hosted path gates.
@@ -1013,6 +1111,12 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     manager = SessionManager()
     hub = TelemetryHub()
+    lidar_hub = LidarHub()
+    # The fused 3D scene, on demand; shares the lidar's map pose (see
+    # .scene_link). An operation run in-process mounts both on the VR port
+    # through the process hubs (see .sockets).
+    scene_hub = SceneHub(lidar=lidar_hub)
+    set_process_hubs(lidar_hub, scene_hub)
     settings = SettingsStore()
     # The link opens the interfaces configured in the shared settings (the
     # Axol hub's persistent names unless the operator picked others).
@@ -1070,6 +1174,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     can_discovery = _CanDiscoveryCache()
     can_discovery_launch = asyncio.Lock()
     can_discovery_task: asyncio.Task[None] | None = None
+    # Whether the current (or last launched) discovery pass may probe, reset
+    # or rename Jelly's wheel/chest buses. A retry of a silent arm hub with
+    # the Jelly adapters already pinned leaves them alone, so Jelly stays
+    # connected through it (see _jelly_discovery_blocked).
+    can_discovery_touches_jelly = True
 
     def _diagnostic_session_active() -> bool:
         return bool(diagnostic_cleanup_pending or camera_cleanup_pending) or any(
@@ -1133,6 +1242,28 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             can_discovery.validated_identity = tuple(attached.validation_identity)
         can_discovery.observe(attached, running=running)
 
+    def _jelly_discovery_blocked(attached: Any | None) -> bool:
+        """Whether CAN discovery must hold Jelly's wheel/lift links closed.
+
+        Discovery blocks managed interfaces because it may probe, reset or
+        rename them. A pinned wheel/chest adapter is only at stake while a
+        pass that touches it is running, while a fresh hardware epoch waits
+        for its first full pass, after a failed pass, or while a single-
+        channel adapter is itself unresolved. A dual hub whose motors stay
+        silent (Axol unpowered, E-Stop) never holds Jelly back: its retries
+        leave the pinned Jelly buses alone.
+        """
+        status = can_discovery.status
+        if status == "running":
+            return can_discovery_touches_jelly
+        if status in {"needed", "error"}:
+            return True
+        if status == "unidentified":
+            return attached is None or bool(
+                getattr(attached, "jelly_bus_unresolved", True)
+            )
+        return False
+
     async def _can_inventory(*, observe_discovery: bool = True) -> dict[str, Any]:
         """Build one authoritative interface/profile/discovery snapshot."""
         interfaces, attached = await asyncio.gather(
@@ -1168,11 +1299,15 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             == ("mantis", mantis_channels[0], mantis_channels[1])
         )
         devices: dict[str, Any] = {}
+        jelly_blocked = _jelly_discovery_blocked(attached)
         for device in JELLY_DEVICES:
             presence = device_presence(device)
             presence["automaticConnectSuppressed"] = (
                 manually_disconnected_jelly.get(device) == presence["channel"]
             )
+            # The panel's automatic Jelly connect waits on this, not on the
+            # overall discovery status, which a silent arm hub keeps failed.
+            presence["discoveryBlocked"] = jelly_blocked
             devices[device] = presence
         return {
             "serverInstanceId": server_instance_id,
@@ -1187,8 +1322,31 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             "discovery": can_discovery.payload(),
         }
 
-    async def _run_can_discovery(initial_state: Any) -> None:
-        """Own the launch reservation until disconnect, setup, and rescan finish."""
+    async def _run_can_discovery(initial_state: Any, *, hub_only: bool = False) -> None:
+        """Own the launch reservation until disconnect, setup, and rescan finish.
+
+        ``hub_only`` retries a silent dual hub without touching the pinned
+        Jelly buses: the Jelly links and the safety board stay open unless
+        the pass ends up rewriting the robot profile, whose bring-up cycles
+        those buses (setup then releases them first).
+        """
+        jelly_released = False
+
+        def release_jelly() -> None:
+            # Close the Jelly links and pause the safety board, which rides
+            # the lift bus; it reopens on its own once discovery has finished
+            # renaming the interfaces. A pause that fails partway has already
+            # set the flag, so the caller resumes it either way.
+            nonlocal jelly_released, can_discovery_touches_jelly
+            can_discovery_touches_jelly = True
+            jelly_state = jelly.disconnect_all()
+            if any(
+                entry.get("state") != "disconnected" for entry in jelly_state.values()
+            ):
+                raise RuntimeError("Jelly link did not prove it released CAN")
+            jelly_released = True
+            safety.pause()
+
         try:
             disconnected = await asyncio.to_thread(robot.disconnect)
             confirmed = await asyncio.to_thread(robot.status)
@@ -1199,24 +1357,27 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 or confirmed.get("connected") is not False
             ):
                 raise RuntimeError("robot link did not prove it released CAN")
-            # Discovery probes and may rename the wheel/chest interfaces too,
-            # so the Jelly links must not hold them open either.
-            jelly_state = await asyncio.to_thread(jelly.disconnect_all)
-            if any(
-                entry.get("state") != "disconnected" for entry in jelly_state.values()
-            ):
-                raise RuntimeError("Jelly link did not prove it released CAN")
 
             from ..cli.can.setup import setup_detected_hubs
 
-            # The safety board rides the lift bus; it reopens on its own once
-            # discovery has finished renaming the interfaces. A pause that
-            # fails partway has already set the flag, so resume either way.
             try:
-                await asyncio.to_thread(safety.pause)
-                result = await asyncio.to_thread(setup_detected_hubs)
+                if hub_only:
+                    result = await asyncio.to_thread(
+                        functools.partial(
+                            setup_detected_hubs,
+                            probe_pinned_single=False,
+                            before_single_bus_reset=release_jelly,
+                        )
+                    )
+                else:
+                    # Discovery probes and may rename the wheel/chest
+                    # interfaces too, so the Jelly links must not hold them
+                    # open either.
+                    await asyncio.to_thread(release_jelly)
+                    result = await asyncio.to_thread(setup_detected_hubs)
             finally:
-                safety.resume()
+                if jelly_released:
+                    safety.resume()
             refreshed = await asyncio.to_thread(_attached_hub_state)
             can_discovery.finish(
                 refreshed,
@@ -1245,7 +1406,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         *, force: bool = False
     ) -> asyncio.Task[None] | JSONResponse:
         """Start one cancellation-safe discovery task or join the current one."""
-        nonlocal can_discovery_task
+        nonlocal can_discovery_task, can_discovery_touches_jelly
         async with can_discovery_launch:
             if _discovery_running():
                 assert can_discovery_task is not None
@@ -1270,6 +1431,15 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 session_launch_reservation.release()
                 raise
             can_discovery.observe(initial_state)
+            # A forced retry of a pass that left only a dual hub unresolved
+            # (its motors silent) leaves the pinned Jelly buses alone. A fresh
+            # hardware epoch ("needed") and a failed pass always get the full
+            # pass, which re-probes those buses too.
+            hub_only = (
+                force
+                and can_discovery.status in {"partial", "unidentified"}
+                and not getattr(initial_state, "jelly_bus_unresolved", True)
+            )
             if force and can_discovery.status in {
                 "partial",
                 "unidentified",
@@ -1308,9 +1478,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 session_launch_reservation.release()
                 inventory = await _can_inventory()
                 return JSONResponse(inventory)
+            can_discovery_touches_jelly = not hub_only
             can_discovery.observe(initial_state, running=True)
             can_discovery_task = asyncio.create_task(
-                _run_can_discovery(initial_state),
+                _run_can_discovery(initial_state, hub_only=hub_only),
                 name="can-hardware-discovery",
             )
             return can_discovery_task
@@ -1345,7 +1516,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             if channel is not None
         )
 
-    async def _discover_before_manual_connect() -> None:
+    async def _discover_before_manual_connect(*, jelly_device: bool = False) -> None:
         """Run the CAN discovery a manual Connect would otherwise be refused on.
 
         A root serve revalidates every configured hub once per process, so
@@ -1355,14 +1526,19 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         nothing USB-visible -- so the operator's Connect is the retry: launch
         (or join) a forced pass and let the connect's own checks judge the
         result. Busy and rate-limit refusals fall through to those checks too.
+        A Jelly Connect (``jelly_device``) skips the pass when only a silent
+        dual hub is unresolved: probing the arms again cannot help the base.
         """
         if os.geteuid() != 0:
             return
+        attached = None
         if not _discovery_running():
             async with session_launch_reservation:
                 attached = await asyncio.to_thread(_attached_hub_state)
                 _observe_can_state(attached, running=_discovery_running())
         if can_discovery.status not in _CAN_DISCOVERY_BLOCKING:
+            return
+        if jelly_device and not _jelly_discovery_blocked(attached):
             return
         task = await _launch_or_join_can_discovery(force=True)
         if not isinstance(task, JSONResponse):
@@ -1462,6 +1638,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             # differs between releases.
             "commit": updater.commit,
             "releaseInstall": updater.release_install,
+            "features": list(FEATURES),
         }
 
     @app.get("/api/update/status")
@@ -1476,14 +1653,29 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         status["bundle"] = bundles.status()
         return status
 
+    @app.get("/api/update/branches")
+    async def update_branches(refresh: bool = False) -> JSONResponse:
+        """Branches the software can be switched to, ``main`` first."""
+        if not updater.enabled:
+            return JSONResponse({"error": "not a release install"}, status_code=409)
+        names = await updater.branches(force=refresh)
+        if names is None:
+            return JSONResponse(
+                {"error": "Could not list branches. Check the robot's internet."},
+                status_code=502,
+            )
+        return JSONResponse({"branches": names})
+
     @app.post("/api/update/start")
     async def update_start(req: UpdateStartRequest | None = None) -> JSONResponse:
         """Apply a user-initiated upgrade; the server restarts onto new code.
 
         An empty body updates within the installed channel; ``channel``
-        switches between the latest release and main; ``bundle`` installs the
-        uploaded offline bundle.
+        (with ``branch`` for the branch channel) switches between the latest
+        release, main and another branch; ``bundle`` installs the uploaded
+        offline bundle.
         """
+        await _free_robot()
         if req is not None and req.bundle:
             bundle = bundles.ready_bundle()
             if bundle is None:
@@ -1495,7 +1687,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 bundle=bundle, after_install=bundles.discard_installed
             )
         else:
-            started, reason = updater.start(req.channel if req is not None else None)
+            started, reason = updater.start(
+                req.channel if req is not None else None,
+                branch=req.branch if req is not None else None,
+            )
         if not started:
             return JSONResponse({"error": reason}, status_code=409)
         return JSONResponse({"started": True})
@@ -1859,7 +2054,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         if req is None or not req.automatic:
             # A fresh base/lift adapter has no pinned interface until discovery
             # names it, so a manual Connect runs that pass first.
-            await _discover_before_manual_connect()
+            await _discover_before_manual_connect(jelly_device=True)
         async with session_launch_reservation:
             if runner.is_running() or _diagnostic_session_active():
                 return JSONResponse(
@@ -1870,12 +2065,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     status_code=409,
                 )
             automatic = req is not None and req.automatic
-            if automatic and can_discovery.status in {
-                "needed",
-                "running",
-                "unidentified",
-                "error",
-            }:
+            attached = None
+            if automatic:
+                # Judge the live USB state, as the robot link does, rather
+                # than whatever the browser last polled.
+                attached = await asyncio.to_thread(_attached_hub_state)
+                _observe_can_state(attached, running=_discovery_running())
+            if automatic and _jelly_discovery_blocked(attached):
                 return JSONResponse(
                     {
                         "error": "automatic connection is waiting for CAN "
@@ -2138,6 +2334,93 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         finally:
             hub.unsubscribe(queue)
 
+    # -- lidar (live scans for the 3D views) ---------------------------------
+
+    @app.get("/api/lidar/status")
+    async def lidar_status() -> dict[str, Any]:
+        """Whether a lidar is set up, so the panel knows to show its view."""
+        configured = await asyncio.to_thread(lidar_configured)
+        return {"configured": configured}
+
+    @app.get("/api/lidar/maps")
+    async def lidar_maps() -> dict[str, Any]:
+        """Saved maps (``axol nav.map``) the Sensors page can show."""
+        from ..nav.mapping import list_maps
+
+        return {"maps": await asyncio.to_thread(list_maps)}
+
+    @app.delete("/api/lidar/maps/{name}", response_model=None)
+    async def delete_lidar_map(name: str) -> dict[str, Any] | JSONResponse:
+        """Delete a saved map, unless the robot is using it."""
+        from ..nav.mapping import list_maps
+
+        try:
+            await asyncio.to_thread(lidar_hub.delete_map, name)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except MapInUseError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+        return {"maps": await asyncio.to_thread(list_maps)}
+
+    @app.websocket("/api/lidar/ws")
+    async def lidar_ws(
+        ws: WebSocket,
+        points: int = DEFAULT_POINTS,
+        map: bool = False,
+    ) -> None:
+        """Live lidar frames in the base frame (see :mod:`.lidar_link`).
+
+        ``points`` caps the points per frame (about 10 frames a second).
+        ``map`` adds the live map and the robot's pose on it.
+        """
+        await lidar_socket(ws, lidar_hub, {"points": points, "map": map})
+
+    # -- the fused 3D scene (see .scene_link) ---------------------------------
+
+    @app.get("/api/scene/status")
+    async def scene_status() -> dict[str, Any]:
+        """The scene's state, cameras and size (the socket's status message),
+        with the camera calibration Teleop uses (``calibration``)."""
+        status = await asyncio.to_thread(scene_hub.status)
+        return {**status, "calibration": await asyncio.to_thread(_calibration_status)}
+
+    @app.get("/api/calibration/status")
+    async def calibration_status() -> dict[str, Any]:
+        """Whether Teleop uses the camera calibration, what is applied and
+        why anything isn't (see :mod:`almond_axol.kinematics.calibrated`)."""
+        return await asyncio.to_thread(_calibration_status)
+
+    @app.websocket("/api/scene/ws")
+    async def scene_ws(
+        ws: WebSocket,
+        lod: int | None = None,
+        budget: int | None = None,
+        focus: str | None = None,
+        live: str | None = None,
+        clouds: str | None = None,
+        views: str | None = None,
+    ) -> None:
+        """Voxel chunks of the fused scene, its status, camera poses, pick
+        replies and, with ``live=1``, the live view, with ``clouds=1`` the
+        live point clouds, with ``views=1`` the captured views (see
+        :mod:`.scene_link`)."""
+        await scene_socket(
+            ws,
+            scene_hub,
+            {
+                "lod": lod,
+                "budget": budget,
+                "focus": focus,
+                "live": live,
+                "clouds": clouds,
+                "views": views,
+            },
+            client="panel",
+        )
+
     # -- diagnostics runs (script launches with telemetry capture) -----------
 
     async def _watch_diagnostics_run(
@@ -2197,6 +2480,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             return JSONResponse(
                 {"error": f"unknown command: {command_id}"}, status_code=400
             )
+        await _free_robot()
 
         async with session_launch_reservation:
             # Subprocess-backed commands do not pass through OperationRunner,
@@ -3233,9 +3517,21 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     def _jog_not_running() -> JSONResponse:
         return JSONResponse(
-            {"error": "Jogging is not running. Start it from the Jog page."},
+            {"error": "Teleop is not running. Start it from the Teleop page."},
             status_code=409,
         )
+
+    def _scene_obstacles(avoid: bool) -> Any:
+        """The 3D scene's cells for an arm plan or preview, or None (not
+        wanted, no scene running, or it failed: plan as without one).
+        Blocking."""
+        if not avoid:
+            return None
+        try:
+            return scene_hub.obstacles()
+        except Exception:  # noqa: BLE001 - plan without the scene
+            _logger.exception("jog: reading the scene for planning failed")
+            return None
 
     @app.get("/api/jog/state")
     async def jog_state() -> dict[str, Any]:
@@ -3249,34 +3545,84 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         session = _jog_session()
         if session is None:
             return _jog_not_running()
-        try:
-            return await asyncio.to_thread(
-                session.plan, req.arm, req.position, req.quaternion
+        if req.targets is not None:
+            targets = {
+                arm: (pose.position, pose.quaternion)
+                for arm, pose in req.targets.items()
+            }
+        elif req.arm and req.position is not None and req.quaternion is not None:
+            targets = {req.arm: (req.position, req.quaternion)}
+        else:
+            return JSONResponse(
+                {"error": "Give an arm and its target, or a target per arm."},
+                status_code=422,
             )
+
+        def _plan() -> dict[str, Any]:
+            from .reach_link import falls_short, plan_reach
+
+            obstacles = _scene_obstacles(req.avoidScene)
+            plan = session.plan_arms(targets, req.grips, obstacles=obstacles)
+            if req.reach and len(targets) == 1 and falls_short(plan):
+                # Out of the arm's reach from here: try moving the lift
+                # and base first (jog/reach.py).
+                ((arm, (position, quaternion)),) = targets.items()
+                reach = plan_reach(
+                    session, scene_hub, arm, position, quaternion, req.grips, obstacles
+                )
+                if reach is not None:
+                    return reach
+            return plan
+
+        try:
+            return await asyncio.to_thread(_plan)
+        except JogError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.post("/api/jog/grip", response_model=None)
+    async def jog_grip(req: JogGripRequest) -> dict[str, Any] | JSONResponse:
+        from ..jog.session import JogError
+
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        try:
+            return session.set_grip(req.arm, req.opening)
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
     @app.post("/api/jog/execute", response_model=None)
     async def jog_execute(req: JogExecuteRequest) -> dict[str, Any] | JSONResponse:
         from ..jog.session import JogError
+        from .reach_link import start_reach
 
         session = _jog_session()
         if session is None:
             return _jog_not_running()
         try:
+            started = start_reach(session, scene_hub, req.id)
+            if started is not None:
+                return started
             return session.execute(req.id)
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
     @app.post("/api/jog/rest", response_model=None)
-    async def jog_rest() -> dict[str, Any] | JSONResponse:
+    async def jog_rest(
+        req: JogRestRequest | None = None,
+    ) -> dict[str, Any] | JSONResponse:
         from ..jog.session import JogError
 
         session = _jog_session()
         if session is None:
             return _jog_not_running()
+        avoid = True if req is None else req.avoidScene
+
+        def _rest() -> dict[str, Any]:
+            return session.go_to_rest(obstacles=_scene_obstacles(avoid))
+
         try:
-            return await asyncio.to_thread(session.go_to_rest)
+            return await asyncio.to_thread(_rest)
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
@@ -3286,6 +3632,336 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         if session is None:
             return _jog_not_running()
         return {"stopped": session.cancel()}
+
+    @app.post("/api/jog/scan", response_model=None)
+    async def jog_scan() -> dict[str, Any] | JSONResponse:
+        """Move the wrist cameras to fill gaps in the scene (jog/scan.py).
+        Its progress is ``scan`` in the jog state; Stop move ends it."""
+        from ..jog.session import JogError
+        from .scan_link import start_scan
+
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        try:
+            return await asyncio.to_thread(start_scan, session, scene_hub)
+        except JogError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    # -- the robot agent (a chat that drives Teleop: almond_axol/agent) --------
+
+    from ..agent.chat import PROVIDERS as agent_providers
+    from ..agent.chat import AgentChat
+    from ..agent.scripts import ScriptProblem, store_for
+    from ..agent.robot import RobotTools
+    from ..servo.runner import ServoRunner
+
+    # Visual servoing for the agent: its tracker process (SAM 3) starts when
+    # the chat opens or gets a message, never with Teleop.
+    servo_runner = ServoRunner(scene_hub)
+    agent_chat = AgentChat(
+        RobotTools(
+            _jog_session, scene_hub, has_lidar=lidar_configured, servo=servo_runner
+        ),
+        nav_request=lidar_hub.nav_request,
+        nav_now=lidar_hub.nav_now,
+        nav_pose=lidar_hub.nav_pose,
+        map_snapshot=lidar_hub.map_snapshot,
+        has_lidar=lidar_configured,
+    )
+    # What each saved conversation says it ran on (agent/transcript.py).
+    agent_chat.transcript.about = lambda: {
+        "version": updater.version,
+        "commit": updater.commit,
+        "robot_model": robot_model(),
+    }
+
+    # A note about a tool that failed holds only for the software it failed on.
+    agent_chat.memory.version = lambda: (
+        f"{updater.version} ({str(updater.commit or '?')[:8]})"
+    )
+
+    @app.get("/api/agent/status")
+    async def agent_status() -> dict[str, Any]:
+        status = agent_chat.status()
+        status.pop("type", None)
+        return status
+
+    def _agent_provider_problem(provider: str | None) -> JSONResponse | None:
+        if provider is None or provider in agent_providers:
+            return None
+        return JSONResponse({"error": f"unknown provider: {provider}"}, status_code=422)
+
+    @app.put("/api/agent/key", response_model=None)
+    async def agent_save_key(req: AgentKeyRequest) -> dict[str, Any] | JSONResponse:
+        problem = _agent_provider_problem(req.provider)
+        if problem is not None:
+            return problem
+        try:
+            status = await asyncio.to_thread(agent_chat.take_key, req.key, req.provider)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The key couldn't be saved: {exc}"}, status_code=500
+            )
+        agent_chat.announce_key()
+        return status
+
+    @app.delete("/api/agent/key", response_model=None)
+    async def agent_forget_key(
+        provider: str | None = None,
+    ) -> dict[str, Any] | JSONResponse:
+        # ``provider``'s key, or the key of the provider that runs the
+        # chosen model.
+        problem = _agent_provider_problem(provider)
+        if problem is not None:
+            return problem
+        status = await asyncio.to_thread(agent_chat.drop_key, provider)
+        agent_chat.announce_key()
+        return status
+
+    @app.put("/api/agent/settings", response_model=None)
+    async def agent_save_settings(
+        req: AgentSettingsRequest,
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            saved = await asyncio.to_thread(
+                agent_chat.settings.save, req.model, req.effort
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The settings couldn't be saved: {exc}"}, status_code=500
+            )
+        agent_chat.announce_key()
+        return saved
+
+    # The agent's memory (agent/memory.py): the operator reads its notes and
+    # skills, adds and deletes notes, and approves or deletes skills.
+
+    def _agent_memory() -> dict[str, Any]:
+        memory = agent_chat.memory
+        return {
+            "notes": memory.notes(),
+            "skills": [s.to_dict() for s in memory.skills()],
+            "scripts": [s.to_dict(code=False) for s in store_for(agent_chat).list()],
+            "poses": [
+                {
+                    "name": name,
+                    "saved": pose.get("saved"),
+                    "author": pose.get("author") or "agent",
+                }
+                for name, pose in sorted(
+                    memory.poses().items(), key=lambda item: item[0].lower()
+                )
+            ],
+        }
+
+    @app.get("/api/agent/memory")
+    async def agent_memory() -> dict[str, Any]:
+        return await asyncio.to_thread(_agent_memory)
+
+    @app.put("/api/agent/notes", response_model=None)
+    async def agent_add_note(req: AgentNoteRequest) -> dict[str, Any] | JSONResponse:
+        from ..agent.memory import MemoryProblem
+
+        try:
+            return await asyncio.to_thread(
+                agent_chat.memory.remember, req.topic, req.text, author="operator"
+            )
+        except MemoryProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The note couldn't be saved: {exc}"}, status_code=500
+            )
+
+    @app.delete("/api/agent/notes/{note_id}", response_model=None)
+    async def agent_delete_note(note_id: int) -> dict[str, Any] | JSONResponse:
+        try:
+            gone = await asyncio.to_thread(agent_chat.memory.forget, note_id)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The note couldn't be deleted: {exc}"}, status_code=500
+            )
+        if not gone:
+            return JSONResponse({"error": "That note is gone."}, status_code=404)
+        return {"deleted": note_id}
+
+    @app.post("/api/agent/skills/{name}/approve", response_model=None)
+    async def agent_approve_skill(name: str) -> dict[str, Any] | JSONResponse:
+        from ..agent.memory import MemoryProblem
+
+        try:
+            skill = await asyncio.to_thread(agent_chat.memory.approve_skill, name)
+        except MemoryProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The skill couldn't be approved: {exc}"}, status_code=500
+            )
+        return skill.to_dict()
+
+    @app.delete("/api/agent/skills/{name}", response_model=None)
+    async def agent_delete_skill(name: str) -> dict[str, Any] | JSONResponse:
+        try:
+            gone = await asyncio.to_thread(agent_chat.memory.delete_skill, name)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The skill couldn't be deleted: {exc}"}, status_code=500
+            )
+        if not gone:
+            return JSONResponse({"error": "That skill is gone."}, status_code=404)
+        return {"deleted": name}
+
+    # The agent's scripts (agent/scripts.py): the operator reads a script's
+    # code, approves it, runs it or deletes it.
+
+    @app.get("/api/agent/scripts")
+    async def agent_scripts() -> dict[str, Any]:
+        found = await asyncio.to_thread(store_for(agent_chat).list)
+        return {"scripts": [s.to_dict(code=False) for s in found]}
+
+    @app.get("/api/agent/scripts/{name}", response_model=None)
+    async def agent_script(name: str) -> dict[str, Any] | JSONResponse:
+        try:
+            script = await asyncio.to_thread(store_for(agent_chat).get, name)
+        except ScriptProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        return script.to_dict()
+
+    @app.post("/api/agent/scripts/{name}/approve", response_model=None)
+    async def agent_approve_script(
+        name: str, req: AgentScriptApproveRequest | None = None
+    ) -> dict[str, Any] | JSONResponse:
+        sha = req.sha if req is not None else None
+        try:
+            script = await asyncio.to_thread(
+                store_for(agent_chat).approve, name, sha=sha
+            )
+        except ScriptProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The script couldn't be approved: {exc}"}, status_code=500
+            )
+        return script.to_dict(code=False)
+
+    @app.delete("/api/agent/scripts/{name}", response_model=None)
+    async def agent_delete_script(name: str) -> dict[str, Any] | JSONResponse:
+        try:
+            gone = await asyncio.to_thread(store_for(agent_chat).delete, name)
+        except ScriptProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The script couldn't be deleted: {exc}"}, status_code=500
+            )
+        if not gone:
+            return JSONResponse({"error": "That script is gone."}, status_code=404)
+        return {"deleted": name}
+
+    @app.post("/api/agent/scripts/{name}/run", response_model=None)
+    async def agent_run_script(
+        name: str, req: AgentScriptRunRequest | None = None
+    ) -> dict[str, Any] | JSONResponse:
+        inputs = req.inputs if req is not None else None
+        start = getattr(agent_chat, "start_script", None)
+        if start is None:
+            return JSONResponse(
+                {"error": "This version of Axol can't run scripts from the page."},
+                status_code=501,
+            )
+        try:
+            await start(name, inputs)
+        except ScriptProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        return {"started": name}
+
+    @app.post("/api/agent/scripts/stop")
+    async def agent_stop_script() -> dict[str, Any]:
+        await agent_chat.stop()
+        return {"stopped": True}
+
+    @app.delete("/api/agent/poses/{name}", response_model=None)
+    async def agent_delete_pose(name: str) -> dict[str, Any] | JSONResponse:
+        try:
+            gone = await asyncio.to_thread(agent_chat.memory.delete_pose, name)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The pose couldn't be deleted: {exc}"}, status_code=500
+            )
+        if not gone:
+            return JSONResponse({"error": "That pose is gone."}, status_code=404)
+        return {"deleted": name}
+
+    # The saved conversations (agent/transcript.py): what the agent saw, said
+    # and did, for an engineer who reviews a run.
+
+    @app.get("/api/agent/transcripts")
+    async def agent_transcripts() -> dict[str, Any]:
+        """The saved conversations, newest first."""
+        from ..agent.transcript import list_transcripts
+
+        root = agent_chat.transcript.root
+        return {"transcripts": await asyncio.to_thread(list_transcripts, root)}
+
+    @app.get("/api/agent/transcripts/{transcript_id}", response_model=None)
+    async def agent_transcript(transcript_id: str) -> dict[str, Any] | JSONResponse:
+        """One conversation's events, oldest first."""
+        from ..agent.transcript import conversation_folder, read_events
+
+        folder = conversation_folder(agent_chat.transcript.root, transcript_id)
+        if folder is None:
+            return JSONResponse(
+                {"error": "That conversation is gone."}, status_code=404
+            )
+        events = await asyncio.to_thread(read_events, folder)
+        return {"id": folder.name, "events": events}
+
+    @app.get(
+        "/api/agent/transcripts/{transcript_id}/images/{name}", response_model=None
+    )
+    async def agent_transcript_image(
+        transcript_id: str, name: str
+    ) -> FileResponse | JSONResponse:
+        """An image a tool showed the model in that conversation."""
+        from ..agent.transcript import MEDIA_TYPES, image_path
+
+        # Only a file inside that conversation's images folder is served.
+        path = image_path(agent_chat.transcript.root, transcript_id, name)
+        if path is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return FileResponse(path, media_type=MEDIA_TYPES.get(path.suffix))
+
+    @app.websocket("/api/agent/ws")
+    async def agent_ws(ws: WebSocket) -> None:
+        """The agent's conversation out, the operator's messages in
+        (``{"type": "send", "text"}``, ``"stop"``, ``"reset"``, and ``"open"``
+        when the operator opens the chat window)."""
+        await ws.accept()
+        queue = agent_chat.subscribe()
+
+        def on_text(text: str) -> None:
+            try:
+                message = json.loads(text)
+            except ValueError:
+                return
+            if isinstance(message, dict):
+                asyncio.get_running_loop().create_task(agent_chat.handle(message))
+
+        try:
+            async with contextlib.aclosing(
+                _stream_until_disconnect(ws, queue, on_text)
+            ) as stream:
+                async for message in stream:
+                    await ws.send_json(message)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            agent_chat.unsubscribe(queue)
 
     @app.websocket("/api/jog/ws")
     async def jog_ws(ws: WebSocket) -> None:
@@ -3302,7 +3978,9 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         "quaternion": q}`` asks for the IK preview of a target; the answer
         comes back as ``{"type": "preview", "seq": n, ...}``. The latest
         request wins: one still waiting when a newer one arrives is dropped,
-        and a ``seq`` no newer than the last is ignored.
+        and a ``seq`` no newer than the last is ignored. Like a plan, a
+        preview keeps the arm clear of the 3D scene unless the request says
+        ``"avoidScene": false``.
         """
         from ..jog.session import JogError
 
@@ -3361,15 +4039,18 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 if request is None or session is None:
                     continue
                 reply: dict[str, Any] = {"type": "preview", "seq": request["seq"]}
-                try:
-                    reply.update(
-                        await asyncio.to_thread(
-                            session.preview,
-                            request.get("arm"),
-                            request.get("position") or [],
-                            request.get("quaternion") or [],
-                        )
+
+                def _preview(session: Any, request: dict[str, Any]) -> dict[str, Any]:
+                    obstacles = _scene_obstacles(request.get("avoidScene") is not False)
+                    return session.preview(
+                        request.get("arm"),
+                        request.get("position") or [],
+                        request.get("quaternion") or [],
+                        obstacles=obstacles,
                     )
+
+                try:
+                    reply.update(await asyncio.to_thread(_preview, session, request))
                 except (JogError, TypeError) as exc:
                     reply["error"] = str(exc)
                 except Exception:  # noqa: BLE001 - keep the socket's holds alive
@@ -3414,6 +4095,14 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         if not target.is_relative_to(base) or not target.is_file():
             return JSONResponse({"error": "not found"}, status_code=404)
         media = "model/stl" if target.suffix == ".stl" else "application/xml"
+        if target.suffix == ".urdf":
+            # The robot as Teleop models it: with its camera calibration.
+            from ..kinematics.calibrated import live_urdf
+
+            target = await asyncio.to_thread(live_urdf, target)
+            return FileResponse(
+                target, media_type=media, headers={"Cache-Control": "no-cache"}
+            )
         return FileResponse(target, media_type=media)
 
     # -- Quest-over-USB (adb reverse pose tunnel) ---------------------------
@@ -3511,7 +4200,69 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             "session": session.to_dict() if session else None,
             "policy": runner.policy_state(),
             "lockout": runner.hardware_cleanup_lockout(),
+            "keepReady": keeper.status(),
+            "motors": _teleop_motors(),
         }
+
+    def _teleop_motors() -> dict[str, Any] | None:
+        """The running Teleop's arm motors, or None when no Teleop runs."""
+        session = _jog_session()
+        state = getattr(session, "motors_state", None)
+        if state is None:
+            return None
+        try:
+            return dict(state())
+        except Exception:  # noqa: BLE001 - a status read never fails
+            return None
+
+    def _idle_teleop() -> bool:
+        """The running operation is Teleop with its arm motors off: nothing
+        moves, so anything else that needs the robot may stop it."""
+        if _keep_ready_teleop_phase() is None:
+            return False
+        motors = _teleop_motors()
+        if motors is None:
+            # Still starting: idle only when it starts with the motors off.
+            session = runner.current()
+            return session is not None and not flag_value(
+                session.args.get("teleop.start_motors"), True
+            )
+        return not motors.get("on", True)
+
+    async def _free_robot() -> None:
+        """Stop the idle Teleop (motors off) so something else gets the robot.
+
+        Holds the keeper off while it stops, and waits up to 30 s for it to
+        end. Nothing happens while another operation runs.
+        """
+        if not runner.is_running() or not _idle_teleop():
+            return
+        keeper.hold_off(_FREE_ROBOT_HOLD_S)
+        _logger.info("Stopping the idle Teleop for another task.")
+        await asyncio.to_thread(runner.stop, None)
+        deadline = time.monotonic() + 30.0
+        while runner.is_running() and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+
+    @app.post("/api/teleop/motors")
+    async def teleop_motors(req: MotorsRequest) -> JSONResponse:
+        """Turn the arm motors on (then move the arms to rest) or off (after
+        moving them to rest). Teleop, the cameras and the scene keep running."""
+        session = _jog_session()
+        if session is None or not hasattr(session, "set_motors"):
+            return JSONResponse(
+                {"error": "Teleop is starting. Try again in a moment."},
+                status_code=409,
+            )
+        try:
+            state = await asyncio.to_thread(session.set_motors, req.on)
+        except Exception as exc:  # noqa: BLE001 - reported on the switch
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        if state.get("error"):
+            return JSONResponse(
+                {"error": state["error"], "motors": state}, status_code=409
+            )
+        return JSONResponse({"motors": state})
 
     @app.post("/api/op/clear-lockout")
     async def op_clear_lockout() -> JSONResponse:
@@ -3535,8 +4286,185 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 return JSONResponse({"error": refusal}, status_code=409)
             return JSONResponse({"cleared": True})
 
+    # What the running Teleop was started with (_start_operation): its
+    # session id, the request it answers (_teleop_start_key), whether the
+    # keeper started it, and the start-only settings it read
+    # (_teleop_start_settings).
+    teleop_start: dict[str, Any] = {
+        "id": None,
+        "key": None,
+        "keeper": False,
+        "settings": None,
+    }
+
+    def _teleop_cameras(req: OpStartRequest) -> dict[str, Any] | None:
+        """The camera spec a Teleop start runs with."""
+        if req.cameras is not None:
+            return req.cameras
+        return streaming_camera_spec(settings.cameras())
+
+    def _canonical_arg(value: Any) -> Any:
+        """One launch value as a start compares it (true / "true", 3 / "3")."""
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, dict):
+            return {
+                str(k): _canonical_arg(v) for k, v in value.items() if v is not None
+            }
+        if isinstance(value, (list, tuple)):
+            return [_canonical_arg(v) for v in value]
+        return str(value).strip()
+
+    def _teleop_start_key(
+        args: dict[str, Any], cameras: dict[str, Any] | None
+    ) -> str | None:
+        """What one Teleop start asks for, motors aside: its normalized,
+        settings-merged args and its camera spec. None for a bad value."""
+        cmd = COMMANDS["teleop"]
+        try:
+            flags = {
+                flag: flag_value(args.get(flag), flag_default(cmd, flag))
+                for flag in safety_flags(cmd)
+            }
+        except ValueError:
+            return None
+        kept = {
+            key: value
+            for key, value in args.items()
+            if key != "teleop.start_motors"
+            and value is not None
+            and not (isinstance(value, str) and not value.strip())
+        }
+        kept.update(flags)
+        return json.dumps(
+            {"args": _canonical_arg(kept), "cameras": _canonical_arg(cameras or {})},
+            sort_keys=True,
+        )
+
+    # The settings Teleop reads only when it starts. A change restarts the
+    # keeper's idle Teleop (ReadyHooks.teleop_stale).
+    _TELEOP_START_SETTINGS = (
+        "axol.gripper",
+        "axol.has_gripper",
+        "axol.wrist_camera",
+        "kinematics.backend",
+        "kinematics.mount",
+        "kinematics.use_calibration",
+        "jelly.design",
+        "jelly.lift",
+        "jelly.wheels",
+        "robot.arms",
+        "robot.left_channel",
+        "robot.right_channel",
+    )
+
+    def _teleop_start_settings() -> str:
+        values = settings.snapshot()["values"]
+        cameras = settings.cameras() or {}
+        return json.dumps(
+            {
+                "values": {key: values.get(key) for key in _TELEOP_START_SETTINGS},
+                "serials": cameras.get("serials"),
+                "mantis_serials": cameras.get("mantis_serials"),
+            },
+            sort_keys=True,
+            default=str,
+        )
+
+    async def _answer_with_running_teleop(req: OpStartRequest) -> JSONResponse | None:
+        """A Teleop Start that the running Teleop on Axol already answers.
+
+        Only a Start that asks for the same run (args, settings, cameras) is
+        answered with it. One that differs only in asking for the motors on
+        turns them on in it, as the Motors switch does. None: it differs (or
+        nothing runs), and the caller stops the idle Teleop or refuses.
+        """
+        if req.op != "teleop" or _keep_ready_teleop_phase() not in (
+            "starting",
+            "ready",
+        ):
+            return None
+        session = runner.current()
+        if session is None or session.id != teleop_start["id"]:
+            return None
+        try:
+            args = normalize_boolean_args(
+                "teleop", settings.merged_args("teleop", req.args)
+            )
+            wants_motors = flag_value(args.get("teleop.start_motors"), True)
+        except ValueError:
+            return None
+        key = _teleop_start_key(args, _teleop_cameras(req))
+        if key is None or key != teleop_start["key"]:
+            return None
+        if wants_motors and not flag_value(
+            session.args.get("teleop.start_motors"), True
+        ):
+            # The same Teleop, asked for with the motors on.
+            response = await teleop_motors(MotorsRequest(on=True))
+            if response.status_code != 200:
+                return response
+        return JSONResponse(session.to_dict())
+
     @app.post("/api/op/start")
     async def op_start(req: OpStartRequest) -> JSONResponse:
+        # An operator's Start ends the pause their Stop began (see .ready).
+        keeper.resume()
+        answer = await _answer_with_running_teleop(req)
+        if answer is not None:
+            return answer
+        # A Teleop that differs from this Start (or anything else) stops only
+        # while its motors are off. One with them on gets the usual refusal.
+        await _free_robot()
+        if not _start_wants_prepare(req):
+            return await _start_operation(req)
+        # One bring-up at a time: a Start pressed while the keep-ready
+        # supervisor is mid-attempt waits for it instead of connecting the
+        # hardware a second time or losing the race to start.
+        async with keeper.lock:
+            if runner.is_running():
+                # The keeper may have started Teleop while this Start waited.
+                answer = await _answer_with_running_teleop(req)
+                if answer is not None:
+                    return answer
+                await _free_robot()
+            running = runner.is_running()
+            # With something else holding the hardware the start below gives
+            # its usual refusal; there is nothing to connect behind it.
+            if not running and not _diagnostic_session_active():
+                reason = await keeper.prepare()
+                if reason is not None:
+                    return JSONResponse({"error": reason}, status_code=409)
+            return await _start_operation(req)
+
+    def _start_wants_prepare(req: OpStartRequest) -> bool:
+        """Whether a Start asked for a bring-up that applies to its run.
+
+        The bring-up connects Axol, so it is for a run on Axol's hardware: not
+        a sim run, and not one on the Mantis rigs.
+        """
+        cmd = COMMANDS.get(req.op)
+        if not req.prepare or cmd is None or req.op not in operation_ids():
+            return False
+        try:
+            args = normalize_boolean_args(
+                req.op, settings.merged_args(req.op, req.args)
+            )
+            sim = cmd.sim_flag is not None and flag_enabled(args.get(cmd.sim_flag))
+            mantis = cmd.supports_mantis and flag_enabled(args.get("mantis"))
+        except ValueError:
+            # A bad value: the start itself reports it.
+            return False
+        return cmd.uses_can_bus and not sim and not mantis
+
+    async def _start_operation(
+        req: OpStartRequest, *, by_keeper: bool = False
+    ) -> JSONResponse:
+        """Start an in-process operation behind every launch gate.
+
+        Every reservation, link survey and motor-fault check a launch passes
+        is here. ``by_keeper``: the keep-ready supervisor's own start.
+        """
         if req.op not in operation_ids():
             return JSONResponse(
                 {"error": f"unknown operation: {req.op}"}, status_code=400
@@ -3568,6 +4496,8 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 await asyncio.to_thread(check_strict_fields, req.op, launch_args)
             except ValueError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
+            # As asked, before the link survey binds the channels.
+            requested_args = dict(launch_args)
 
             if requested_mantis and not cmd.supports_mantis:
                 return JSONResponse(
@@ -3650,15 +4580,30 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 fault_response = await _motor_fault_response()
                 if fault_response is not None:
                     return fault_response
+            cameras = req.cameras
+            start_settings: str | None = None
+            if req.op == "teleop":
+                # Teleop always shows the cameras: where the saved spec has
+                # streaming switched off it streams at the default resolution.
+                # A camera opted out of streaming stays out.
+                cameras = _teleop_cameras(req)
+                start_settings = _teleop_start_settings()
             try:
                 session = runner.start(
                     req.op,
                     launch_args,
-                    cameras=req.cameras,
+                    cameras=cameras,
                     loop=asyncio.get_running_loop(),
                 )
             except RuntimeError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=409)
+            if req.op == "teleop":
+                teleop_start.update(
+                    id=session.id,
+                    key=_teleop_start_key(requested_args, cameras),
+                    keeper=by_keeper,
+                    settings=start_settings,
+                )
             # OperationRunner records synchronous config failures in the
             # session, but a RobotLink release failure is also a bus-ownership
             # lockout. Surface that one as an actionable HTTP failure while
@@ -3680,6 +4625,16 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 )
             return JSONResponse(session.to_dict())
 
+    def _note_operator_stop() -> None:
+        """Tell the keeper an operator is stopping the running operation."""
+        if _keep_ready_teleop_phase() is not None:
+            # Stopping Teleop frees the robot (for a terminal command, say):
+            # it stays stopped until the next Start.
+            keeper.pause()
+        elif runner.is_running():
+            # Teleop comes back once the other operation ends.
+            keeper.note_stop()
+
     @app.post("/api/op/stop")
     async def op_stop(req: OpStopRequest | None = None) -> JSONResponse:
         arms = req.arms if req is not None else None
@@ -3687,6 +4642,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             if runner.arms_need_stop_choice():
                 return JSONResponse({"needsChoice": True})
             arms = None
+        _note_operator_stop()
         session = await asyncio.to_thread(runner.stop, arms)
         if session is None:
             return JSONResponse({"error": "no operation running"}, status_code=404)
@@ -3698,6 +4654,248 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         if not ok:
             return JSONResponse({"error": "no episode control active"}, status_code=409)
         return JSONResponse({"ok": True})
+
+    # -- keep ready (serve/ready.py) ----------------------------------------
+    #
+    # The supervisor that keeps Teleop running with no page open: it connects
+    # Axol and Jelly, then starts Teleop with the arm motors off (cameras,
+    # scene and IK running). It never enables an arm motor; the page's Motors
+    # switch does (/api/teleop/motors). Its steps call the endpoint coroutines
+    # above, the ones a page's own requests run, so every reservation,
+    # discovery rule and manual-disconnect pause they hold applies to it
+    # unchanged. A Start with ``prepare`` runs the same connect steps, and
+    # anything else that needs the robot stops the idle Teleop (_free_robot).
+
+    def _response_body(response: JSONResponse) -> dict[str, Any]:
+        """The JSON object one of this app's own responses carries."""
+        try:
+            body = json.loads(bytes(response.body))
+        except ValueError:
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    def _keep_ready_teleop_phase() -> TeleopPhase | None:
+        session = runner.current()
+        if session is None or session.command_id != "teleop":
+            return None
+        # A sim run or the Mantis rigs are not Axol standing ready.
+        if flag_enabled(session.args.get("sim")) or flag_enabled(
+            session.args.get("mantis")
+        ):
+            return None
+        if session.status == "starting":
+            return "starting"
+        if session.status == "running":
+            progress = session.progress
+            return "ready" if progress is None or progress.is_ready else "starting"
+        return "stopping"
+
+    def _keep_ready_profile() -> str:
+        value = settings.snapshot()["values"].get("system.hardware_profile")
+        return "mantis" if str(value or "").strip().lower() == "mantis" else "axol"
+
+    def _keep_ready_uses_arms() -> bool:
+        """Whether Teleop on this robot drives Axol's arms.
+
+        Classified with the helpers the start gate uses. Teleop with the arms
+        switched off drives Jelly alone and needs no Axol link.
+        """
+        cmd = COMMANDS["teleop"]
+        try:
+            args = normalize_boolean_args(
+                # ``sim`` is a per-run field, so it is named here rather than
+                # left to a saved value.
+                "teleop",
+                settings.merged_args("teleop", dict(TELEOP_ARGS)),
+            )
+            flags = {
+                flag: flag_value(args.get(flag), flag_default(cmd, flag))
+                for flag in safety_flags(cmd)
+            }
+        except ValueError:
+            # A bad saved value: the start itself reports it.
+            return True
+        return not is_robot_free(cmd, flags)
+
+    async def _keep_ready_discover() -> str | None:
+        """Identify the attached CAN hardware, as an open page's check does."""
+        inventory = await can_interfaces()
+        assert isinstance(inventory, dict)
+        link = robot.status()
+        # A pass takes the idle link down, so it only runs while the link is
+        # closed, failed, or open on hardware that is no longer there. A link
+        # that is up on present hardware has nothing left to identify.
+        link_free = link["state"] in (STATE_DISCONNECTED, STATE_ERROR) or (
+            link["state"] == STATE_CONNECTED
+            and not inventory["profiles"][link.get("profile") or "axol"]["present"]
+        )
+        if not link_free:
+            return None
+        status = inventory["discovery"]["status"]
+        root = os.geteuid() == 0
+        if root:
+            result: dict[str, Any] | JSONResponse | None = None
+            if status in {"needed", "running"}:
+                result = await can_discover()
+            elif status in {"unidentified", "partial", "error"}:
+                # Switching hardware on changes nothing the host can see, so
+                # a pass that found it silent is repeated.
+                result = await can_discover(force=True)
+            if result is not None:
+                status = can_discovery.status
+        if status not in _CAN_DISCOVERY_BLOCKING:
+            return None
+        if status == "unidentified":
+            return "Hardware is plugged in but not answering. Turn on its power."
+        if status == "error":
+            return (
+                "The Host Computer could not check its hardware. "
+                "If this keeps happening, restart it."
+            )
+        if status == "needed" and not root:
+            return "New CAN hardware needs setup. Run `axol can.setup`."
+        return "The Host Computer is checking its hardware."
+
+    async def _keep_ready_link_axol() -> str | None:
+        link = robot.status()
+        channels = link.get("channels") or {}
+        on_target = (
+            link["state"] == STATE_CONNECTED
+            and link.get("profile") == "axol"
+            and (channels.get("left"), channels.get("right")) == settings.can_channels()
+        )
+        if not on_target:
+            inventory = await can_interfaces()
+            assert isinstance(inventory, dict)
+            if not inventory["profiles"]["axol"]["present"]:
+                return "Axol isn't plugged in. Check its USB cable."
+            result = await robot_connect(RobotConnectRequest(automatic=True))
+            if isinstance(result, JSONResponse):
+                body = _response_body(result)
+                if body.get("automaticConnectSuppressed"):
+                    return "Axol was disconnected by hand. Connect it again."
+                _logger.info("keep-ready: Axol connect refused: %s", body.get("error"))
+                return _KEEP_READY_NO_LINK
+            if result.get("state") != STATE_CONNECTED:
+                _logger.info("keep-ready: Axol connect failed: %s", result.get("error"))
+                return _KEEP_READY_NO_LINK
+        # A link that just opened has no motor survey yet, and the start gate
+        # refuses to judge the motors on anything older.
+        deadline = time.monotonic() + _KEEP_READY_SURVEY_WAIT_S
+        while not _survey_timestamp_is_fresh(robot.status().get("lastPing")):
+            if time.monotonic() >= deadline:
+                return _KEEP_READY_SILENT
+            await asyncio.sleep(0.2)
+        # Motors that do not answer are nearly always switched off. Say that
+        # rather than leave the operator to find it in the motor list. Any
+        # other fault is the start gate's to report.
+        link = robot.status()
+        faults = link.get("faults") or []
+        if faults and all(fault.get("problem") == "unreachable" for fault in faults):
+            if not link.get("reachableCount"):
+                return _KEEP_READY_SILENT
+            return _KEEP_READY_SOME_SILENT
+        return None
+
+    async def _keep_ready_connect_robot() -> str | None:
+        """Connect the idle Axol link and wait for its first motor survey."""
+        reason = await _keep_ready_link_axol()
+        if reason is not None and not _keep_ready_uses_arms():
+            return None
+        return reason
+
+    async def _keep_ready_connect_jelly() -> None:
+        """Connect Jelly's wheels and lift where they are present and idle."""
+        inventory = await can_interfaces()
+        assert isinstance(inventory, dict)
+        states = jelly.status()
+        for device in JELLY_DEVICES:
+            presence = inventory["devices"][device]
+            if (
+                not presence["present"]
+                or presence["automaticConnectSuppressed"]
+                or presence["discoveryBlocked"]
+            ):
+                continue
+            if states[device]["state"] not in (STATE_DISCONNECTED, STATE_ERROR):
+                continue
+            result = await jelly_connect(device, JellyConnectRequest(automatic=True))
+            if isinstance(result, JSONResponse):
+                _logger.info(
+                    "keep-ready: Jelly %s connect refused: %s",
+                    device,
+                    _response_body(result).get("error"),
+                )
+
+    async def _keep_ready_start_teleop() -> str | None:
+        # No camera spec of its own: the start streams the saved cameras.
+        response = await _start_operation(
+            OpStartRequest(op="teleop", args=dict(TELEOP_ARGS)), by_keeper=True
+        )
+        body = _response_body(response)
+        if response.status_code == 200 and body.get("status") != "error":
+            return None
+        _logger.info("keep-ready: Teleop did not start: %s", body.get("error"))
+        if response.status_code == 200:
+            # The run failed while it was set up. Its session keeps the detail.
+            return MSG_UNEXPECTED
+        # Motors that do not answer are nearly always switched off. Say that
+        # rather than list them; any other refusal is passed on as it is.
+        link = robot.status()
+        faults = link.get("faults") or []
+        if link.get("connected") and faults:
+            if not link.get("reachableCount"):
+                return _KEEP_READY_SILENT
+            if all(fault.get("problem") == "unreachable" for fault in faults):
+                return _KEEP_READY_SOME_SILENT
+        return str(body.get("error") or MSG_UNEXPECTED)
+
+    def _keep_ready_teleop_stale() -> bool:
+        """The keeper's Teleop runs with its motors off, and a setting it
+        reads only at start changed since it started."""
+        session = runner.current()
+        if (
+            session is None
+            or not teleop_start["keeper"]
+            or session.id != teleop_start["id"]
+            or _keep_ready_teleop_phase() != "ready"
+        ):
+            return False
+        # Only motors that read off: never a Teleop whose motors are on.
+        motors = _teleop_motors()
+        if motors is None or motors.get("on", True) or motors.get("changing"):
+            return False
+        return _teleop_start_settings() != teleop_start["settings"]
+
+    async def _keep_ready_stop_stale_teleop() -> None:
+        if not _keep_ready_teleop_stale():
+            return
+        _logger.info("A setting Teleop reads at start changed. Restarting Teleop.")
+        await asyncio.to_thread(runner.stop, None)
+        deadline = time.monotonic() + 30.0
+        while runner.is_running() and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+
+    keeper = ReadyKeeper(
+        ReadyHooks(
+            operation_running=lambda: runner.is_running(),
+            teleop_phase=_keep_ready_teleop_phase,
+            session_active=_diagnostic_session_active,
+            # A provision rewrites the host as an update does.
+            updating=lambda: bool(updater.updating or updater.installing),
+            lockout=lambda: runner.hardware_cleanup_lockout(),
+            hardware_profile=_keep_ready_profile,
+            discover=_keep_ready_discover,
+            connect_robot=_keep_ready_connect_robot,
+            connect_jelly=_keep_ready_connect_jelly,
+            start_teleop=_keep_ready_start_teleop,
+            teleop_stale=_keep_ready_teleop_stale,
+            stop_stale_teleop=_keep_ready_stop_stale_teleop,
+        ),
+        enabled=keep_ready,
+    )
+    # For a process that embeds the app (and the tests) to reach.
+    app.state.keep_ready = keeper
 
     @app.get("/api/commands")
     async def get_commands() -> list[dict[str, Any]]:
@@ -3759,8 +4957,12 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/sessions/{session_id}/stop")
     async def stop(session_id: str) -> JSONResponse:
-        # In-process operation sessions are stopped through the runner.
+        # In-process operation sessions are stopped through the runner, as
+        # POST /api/op/stop stops them.
         if runner.get(session_id) is not None:
+            current = runner.current()
+            if current is not None and current.id == session_id:
+                _note_operator_stop()
             session = await asyncio.to_thread(runner.stop)
             return JSONResponse(session.to_dict() if session else {"ok": True})
         ok = await manager.stop(session_id)
@@ -3830,12 +5032,16 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             owner.unsubscribe(session, queue)
 
     @app.on_event("startup")
-    async def _start_battery_link() -> None:
+    async def _startup() -> None:
         # Poll the paired packs and, on a Jelly, pair them by itself.
         battery.start()
+        # Keep the idle links connected (a no-op unless keep_ready is on).
+        keeper.start()
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        # First, so nothing connects or starts behind the teardown below.
+        await keeper.close()
         if can_discovery_task is not None and not can_discovery_task.done():
             try:
                 await asyncio.wait_for(
@@ -3848,17 +5054,27 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     "shutting down without it",
                     _CAN_DISCOVERY_SHUTDOWN_TIMEOUT_SECONDS,
                 )
+        await agent_chat.close()
+        await asyncio.to_thread(servo_runner.close)
         await runner.shutdown()
         await manager.shutdown()
         await asyncio.to_thread(robot.shutdown)
         await asyncio.to_thread(jelly.shutdown)
         await asyncio.to_thread(safety.shutdown)
+        await asyncio.to_thread(scene_hub.shutdown)
+        await asyncio.to_thread(lidar_hub.shutdown)
+        clear_process_hubs(lidar_hub, scene_hub)
         await asyncio.to_thread(battery.shutdown)
 
     if static_dir is not None:
         _mount_spa(app, static_dir)
 
     return app
+
+
+# Where the release bundle carries the agent page (web/agent), under the
+# control panel's build (web/scripts/stage-agent.mjs).
+AGENT_PAGE_DIR = "agent"
 
 
 def _mount_spa(app: FastAPI, static_dir: Path) -> None:
@@ -3898,22 +5114,31 @@ def _mount_spa(app: FastAPI, static_dir: Path) -> None:
             return JSONResponse({"error": "not found"}, status_code=404)
         if not safe_relative_path(full_path):
             return JSONResponse({"error": "not found"}, status_code=404)
+        # The agent page is its own app, staged at agent/ in the bundle. Its
+        # asset URLs are relative, so it must load from /agent/, not /agent.
+        agent_page = full_path == AGENT_PAGE_DIR or full_path.startswith(
+            f"{AGENT_PAGE_DIR}/"
+        )
+        if full_path == AGENT_PAGE_DIR:
+            return RedirectResponse(f"/{AGENT_PAGE_DIR}/", status_code=307)
 
-        if full_path:
+        if full_path and not full_path.endswith("/"):
             try:
                 response = await static_files.get_response(full_path, request.scope)
             except StarletteHTTPException as exc:
                 if exc.status_code != 404:
                     raise
             else:
-                response.headers.update(
-                    immutable if full_path.startswith("assets/") else no_cache
-                )
+                assets = full_path.startswith(("assets/", f"{AGENT_PAGE_DIR}/assets/"))
+                response.headers.update(immutable if assets else no_cache)
                 return response
 
-        # Only safe, in-bound application routes receive the SPA fallback.
+        # Only safe, in-bound application routes receive the SPA fallback:
+        # the agent page's own index under agent/, the control panel's
+        # everywhere else.
+        index = f"{AGENT_PAGE_DIR}/index.html" if agent_page else "index.html"
         try:
-            response = await static_files.get_response("index.html", request.scope)
+            response = await static_files.get_response(index, request.scope)
         except StarletteHTTPException as exc:
             if exc.status_code != 404:
                 raise

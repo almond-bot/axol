@@ -2,7 +2,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { UpdateChannel, UpdateStatus } from "@/lib/supervisor"
+import type { UpdateStatus, UpdateTarget } from "@/lib/supervisor"
 import { SoftwareChannel } from "./software-channel"
 
 // Lets React's act() flush updates outside a test renderer.
@@ -38,8 +38,12 @@ const status: UpdateStatus = {
 
 function render(
   update: UpdateStatus,
-  onSwitch: (channel: UpdateChannel) => void,
-  { opRunning = false, updating = false } = {}
+  onSwitch: (target: UpdateTarget) => void,
+  {
+    opRunning = false,
+    updating = false,
+    loadBranches = () => Promise.resolve(["main", "feature/x"]),
+  }: { opRunning?: boolean; updating?: boolean; loadBranches?: () => Promise<string[]> } = {}
 ) {
   act(() =>
     root.render(
@@ -49,6 +53,7 @@ function render(
         opRunning={opRunning}
         hostInstalling={false}
         onSwitch={onSwitch}
+        loadBranches={loadBranches}
       />
     )
   )
@@ -58,57 +63,108 @@ const buttons = (label: string) =>
   [...container.querySelectorAll<HTMLButtonElement>("button")].filter(
     (b) => b.textContent === label
   )
-/** The button in the open confirmation (the last match), if any. */
-const confirm = (label: string) => buttons(label).at(-1)
+const button = (label: string) => buttons(label).at(-1)!
+const openDialog = () => act(() => button("Change channel").click())
+
+function typeBranch(name: string) {
+  const input = container.querySelector<HTMLInputElement>("#software-branch")!
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!
+  act(() => {
+    setter.call(input, name)
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
 
 describe("SoftwareChannel", () => {
-  it("offers the other channel", () => {
+  it("starts on the other channel", () => {
     render(status, () => {})
-    expect(buttons("Switch to main")).toHaveLength(1)
-    render({ ...status, channel: "main" }, () => {})
-    expect(buttons("Switch to release")).toHaveLength(1)
+    openDialog()
+    expect(button("Switch to main")).toBeDefined()
+    act(() => button("Cancel").click())
+    render({ ...status, channel: "main", branch: "main" }, () => {})
+    openDialog()
+    expect(button("Switch to release")).toBeDefined()
   })
 
   it("shows what the switch installs, asks, then switches", () => {
     const onSwitch = vi.fn()
     render({ ...status, version: "0.2.44", remoteCommit: "2222222bbbb" }, onSwitch)
-    act(() => buttons("Switch to main")[0].click())
-    expect(container.textContent).toContain("v0.2.44 \u2192 main 2222222")
+    openDialog()
+    expect(container.textContent).toContain("v0.2.44 → main 2222222")
     const link = container.querySelector("a") as HTMLAnchorElement
     expect(link.textContent).toBe("View changes")
     expect(link.href).toBe("https://github.com/almond-bot/axol/compare/v0.2.44...main")
     expect(onSwitch).not.toHaveBeenCalled()
-    act(() => confirm("Switch to main")!.click())
-    expect(onSwitch).toHaveBeenCalledWith("main")
+    act(() => button("Switch to main").click())
+    expect(onSwitch).toHaveBeenCalledWith({ channel: "main" })
     expect(buttons("Cancel")).toHaveLength(0)
   })
 
   it("names the release it switches back to", () => {
     const onSwitch = vi.fn()
-    render({ ...status, channel: "main", commit: "1111111aaaa" }, onSwitch)
-    act(() => buttons("Switch to release")[0].click())
-    expect(container.textContent).toContain("main 1111111 \u2192 v0.2.41")
+    render({ ...status, channel: "main", branch: "main", commit: "1111111aaaa" }, onSwitch)
+    openDialog()
+    expect(container.textContent).toContain("main 1111111 → v0.2.41")
     expect((container.querySelector("a") as HTMLAnchorElement).textContent).toBe("Release notes")
-    act(() => confirm("Switch to release")!.click())
-    expect(onSwitch).toHaveBeenCalledWith("release")
+    act(() => button("Switch to release").click())
+    expect(onSwitch).toHaveBeenCalledWith({ channel: "release" })
+  })
+
+  it("switches to a branch picked by name", async () => {
+    const onSwitch = vi.fn()
+    const loadBranches = vi.fn(() => Promise.resolve(["main", "feature/x"]))
+    render({ ...status, version: "0.2.44" }, onSwitch, { loadBranches })
+    openDialog()
+    act(() => button("Branch").click())
+    await act(async () => {})
+    expect(loadBranches).toHaveBeenCalledTimes(1)
+    expect(button("Switch to branch").disabled).toBe(true)
+    typeBranch("feature/x")
+    expect(container.textContent).toContain("v0.2.44 → feature/x")
+    expect((container.querySelector("a") as HTMLAnchorElement).href).toBe(
+      "https://github.com/almond-bot/axol/compare/v0.2.44...feature/x"
+    )
+    act(() => button("Switch to branch").click())
+    expect(onSwitch).toHaveBeenCalledWith({ channel: "branch", branch: "feature/x" })
+  })
+
+  it("refuses a bad branch name and the branch already installed", () => {
+    render({ ...status, channel: "branch", branch: "feature/x", commit: "1111111aaaa" }, () => {})
+    openDialog()
+    act(() => button("Branch").click())
+    expect(container.textContent).toContain("The robot already runs this.")
+    expect(button("Switch to branch").disabled).toBe(true)
+    typeBranch("bad name")
+    expect(container.textContent).toContain("Branch names use letters")
+    expect(button("Switch to branch").disabled).toBe(true)
+  })
+
+  it("lets the operator type a branch when the list can't load", async () => {
+    render(status, () => {}, { loadBranches: () => Promise.reject(new Error("offline")) })
+    openDialog()
+    act(() => button("Branch").click())
+    await act(async () => {})
+    expect(container.textContent).toContain("Could not list the branches. Type the branch name.")
+    typeBranch("feature/y")
+    expect(button("Switch to branch").disabled).toBe(false)
   })
 
   it("can't switch to release before the latest release is known", () => {
-    render({ ...status, channel: "main", remoteVersion: null }, () => {})
-    act(() => buttons("Switch to release")[0].click())
+    render({ ...status, channel: "main", branch: "main", remoteVersion: null }, () => {})
+    openDialog()
     expect(container.textContent).toContain("The latest release is not known yet.")
-    expect(confirm("Switch to release")!.disabled).toBe(true)
+    expect(button("Switch to release").disabled).toBe(true)
   })
 
   it("can't switch while an operation is running", () => {
     render(status, () => {}, { opRunning: true })
-    act(() => buttons("Switch to main")[0].click())
+    openDialog()
     expect(container.textContent).toContain("An operation is running. Stop it first.")
-    expect(confirm("Switch to main")!.disabled).toBe(true)
+    expect(button("Switch to main").disabled).toBe(true)
   })
 
   it("can't switch while an update applies", () => {
     render(status, () => {}, { updating: true })
-    expect(buttons("Switch to main")[0].disabled).toBe(true)
+    expect(button("Change channel").disabled).toBe(true)
   })
 })

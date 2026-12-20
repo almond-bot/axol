@@ -43,6 +43,8 @@ export interface CommandSpec {
   category: string
   simCapable: boolean
   requiresHardware: boolean
+  /** Needs the motors' CAN bus (false for a camera-only operation). Older hosts omit it. */
+  usesCanBus?: boolean
   available: boolean
   error: string | null
   schema: SchemaNode[]
@@ -225,9 +227,16 @@ export type UpdateState = "idle" | "updating" | "error"
 
 /**
  * Where the robot software comes from: the latest release (PyPI, the
- * installer's default) or the head of the main branch.
+ * installer's default), the head of the main branch, or the head of another
+ * branch.
  */
-export type UpdateChannel = "release" | "main"
+export type UpdateChannel = "release" | "main" | "branch"
+
+/** A channel to switch to; `branch` names the branch on the branch channel. */
+export interface UpdateTarget {
+  channel: UpdateChannel
+  branch?: string | null
+}
 
 /** Current step while an update is applying; null when not updating. */
 export type UpdatePhase = "upgrading" | "provisioning" | "restarting" | "rebooting"
@@ -237,14 +246,21 @@ export interface UpdateStatus {
   enabled: boolean
   /** The channel the install follows. Absent on older hosts (release only). */
   channel?: UpdateChannel
+  /** The branch a main or branch install tracks; null on release. Absent on older hosts. */
+  branch?: string | null
   /** Installed release version, e.g. "0.1.2". */
   version: string | null
   /** Installed git commit; null for a PyPI release install. Absent on older hosts. */
   commit?: string | null
   /** Latest release version (highest vX.Y.Z tag), or null until first resolved/offline. */
   remoteVersion: string | null
-  /** Head commit of main, or null until first resolved/offline. Absent on older hosts. */
+  /**
+   * Head commit of the tracked branch (main on a release install), or null
+   * until first resolved/offline. Absent on older hosts.
+   */
   remoteCommit?: string | null
+  /** Head commit of main, or null until first resolved/offline. Absent on older hosts. */
+  mainCommit?: string | null
   /**
    * Newer code exists on the installed channel: a higher release version, or
    * (on main) a different head commit.
@@ -258,6 +274,8 @@ export interface UpdateStatus {
    * `channel` during a channel switch. Null otherwise. Absent on older hosts.
    */
   target?: UpdateChannel | null
+  /** The branch being installed when `target` is "branch". Absent on older hosts. */
+  targetBranch?: string | null
   /** Step while state is "updating" (upgrading/provisioning/restarting/rebooting); else null. */
   phase: UpdatePhase | null
   /** Last update failure, surfaced to the operator; null otherwise. */
@@ -378,17 +396,28 @@ export async function fetchUpdateStatus(force = false): Promise<UpdateStatus> {
 
 /**
  * Trigger the on-demand upgrade; the server restarts onto new code when idle.
- * Pass `channel` to switch between the latest release and main.
+ * Pass `target` to switch to the latest release, main or another branch.
  */
-export async function startUpdate(channel?: UpdateChannel): Promise<{ started: boolean }> {
+export async function startUpdate(target?: UpdateTarget): Promise<{ started: boolean }> {
+  const body = target
+    ? { channel: target.channel, ...(target.channel === "branch" ? { branch: target.branch } : {}) }
+    : null
   return json(
     await fetch(apiUrl("/api/update/start"), {
       method: "POST",
-      ...(channel
-        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel }) }
+      ...(body
+        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
         : {}),
     })
   )
+}
+
+/** Branches the software can switch to, main first. */
+export async function fetchUpdateBranches(refresh = false): Promise<string[]> {
+  const res = await json<{ branches: string[] }>(
+    await fetch(apiUrl(`/api/update/branches${refresh ? "?refresh=1" : ""}`))
+  )
+  return res.branches
 }
 
 /**
@@ -1351,6 +1380,31 @@ export interface PolicyState {
   trackingQuality?: TrackingQuality
 }
 
+/**
+ * How the robot computer keeps Teleop running with no page open: the
+ * cameras, the 3D scene and the IK solver, with the arm motors off. It never
+ * turns the arm motors on: that is the Motors switch.
+ */
+export interface KeepReadyStatus {
+  /** The robot computer starts Teleop by itself. */
+  enabled: boolean
+  /** `paused`: an operator stopped Teleop, and it stays stopped until started. */
+  state: "off" | "paused" | "waiting" | "connecting" | "starting" | "ready"
+  /** Why Teleop isn't running yet, for the operator. */
+  message: string | null
+}
+
+/** The running Teleop's arm motors. */
+export interface MotorsState {
+  on: boolean
+  /** A switch on its way: the arms move to rest first. */
+  changing: "on" | "off" | null
+  /** Why the last switch did not happen. */
+  error: string | null
+  /** Teleop can turn the motors off and keep running (on the robot, not in the simulator). */
+  switchable: boolean
+}
+
 export interface OpStatus {
   running: boolean
   session: SessionInfo | null
@@ -1361,24 +1415,49 @@ export interface OpStatus {
    *  own probe afterwards could not prove them torque-free either, so it
    *  keeps the robot reserved (older hosts omit this). */
   lockout?: boolean
+  /** How the host keeps Teleop ready (absent on a host that predates it). */
+  keepReady?: KeepReadyStatus
+  /** The running Teleop's arm motors; null while no Teleop runs (absent on
+   *  a host that predates the Motors switch). */
+  motors?: MotorsState | null
 }
 
 export async function fetchOpStatus(): Promise<OpStatus> {
   return json(await fetch(apiUrl("/api/op/status")))
 }
 
+/**
+ * Start an operation. With `prepare`, the robot computer first connects the
+ * hardware the run needs (the arms, Jelly's wheels and lift).
+ */
 export async function startOperation(
   op: OperationId,
   args: Record<string, FormValue>,
-  cameras?: CameraSpec
+  cameras?: CameraSpec,
+  prepare = false
 ): Promise<SessionInfo> {
   return json(
     await fetch(apiUrl("/api/op/start"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ op, args, cameras: cameras ?? null }),
+      body: JSON.stringify({ op, args, cameras: cameras ?? null, ...(prepare ? { prepare } : {}) }),
     })
   )
+}
+
+/**
+ * Turn the running Teleop's arm motors on (the arms then move to rest) or
+ * off (after the arms move to rest). Teleop keeps running.
+ */
+export async function setTeleopMotors(on: boolean): Promise<MotorsState> {
+  const answer = await json<{ motors: MotorsState }>(
+    await fetch(apiUrl("/api/teleop/motors"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ on }),
+    })
+  )
+  return answer.motors
 }
 
 /** What a teleop Stop does with the arms: park them, or leave them holding. */
@@ -1646,7 +1725,13 @@ export interface CameraSpec {
   record?: Partial<Record<CameraSlot, BranchSel>>
   /** @deprecated legacy single resolution; read as `stream_resolution`. */
   resolution?: string
+  /** Neural depth model for Teleop's 3D scene, by camera role. A ZED SDK
+   *  mode (`"NEURAL_PLUS"`), or `"auto"` / unset for the computer's default. */
+  depth_models?: Partial<Record<DepthRole, string>>
 }
+
+/** Camera roles a depth model is picked for. */
+export type DepthRole = "head" | "wrist"
 
 /**
  * How long the reachability probe waits before declaring the host absent.
@@ -1681,6 +1766,22 @@ export async function fetchCommands(): Promise<CommandSpec[]> {
 
 export async function fetchSessions(): Promise<SessionInfo[]> {
   return json(await fetch(apiUrl("/api/sessions")))
+}
+
+/** Whether Teleop uses the camera calibration (`/api/calibration/status`). */
+export interface CalibrationUse {
+  /** Teleop places the cameras or the arms from the calibration. */
+  in_use: boolean
+  /** One sentence for the Calibration tab. */
+  message: string
+  /** One sentence per part of the calibration that is left out. */
+  problems?: string[]
+  /** Changes when the robot model Teleop uses changes. Empty without a calibration. */
+  model_id?: string
+}
+
+export async function fetchCalibrationUse(): Promise<CalibrationUse> {
+  return json(await fetch(apiUrl("/api/calibration/status")))
 }
 
 export async function runCommand(
@@ -2052,15 +2153,47 @@ export function parseGripper(value: unknown): GripperType {
     : "parallel"
 }
 
+/** Which Jelly the mobile Axol rides on (the `jelly.design` setting): Jelly
+ * v1, or the smaller Jelly v2. */
+export type JellyDesign = "v1" | "v2"
+
+/** A `jelly.design` value, v1 when unset or unknown. Hosts that predate the
+ * names save Jelly v2 as `parcel` (and v1 as `standard`). */
+export function parseJellyDesign(value: unknown): JellyDesign {
+  return value === "v2" || value === "parcel" ? "v2" : "v1"
+}
+
+/** The camera on each parallel gripper (the `axol.wrist_camera` setting):
+ * the ZED X One S, or a ZED X Nano on its own mount. */
+export type WristCamera = "zed_x_one_s" | "zed_x_nano"
+
+/** An `axol.wrist_camera` value, the ZED X One S when unset or unknown. */
+export function parseWristCamera(value: unknown): WristCamera {
+  return value === "zed_x_nano" ? "zed_x_nano" : "zed_x_one_s"
+}
+
 /**
  * URL of an Axol version's URDF (meshes resolve relative to it via /api/urdf/…).
- * The mobile Axol has one per gripper; the classic one shows the parallel
- * gripper for either.
+ * Each Jelly has one per gripper. With the parallel gripper, every version but
+ * the classic one has one per wrist camera.
  */
-export function urdfUrl(model: AxolModel = "classic", gripper: GripperType = "parallel"): string {
-  const file =
-    model === "mobile" && gripper === "parcel" ? "axol_jelly_parcel.urdf" : URDF_FILES[model]
-  return apiUrl(`/api/urdf/${file}`)
+export function urdfUrl(
+  model: AxolModel = "classic",
+  gripper: GripperType = "parallel",
+  jelly: JellyDesign = "v1",
+  camera: WristCamera = "zed_x_one_s",
+  /** The calibrated model's id, so a changed calibration is fetched again. */
+  version = ""
+): string {
+  let file = URDF_FILES[model]
+  const v2 = model === "mobile" && jelly === "v2"
+  if (model === "mobile" && gripper === "parcel") {
+    file = v2 ? "axol_jelly_v2_parcel.urdf" : "axol_jelly_parcel.urdf"
+  } else if (model !== "classic") {
+    if (v2) file = "axol_jelly_v2.urdf"
+    if (camera === "zed_x_nano") file = file.replace(/\.urdf$/, "_nano.urdf")
+  }
+  return apiUrl(`/api/urdf/${file}${version ? `?v=${encodeURIComponent(version)}` : ""}`)
 }
 
 export function cameraSerials(spec: CameraSpec, mantis?: boolean): Record<CameraSlot, string> {
@@ -2336,8 +2469,8 @@ export interface OperationMeta {
 export const OPERATIONS: OperationMeta[] = [
   {
     id: "teleop",
-    label: "Teleoperation",
-    description: "Drive Axol from a VR headset. Mantis works with Quest or Lighthouse tracking.",
+    label: "Teleop",
+    description: "Drive Axol from this page, or connect a VR headset.",
     fields: ["sim"],
     suggestedFields: [],
     strictFields: [],
@@ -2448,9 +2581,10 @@ export function operationsFromCommands(specs: CommandSpec[]): OperationMeta[] {
     fields: s.perRunFields ?? [],
     suggestedFields: s.suggestedFields ?? [],
     strictFields: s.strictFields ?? [],
-    // Every in-process operation drives the arms; only a sim run doesn't, and
-    // that's decided per run from simFlag.
-    requiresRobot: true,
+    // Every in-process operation drives the arms, except one that leaves the
+    // motors' bus alone (Sensors streams only the cameras). A sim run doesn't
+    // either, and that's decided per run from simFlag.
+    requiresRobot: s.usesCanBus !== false,
     requiresCameras: Boolean(s.requiresCameras),
     simCapable: s.simCapable,
     simFlag: s.simFlag ?? null,

@@ -4,6 +4,7 @@ import {
   type CameraDevice,
   type CameraSlot,
   type CameraSpec,
+  type DepthRole,
   type StereoEyes,
 } from "./supervisor"
 
@@ -79,5 +80,16 @@ export function materializeCameraSpec(
     record_resolution: spec.record_resolution || "SVGA",
     stream: outStream,
     record: outRecord,
+    ...depthModels(spec),
   }
+}
+
+/** The depth model picked per camera role; "auto" (the computer's default) is left out. */
+function depthModels(spec: CameraSpec): Pick<CameraSpec, "depth_models"> {
+  const picked = Object.entries(spec.depth_models ?? {}).filter(
+    ([, model]) => typeof model === "string" && model !== "" && model !== "auto"
+  )
+  return picked.length
+    ? { depth_models: Object.fromEntries(picked) as Partial<Record<DepthRole, string>> }
+    : {}
 }

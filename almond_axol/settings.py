@@ -46,6 +46,8 @@ __all__ = [
     "shared_config",
     "shared_mantis_can_channels",
     "shared_overlay",
+    "resolve_jelly_design",
+    "resolve_wrist_camera",
     "resolve_robot_model",
     "store_path",
 ]
@@ -283,3 +285,42 @@ def resolve_gripper(
     if gripper is None:
         gripper = shared_axol_config(store).gripper
     return normalize_gripper(gripper)
+
+
+def resolve_wrist_camera(
+    camera: str | None = None, *, store: SettingsStore | None = None
+) -> str:
+    """Which camera rides on each parallel gripper: ``camera`` if given, else
+    the saved one.
+
+    An explicit value (``KinematicsConfig.wrist_camera``, set by teleop from
+    ``AxolConfig.wrist_camera``) wins and is validated; otherwise it is the
+    ``axol.wrist_camera`` saved in the shared settings (``"zed_x_one_s"``
+    unless the control panel or ``--axol.wrist_camera`` changed it). It
+    selects the URDF (:func:`almond_axol.constants.urdf_path`).
+    """
+    from .constants import normalize_wrist_camera
+
+    if camera is None:
+        camera = shared_axol_config(store).wrist_camera
+    return normalize_wrist_camera(camera)
+
+
+def resolve_jelly_design(
+    design: str | None = None, *, store: SettingsStore | None = None
+) -> str:
+    """Which Jelly the robot rides on: ``design`` if given, else the saved one.
+
+    An explicit value (``KinematicsConfig.jelly_design``, set by teleop from
+    ``JellyConfig.design``) wins and is validated; otherwise it is the
+    ``jelly.design`` saved in the shared settings (``"v1"`` unless the
+    control panel or ``--jelly.design`` changed it). It selects the mobile
+    Axol's URDF (:func:`almond_axol.constants.urdf_path`).
+    """
+    from .constants import normalize_jelly_design
+
+    if design is None:
+        from .robot.jelly import JellyConfig
+
+        design = shared_config(JellyConfig, "teleop", "jelly", store=store).design
+    return normalize_jelly_design(design)

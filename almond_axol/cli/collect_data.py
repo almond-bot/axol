@@ -91,7 +91,11 @@ from ..lerobot.camera.configuration_zed import (
     ZedCameraConfig,
     resolution_for_dims,
 )
-from ..lerobot.robot.config_axol import AxolRobotConfig, require_matching_ik_backend
+from ..lerobot.robot.config_axol import (
+    AxolRobotConfig,
+    require_bundled_ik_model,
+    require_matching_ik_backend,
+)
 from ..lerobot.rollout import arms_reporting
 from ..lerobot.teleop.config_vr import AxolVRTeleopConfig
 from ..mantis.quality import EpisodeTrackingQuality, quality_ready
@@ -885,7 +889,7 @@ def _start_mcap_recorder(
     from ..recording.mcap.topics import parse_frame_names, parse_topic_names
     from ..robot.identity import hub_serial
     from ..robot.jelly import WHEEL_SIGNS, drive_settings
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..zed.calibration import SETTINGS_DIR
 
     axol = getattr(robot, "axol", None)
@@ -932,7 +936,14 @@ def _start_mcap_recorder(
         raw_meta={src: m for src, m in relay.raw_meta.items() if src in expected},
         config={
             "dataset_root": str(dataset_root),
-            "urdf_path": str(camera_urdf_path(model, gripper=gripper)),
+            "urdf_path": str(
+                camera_urdf_path(
+                    model,
+                    gripper=gripper,
+                    jelly=resolve_jelly_design(),
+                    wrist_camera=axol_cfg.wrist_camera,
+                )
+            ),
             "calibration_dir": str(SETTINGS_DIR),
             "has_gripper": bool(axol_cfg.has_gripper),
             "jelly_wheels": bool(jelly is not None and jelly.has_wheels),
@@ -2137,6 +2148,8 @@ def _run_session(
         require_matching_ik_backend(
             cfg.robot_config, cfg.teleop_config.kinematics_config.backend
         )
+        # And the same arm model: the robot's side uses the bundled one.
+        require_bundled_ik_model(cfg.teleop_config.kinematics_config)
 
     # The teleop's action keys must match the robot's: propagate the SKU's
     # gripper capability so the gripperless SKU records no gripper channels.

@@ -393,7 +393,7 @@ class VRStartupIntegrityTest(unittest.IsolatedAsyncioTestCase):
         teleop = self._teleop(server)
         positions = [0.0] * 8
         teleop._robot.get_positions = AsyncMock(return_value=(positions, positions))
-        teleop._config = object()
+        teleop._config = SimpleNamespace(start_motors=True)
         teleop._kinematics_config = object()
         teleop._core = SimpleNamespace(set_initial_grips=Mock())
 

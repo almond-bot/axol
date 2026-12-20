@@ -37,6 +37,7 @@ _LIMIT_FIELDS = (
     "checks.arm_translation_rmse_mm",
     "checks.arm_rotation_rmse_deg",
     "checks.max_joint_offset_deg",
+    "checks.max_arm_mount_deg",
     "checks.median_px",
     "checks.p95_px",
 )
@@ -145,11 +146,15 @@ class CommandTest(unittest.TestCase):
                 "board.squares_y",
                 "board.square_mm",
                 "board.marker_mm",
+                "wall",
                 *_LIMIT_FIELDS,
                 "web_prompts",
             ],
         )
         self.assertEqual(nodes["board.id"]["label"], "Board ID")
+        # The wall step is a switch, off unless the operator turns it on.
+        self.assertEqual(nodes["wall"]["label"], "Wall step")
+        self.assertIs(nodes["wall"]["default"], False)
         self.assertTrue(nodes["board.id"]["required"])
         self.assertIsNone(nodes["board.id"]["default"])
         self.assertEqual(schema.required, ["board.id"])
@@ -186,9 +191,19 @@ class CommandTest(unittest.TestCase):
             ],
         )  # fmt: skip
 
-    def test_it_is_a_diagnostics_test_that_owns_the_arms_and_cameras(self) -> None:
+    def test_the_wall_step_reaches_the_command_line(self) -> None:
+        argv = commands.build_argv(
+            "calibration.cameras", {"board.id": "A3-01", "wall": True}
+        )
+        self.assertEqual(argv, ["--board.id", "A3-01", "--wall", "true"])
+        self.assertTrue(parse(CameraCalibrationCmdConfig, argv).wall)
+        self.assertFalse(parse(CameraCalibrationCmdConfig, argv[:2]).wall)
+        # A run records the wall step only when it is on.
+        self.assertFalse(robot_mod.RobotPlan().wall)
+
+    def test_it_is_a_calibration_card_that_owns_the_arms_and_cameras(self) -> None:
         cmd = commands.COMMANDS["calibration.cameras"]
-        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "test"))
+        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "calibration"))
         self.assertFalse(cmd.is_operation)
         self.assertTrue(cmd.uses_can_bus and cmd.drives_motors)
         self.assertTrue(cmd.uses_cameras and cmd.requires_cameras)
@@ -203,12 +218,20 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             restrict_schema(schema, {"b": {}})
 
-    def test_form_fields_are_for_draccus_commands(self) -> None:
-        with self.assertRaises(ValueError):
-            commands.CommandDef(
-                "x", "x", "X", "", "Diagnostics", "argparse", lambda: None,
-                form_fields={"a": {}},
-            )  # fmt: skip
+    def test_factory_card_shows_three_fields(self) -> None:
+        cmd = commands.COMMANDS["tune.factory"]
+        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "calibration"))
+        schema = commands.get_schema("tune.factory")
+        self.assertEqual(
+            [node["key"] for node in schema.nodes], ["arms", "velocities", "hub_serial"]
+        )
+        self.assertEqual(
+            commands.build_argv(
+                "tune.factory",
+                {"arms": "left", "velocities": "1 5", "hub_serial": "HUB", "mass": "1"},
+            ),
+            ["--arms", "left", "--velocities", "1", "5", "--hub-serial", "HUB"],
+        )
 
 
 def _session(web: bool) -> Any:
@@ -524,6 +547,67 @@ class CollectConfigTest(unittest.TestCase):
         self.assertEqual(cfg.format, "mcap")
         # Every frame a keyframe, whatever the recording settings say.
         self.assertEqual(cfg.mcap_keyframe_interval, 1)
+
+
+class StereoWristTest(unittest.TestCase):
+    """A robot with ZED X Nano (stereo) wrist cameras on Jelly v2."""
+
+    def _config(self, record: object) -> object:
+        import tempfile
+
+        from almond_axol.camera_calibration import robot as robot_mod
+        from almond_axol.serve import runner
+        from almond_axol.serve.settings import SettingsStore
+
+        serials = {"overhead": 51000001, "left_arm": 97000002, "right_arm": 91000003}
+        saved = {
+            "values": {},
+            "cameras": {
+                "serials": {slot: str(sn) for slot, sn in serials.items()},
+                "stream_resolution": "HD1200",
+                # Episodes at the small size; the calibration needs the full one.
+                "record_resolution": "SVGA",
+                "stream": {slot: "both" for slot in serials},
+                "record": {
+                    "overhead": "both",
+                    "left_arm": record,
+                    "right_arm": record,
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps(saved))
+            detected = set(serials.values())
+            with mock.patch.object(runner, "stereo_serials", return_value=detected):
+                config = robot_mod.collect_config(SettingsStore(path, strict=True))
+        config.robot_config.apply_detected_stereo(detected)
+        return config
+
+    def test_each_wrist_records_its_left_eye_under_its_plain_name(self) -> None:
+        # With both eyes of the wrists saved for recording, episodes get
+        # left_arm_left and left_arm_right; the calibration looks for left_arm.
+        for record in ("both", "left", "right", True):
+            with self.subTest(record=record):
+                config = self._config(record)
+                self.assertEqual(config.dataset_resolution, "HD1200")
+                for cam in config.robot_config.cameras.values():
+                    self.assertEqual((cam.width, cam.height), (1920, 1200))
+                cams = config.robot_config.observation_cameras()
+                self.assertTrue({"left_arm", "right_arm", "overhead_left"} <= set(cams))
+                self.assertEqual(cams["left_arm"][1], "left")
+                self.assertEqual(cams["right_arm"][1], "left")
+
+    def test_the_camera_tools_load_the_jelly_the_robot_rides_on(self) -> None:
+        from almond_axol.constants import camera_urdf_path
+
+        def name(**options: str) -> str:
+            return camera_urdf_path("mobile", gripper="parallel", **options).name
+
+        self.assertEqual(
+            name(jelly="v2", wrist_camera="zed_x_nano"), "axol_jelly_v2_nano.urdf"
+        )
+        self.assertEqual(name(wrist_camera="zed_x_nano"), "axol_jelly_nano.urdf")
 
 
 class SavedRecordingsTest(unittest.TestCase):

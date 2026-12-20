@@ -15,18 +15,22 @@ def add_side_and_channel_arguments(
 ) -> None:
     """Register the shared arm selector plus the CAN interface override.
 
-    ``--l`` / ``--r`` pick which arm (and therefore which Axol hub CAN
-    interface) the command talks to; ``--channel`` overrides the interface
-    name for setups without the Axol hub CAN adapter (e.g. a generic
-    single-channel adapter enumerated as ``can0``).
+    ``--l`` / ``--r`` pick which arm the command talks to, on the interface
+    the robot's settings map that arm to (the Axol hub's by default, or a
+    direct interface such as ``can0`` found by ``can.setup``); ``--channel``
+    overrides the interface name for one run.
 
     ``channel_replaces_side`` is for per-motor tools that also serve a motor
     outside any arm (a test stand): ``--channel`` alone is then enough, and
     :func:`resolve_channel` asks for one of the two when both are missing.
     """
     side = parser.add_mutually_exclusive_group(required=not channel_replaces_side)
-    side.add_argument("--l", action="store_true", help=f"Left side ({CAN_LEFT})")
-    side.add_argument("--r", action="store_true", help=f"Right side ({CAN_RIGHT})")
+    side.add_argument(
+        "--l", action="store_true", help=f"Left side (default {CAN_LEFT})"
+    )
+    side.add_argument(
+        "--r", action="store_true", help=f"Right side (default {CAN_RIGHT})"
+    )
     if supports_mantis:
         parser.add_argument(
             "--target",
@@ -58,4 +62,20 @@ def resolve_channel(args: argparse.Namespace) -> str:
         raise SystemExit("error: pick an arm with --l or --r, or a bus with --channel.")
     if getattr(args, "target", "axol") == "mantis":
         return CAN_MANTIS_LEFT if args.l else CAN_MANTIS_RIGHT
-    return CAN_LEFT if args.l else CAN_RIGHT
+    return configured_arm_channel("left" if args.l else "right")
+
+
+def configured_arm_channel(side: str) -> str:
+    """The interface the robot's settings map an arm to, else the hub's name.
+
+    An arm turned off in the settings (``null``) still resolves to the hub
+    name: a maintenance command names its arm explicitly.
+    """
+    default = CAN_LEFT if side == "left" else CAN_RIGHT
+    try:
+        from ...serve.settings import SettingsStore
+
+        left, right = SettingsStore().can_channels()
+    except Exception:  # noqa: BLE001 - unreadable settings mean the defaults
+        return default
+    return (left if side == "left" else right) or default

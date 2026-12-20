@@ -50,16 +50,22 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from ..constants import (
     GRIPPER_ALIASES,
     GRIPPER_MAX_TORQUE,
     GRIPPER_TYPES,
+    JELLY_DESIGN_ALIASES,
+    JELLY_DESIGNS,
     PARCEL_GRIPPERS,
+    WRIST_CAMERAS,
     normalize_gripper,
+    normalize_jelly_design,
+    normalize_wrist_camera,
 )
 from ..tracker.trigger import validate_trigger_full_scale
 from ..utils.can_channels import require_distinct_axol_channels, require_mantis_channels
@@ -203,6 +209,10 @@ SECTIONS: tuple[Section, ...] = (
     Section(key="mantis", label="Mantis"),
     Section(key="recording", label="Recording"),
     Section(key="system", label="System"),
+    # -- read by the control panel and nav.run themselves, not by an op ------
+    Section(key="nav", label="Navigation"),
+    # -- read by the chat's vision model (servo/runner.py), not by an op -----
+    Section(key="agent", label="Chat"),
 )
 
 _SECTIONS_BY_KEY: dict[str, Section] = {s.key: s for s in SECTIONS}
@@ -223,6 +233,18 @@ def _validate_gripper_torque(key: str, value: Any) -> float:
     return torque
 
 
+# ``system.keep_teleop_ready``. Off unless an operator turns it on: the agent
+# page starts Teleop itself when it opens on an idle robot.
+KEEP_TELEOP_READY_MODES: tuple[str, ...] = ("off", "on")
+
+
+def keep_teleop_ready(values: dict[str, Any]) -> bool:
+    """Whether the installed service keeps Teleop ready, from the saved
+    settings ``values``. Only ``on`` does (an earlier ``auto`` reads as off)."""
+    mode = str(values.get("system.keep_teleop_ready") or "off").strip().lower()
+    return mode == "on"
+
+
 @dataclass(frozen=True)
 class SettingDef:
     """One curated setting: how it renders and (if irregular) what it drives.
@@ -237,7 +259,8 @@ class SettingDef:
     describes what actually happens when the config default is ``None``
     (e.g. "the LeRobot cache dir", "inference runs locally") — shown as the
     placeholder instead of an unhelpful "unset"; a callable is resolved on
-    the serve host.
+    the serve host. ``default`` is the value of a setting no op config
+    declares (one the panel or a command reads itself).
     """
 
     key: str
@@ -248,6 +271,7 @@ class SettingDef:
     options: tuple[str, ...] | None = None
     ui: dict[str, Any] = field(default_factory=dict)
     effective_default: "str | Callable[[], str] | None" = None
+    default: Any = None
 
 
 @dataclass(frozen=True)
@@ -467,10 +491,23 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 help=(
                     "The gripper fitted to both arms. parallel is the stock two-finger "
                     "gripper. parcel_v1 and parcel_v2 are the two versions of the "
-                    "hinged-plate parcel gripper, which adds box mode settings to "
-                    "Teleop & VR. If the parcel jaws stay closed after startup, "
-                    "select the other version."
+                    "hinged-plate parcel gripper. If the parcel jaws stay closed "
+                    "after startup, select the other version."
                 ),
+            ),
+            SettingDef(
+                key="axol.wrist_camera",
+                label="Wrist camera",
+                type="select",
+                options=WRIST_CAMERAS,
+                help=(
+                    "The camera on each parallel gripper. zed_x_one_s is the "
+                    "Camera Kit's ZED X One S. zed_x_nano is a ZED X Nano on its "
+                    "own mount. Axol uses it to keep the arms from hitting the "
+                    "cameras and to place their images, and the 3D views show it. "
+                    "Only a ZED X Nano adds depth to the 3D scene."
+                ),
+                ui={"showWhen": {"key": "axol.gripper", "oneOf": ["parallel"]}},
             ),
             SettingDef(
                 key="axol.left.gripper.torque_limit",
@@ -501,12 +538,12 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 label="Axol arms",
                 type="boolean",
                 help=(
-                    "Drive Axol's arms in teleoperation and Jog. Turn off to drive only "
-                    "Jelly, with or without the arms connected. Data collection and "
-                    "policies always use the arms."
+                    "Drive Axol's arms in Teleop. Turn off to drive only Jelly, with "
+                    "or without the arms connected. Data collection and policies "
+                    "always use the arms."
                 ),
-                # Jog inherits gravity-comp's table (settings_like) and adds
-                # this one target of its own (see targets_for).
+                # ``jog`` is Teleop's old id (settings_like="teleop"); its
+                # entry stays for settings files and panels that name it.
                 targets={"teleop": ("arms",), "jog": ("arms",)},
             ),
             SettingDef(
@@ -583,19 +620,30 @@ SETTINGS: tuple[SettingCategory, ...] = (
         key="jelly",
         label="Jelly",
         description=(
-            "Which parts of Jelly teleoperation drives. Axol detects Jelly when it is "
-            "attached. Use these switches to turn parts off."
+            "Which Jelly this is, and which parts of it teleoperation drives. Axol "
+            "detects Jelly when it is attached. Use these switches to turn parts off."
         ),
         settings=(
+            SettingDef(
+                key="jelly.design",
+                label="Jelly type",
+                type="select",
+                options=JELLY_DESIGNS,
+                help=(
+                    "Which Jelly Axol rides on: v1 is Jelly v1, and v2 is Jelly v2, "
+                    "the smaller base with a lidar. "
+                    "Axol uses it to keep the arms from hitting Jelly, and the 3D "
+                    "views show it."
+                ),
+            ),
             SettingDef(
                 key="jelly.wheels",
                 label="Jelly wheels",
                 type="boolean",
                 help=(
-                    "Drive Jelly's wheels when they are attached. The left stick moves "
-                    "the base and the right stick turns it. A policy never drives "
-                    "Jelly. To record the lift and wheels, turn on Record Jelly. Set "
-                    "speeds and heading hold in Jelly's Parameters tab."
+                    "Drive Jelly's wheels when they are attached. On a game "
+                    "controller, the left stick moves the base and the right stick "
+                    "turns it. A policy never drives Jelly."
                 ),
             ),
             SettingDef(
@@ -603,9 +651,9 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 label="Jelly lift",
                 type="boolean",
                 help=(
-                    "Run Jelly's lift from the stick clicks when its controller is "
-                    "attached: left lowers, right raises. Turn off to leave the lift "
-                    "still even when it is attached."
+                    "Move Jelly's lift when its controller is attached. On a game "
+                    "controller, D-pad up raises it and D-pad down lowers it. Turn "
+                    "off to leave the lift still even when it is attached."
                 ),
             ),
         ),
@@ -860,7 +908,8 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 help=(
                     "How far below the shoulders the box is held when you press A "
                     "to stow it. The arms square the box up, bring it in to the "
-                    "chest at this height, then hold it so you can drive."
+                    "chest at this height, then hold it so you can drive. With "
+                    "Jelly's lift too low for that, the box goes to shoulder height."
                 ),
                 targets={
                     "teleop": ("teleop.box_stow_height",),
@@ -1020,8 +1069,7 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 help=(
                     "jax (the default) uses the Pyroki solver. mink uses the MuJoCo "
                     "solver for teleop tracking, Cartesian policy actions, and "
-                    "Cartesian return-to-rest and park paths. The weights in this "
-                    "section tune jax only."
+                    "Cartesian return-to-rest and park paths."
                 ),
                 # One switch for both config fields that name the backend.
                 # collect-dagger inherits collect-data's (settings_like).
@@ -1034,6 +1082,17 @@ SETTINGS: tuple[SettingCategory, ...] = (
                     "run-policy": (f"{_ROBOT}.cartesian_controller",),
                     "replay-dataset": (f"{_ROBOT}.cartesian_controller",),
                 },
+            ),
+            SettingDef(
+                key="kinematics.use_calibration",
+                label="Use camera calibration",
+                type="boolean",
+                help=(
+                    "Teleop places the cameras and the arms from this robot's "
+                    "camera calibration. Turn it off to use the positions from "
+                    "CAD. It applies the next time Teleop starts."
+                ),
+                targets={"teleop": ("kinematics.use_calibration",)},
             ),
             SettingDef(
                 key="kinematics.pos_weight",
@@ -1354,6 +1413,28 @@ SETTINGS: tuple[SettingCategory, ...] = (
         ),
     ),
     SettingCategory(
+        key="navigation",
+        label="Navigation",
+        description="Driving Axol on Jelly to waypoints on a saved lidar map.",
+        settings=(
+            SettingDef(
+                key="nav.map_upkeep",
+                label="Keep maps up to date",
+                type="boolean",
+                help=(
+                    "Update a saved map with lasting changes the robot sees while it "
+                    "drives on the map, such as moved furniture. A change is saved "
+                    "only after the robot sees it on 3 separate visits over at least "
+                    "10 minutes. The map's last 5 versions are kept, so you can undo "
+                    "a change."
+                ),
+                # Read by the control panel's map and by nav.run, not an op.
+                targets={},
+                default=False,
+            ),
+        ),
+    ),
+    SettingCategory(
         key="system",
         label="System",
         description="Logging and diagnostics.",
@@ -1375,12 +1456,55 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 effective_default="axol",
             ),
             SettingDef(
+                key="system.keep_teleop_ready",
+                label="Keep Teleop ready",
+                type="select",
+                options=KEEP_TELEOP_READY_MODES,
+                help=(
+                    "Keep Teleop running with the arm motors off when nothing else "
+                    "runs, so the cameras and the 3D scene are always up. A change "
+                    "applies the next time the robot computer starts."
+                ),
+                # Read by `axol serve` at start, not an op.
+                targets={},
+                default="off",
+            ),
+            SettingDef(
                 key="system.log_level",
                 label="Log level",
                 type="select",
                 options=("DEBUG", "INFO", "WARNING", "ERROR"),
                 help="Verbosity of the operation log shown in the console.",
                 targets=_all_ops("log_level"),
+            ),
+            SettingDef(
+                key="agent.max_push_n",
+                label="Most push by feel (N)",
+                type="number",
+                help=(
+                    "The hardest the chat may push, pull or press with a gripper, "
+                    "from 2 to 25 N. 10 N is about the weight of a 1 L bottle. "
+                    "Raise it for a stiff door or a tight plug."
+                ),
+                ui={"widget": "slider", "min": 2, "max": 25, "step": 1},
+                # Read by the chat's moves in contact, not an op.
+                targets={},
+                default=10,
+            ),
+            SettingDef(
+                key="agent.vision_model",
+                label="Vision model",
+                type="select",
+                options=("sam3", "sam2-small", "sam2-tiny"),
+                help=(
+                    "The model the chat finds and follows objects with. sam3 is "
+                    "the most careful. sam2-small and sam2-tiny are faster and miss "
+                    "more. A change applies the next time the chat looks for an "
+                    "object."
+                ),
+                # Read by the servo's runner, not an op.
+                targets={},
+                default="sam3",
             ),
         ),
     ),
@@ -1401,7 +1525,7 @@ def targets_for(key: str, op: str, own_op: str | None = None) -> tuple[str, ...]
     ``own_op`` is the operation actually starting when ``op`` is the table it
     inherits (``settings_like``). A curated setting that names ``own_op`` in
     its ``targets`` uses that entry, so an aliased op can take a setting its
-    parent doesn't have (jog's ``arms``, under gravity-comp's table).
+    parent doesn't have.
     """
     setting = _SETTINGS_BY_KEY.get(key)
     if setting is not None and setting.targets is not None:
@@ -1464,6 +1588,9 @@ _LEGACY_KEYS: dict[str, tuple[str, ...]] = {
     "vr_teleop.tracker_key": ("mantis.quest_tracker_key",),
     # Box mode's tool select, superseded by the robot-wide axol.gripper.
     "teleop.box_tool": (),
+    # The scene's depth source (stereo or neural): the scene always uses
+    # neural depth.
+    "teleop.scene_depth": (),
 }
 
 
@@ -1664,7 +1791,7 @@ def settings_schema() -> list[dict[str, Any]]:
                 for op in (*_OPS, "diag.lift-cycle")
                 if (keys := targets_for(s.key, op))
             }
-            default: Any = None
+            default: Any = s.default
             for op, keys in targets.items():
                 leaf = defaults.get(op, {}).get(keys[0])
                 if leaf is not None:
@@ -1729,9 +1856,46 @@ class SettingsStore:
         self._path = path
         self._strict = strict
         self._lock = threading.Lock()
+        # Identity of the file last read or written. Another process (a CLI
+        # save, a calibration, a hand edit) may rewrite the
+        # file while serve runs; a changed stamp re-reads it so serve neither
+        # serves stale values nor overwrites that change on its next save.
+        self._stamp = self._file_stamp()
         self._data = self._load()
 
+    def _file_stamp(self) -> tuple[int, int, int] | None:
+        try:
+            st = self._path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the lock, first picking up a file another process rewrote."""
+        with self._lock:
+            stamp = self._file_stamp()
+            if stamp is not None and stamp != self._stamp:
+                self._stamp = stamp
+                try:
+                    self._data = self._read()
+                except Exception:  # noqa: BLE001 - keep serving the last good copy
+                    _logger.exception(
+                        "failed to re-read %s; keeping the loaded settings", self._path
+                    )
+            yield
+
     def _load(self) -> dict[str, Any]:
+        try:
+            return self._read()
+        except Exception:  # noqa: BLE001 - a corrupt file must not kill serve
+            if self._strict:
+                raise
+            _logger.exception("failed to load %s; starting empty", self._path)
+        return {"values": {}, "cameras": None}
+
+    def _read(self) -> dict[str, Any]:
+        """Parse the file; a missing file is an empty store, anything else raises."""
         try:
             raw = json.loads(secure_read_text(self._path))
             if isinstance(raw, dict):
@@ -1758,10 +1922,6 @@ class SettingsStore:
                 return {"values": values, "cameras": raw.get("cameras")}
         except FileNotFoundError:
             pass
-        except Exception:  # noqa: BLE001 - a corrupt file must not kill serve
-            if self._strict:
-                raise
-            _logger.exception("failed to load %s; starting empty", self._path)
         return {"values": {}, "cameras": None}
 
     def _repair_mantis_source(self, values: dict[str, Any]) -> None:
@@ -1784,7 +1944,8 @@ class SettingsStore:
 
     @staticmethod
     def _rename_gripper(values: dict[str, Any]) -> None:
-        """Read a gripper saved under an earlier name as its current one.
+        """Read a gripper or Jelly design saved under an earlier name as its
+        current one.
 
         A file saved while there was one parcel gripper names it ``parcel``;
         that gripper is ``parcel_v1`` (:data:`GRIPPER_ALIASES`). Any other
@@ -1793,6 +1954,11 @@ class SettingsStore:
         saved = values.get("axol.gripper")
         if isinstance(saved, str) and saved in GRIPPER_ALIASES:
             values["axol.gripper"] = GRIPPER_ALIASES[saved]
+        # Jelly v1 and v2 were saved as ``standard`` and ``parcel``
+        # (JELLY_DESIGN_ALIASES).
+        design = values.get("jelly.design")
+        if isinstance(design, str) and design in JELLY_DESIGN_ALIASES:
+            values["jelly.design"] = JELLY_DESIGN_ALIASES[design]
 
     def _repair_axol_channels(self, values: dict[str, Any]) -> None:
         """Drop a persisted Axol arm map that the store would refuse to save.
@@ -1838,6 +2004,7 @@ class SettingsStore:
         # nest_tree already orders sections by registry and leaves by name;
         # keep that so the file reads top-down like the config it mirrors.
         secure_atomic_write_json(self._path, self._document_locked(), sort_keys=False)
+        self._stamp = self._file_stamp()
 
     def _document_locked(self) -> dict[str, Any]:
         return {
@@ -1850,7 +2017,7 @@ class SettingsStore:
 
     def snapshot(self) -> dict[str, Any]:
         """Stored values (flat canonical keys) and the camera spec."""
-        with self._lock:
+        with self._locked():
             return {
                 "values": dict(self._data["values"]),
                 "cameras": self._data["cameras"],
@@ -1858,7 +2025,7 @@ class SettingsStore:
 
     def document(self) -> dict[str, Any]:
         """The settings file as written to disk (nested, versioned)."""
-        with self._lock:
+        with self._locked():
             return self._document_locked()
 
     def update(
@@ -1910,6 +2077,16 @@ class SettingsStore:
                         incoming[key] = normalize_gripper(value)
                     except ValueError as exc:
                         raise ValueError(f"{key}: {exc}") from exc
+                if key == "axol.wrist_camera" and value is not None:
+                    try:
+                        incoming[key] = normalize_wrist_camera(value)
+                    except ValueError as exc:
+                        raise ValueError(f"{key}: {exc}") from exc
+                if key == "jelly.design" and value is not None:
+                    try:
+                        incoming[key] = normalize_jelly_design(value)
+                    except ValueError as exc:
+                        raise ValueError(f"{key}: {exc}") from exc
                 if (
                     key == "mantis.source"
                     and value is not None
@@ -1919,7 +2096,7 @@ class SettingsStore:
                         f"{key} must be one of {', '.join(MANTIS_SOURCES)}"
                     )
             values = incoming
-        with self._lock:
+        with self._locked():
             if (
                 values is not None
                 and {
@@ -1977,7 +2154,7 @@ class SettingsStore:
         return self.snapshot()
 
     def cameras(self) -> dict[str, Any] | None:
-        with self._lock:
+        with self._locked():
             cams = self._data["cameras"]
             return dict(cams) if isinstance(cams, dict) else None
 
@@ -1991,13 +2168,13 @@ class SettingsStore:
         adapter chosen once (Settings, or the dashboard's CAN adapter picker)
         applies everywhere.
         """
-        with self._lock:
+        with self._locked():
             values = dict(self._data["values"])
         return _axol_channels_from_values(values)
 
     def mantis_can_channels(self) -> tuple[str | None, str | None]:
         """The handheld rig's persisted (left, right) SocketCAN mapping."""
-        with self._lock:
+        with self._locked():
             values = dict(self._data["values"])
         return _mantis_channels_from_values(values)
 
@@ -2077,7 +2254,7 @@ class SettingsStore:
         gripper motors' pings, and the UI reads the mirrored ``hasGripper``
         field of ``/api/robot/status``.
         """
-        with self._lock:
+        with self._locked():
             value = self._data["values"].get("axol.has_gripper")
         if value is None:
             return True
@@ -2095,7 +2272,7 @@ class SettingsStore:
         """
         target_op = _settings_op(op_id)
         merged: dict[str, Any] = {}
-        with self._lock:
+        with self._locked():
             values = dict(self._data["values"])
         for key, value in values.items():
             if value is None:

@@ -344,6 +344,12 @@ async def _ramp_verified(
                 q[j] = pre[j] + s_frac * span
                 v[j] = ds * span
             await _send_holds(motors, q, v)
+            # After a stall (the event loop busy elsewhere), carry on at the
+            # profile's pace rather than sending the missed steps back to back,
+            # which would rush the joint through them.
+            late = time.monotonic() - (t0 + i / _MOVE_HZ)
+            if late > 1.0 / _MOVE_HZ:
+                t0 += late
             await asyncio.sleep(max(0.0, t0 + i / _MOVE_HZ - time.monotonic()))
     for j in joints:
         motors[j].hold = targets[j]

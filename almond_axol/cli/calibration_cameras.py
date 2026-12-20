@@ -82,6 +82,10 @@ class CameraCalibrationCmdConfig:
     """Check Recording A and B again from the folder a run saved them in,
     without the robot. Saves the calibration file if it passes, as the run
     does. Give the same board settings as the run."""
+    stance_from_lidar: bool = False
+    """With recordings: for recordings saved without how the robot stood,
+    read it from the lidar now. Use it only when the robot hasn't moved since
+    the run."""
     output: str = str(DEFAULT_PATH)
     """Where to save the camera calibration file."""
     sim: bool = False
@@ -92,6 +96,11 @@ class CameraCalibrationCmdConfig:
     """Folder for the evidence packages (one per calibration ID)."""
     checks: ProcedureLimits = field(default_factory=ProcedureLimits)
     """The procedure's pass/fail limits."""
+    wall: bool = False
+    """Add the wall step to each recording: tape the board flat on a wall or
+    the front of a shelf in front of the robot, and the wrist cameras look at
+    it with the arms reaching forward. Use it when the arms work reaching
+    forward, at shelves. Adds about 10 minutes."""
     valid_days: float = VALID_DAYS
     """Days until a calibration expires (0: never)."""
     sim_workers: int = 4
@@ -207,7 +216,7 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
 
@@ -226,7 +235,14 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
         )
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    tree = UrdfTree.load(camera_urdf_path(model, gripper=gripper))
+    tree = UrdfTree.load(
+        camera_urdf_path(
+            model,
+            gripper=gripper,
+            jelly=resolve_jelly_design(cfg.kinematics.jelly_design),
+            wrist_camera=cfg.axol.wrist_camera,
+        )
+    )
     stereo = stereo_serials()
     specs, problems = camera_specs(tree, dict(cfg.cameras), stereo, SETTINGS_DIR)
     for problem in problems:
@@ -362,7 +378,7 @@ def _run_sim(cfg: CameraCalibrationCmdConfig) -> None:
     result = run_session(
         Path(cfg.packages).expanduser() / "sim",
         board,
-        options=SimOptions(workers=max(1, cfg.sim_workers)),
+        options=SimOptions(workers=max(1, cfg.sim_workers), wall=cfg.wall),
         limits=cfg.checks,
         calibration_path=None,
         valid_days=cfg.valid_days,

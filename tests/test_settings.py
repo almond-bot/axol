@@ -262,7 +262,7 @@ class DiagnosticSettingsTest(unittest.TestCase):
         self.assertNotIn("jelly.lift", robot_keys)
         jelly_category = next(c for c in schema if c["key"] == "jelly")
         jelly_keys = [s["key"] for s in jelly_category["settings"]]
-        self.assertEqual(jelly_keys, ["jelly.wheels", "jelly.lift"])
+        self.assertEqual(jelly_keys, ["jelly.design", "jelly.wheels", "jelly.lift"])
         self.assertNotIn("jelly.enabled", robot_keys + jelly_keys)
         for setting in (*robot["settings"], *jelly_category["settings"]):
             if setting["key"] in ("robot.arms", "jelly.wheels", "jelly.lift"):
@@ -311,6 +311,23 @@ class DiagnosticSettingsTest(unittest.TestCase):
             self.assertNotIn("axol.left.gripper.max_speed", values)
             self.assertNotIn("axol.right.gripper.max_speed", values)
 
+    def test_a_saved_scene_depth_choice_is_dropped(self) -> None:
+        # The scene always uses neural depth: a saved stereo/neural choice is
+        # dropped on load and never reaches teleop's argv.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(
+                json.dumps(
+                    {"version": 2, "teleop": {"scene_depth": "stereo", "frequency": 90}}
+                )
+            )
+            store = SettingsStore(path)
+            self.assertNotIn("teleop.scene_depth", store.snapshot()["values"])
+            argv = build_argv("teleop", store.merged_args("teleop", {}))
+            self.assertFalse(any("scene_depth" in arg for arg in argv))
+            store.update(values={"teleop.scene_depth": "neural"})
+            self.assertNotIn("teleop.scene_depth", store.snapshot()["values"])
+
     def test_mantis_source_rejects_and_drops_retired_ultimate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
@@ -356,6 +373,41 @@ class DiagnosticSettingsTest(unittest.TestCase):
             self.assertEqual(store.snapshot()["values"]["axol.gripper"], "parcel_v2")
             store.update(values={"axol.gripper": None})
             self.assertNotIn("axol.gripper", store.snapshot()["values"])
+
+    def test_jelly_saved_as_standard_reads_as_v1(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps({"version": 2, "jelly": {"design": "standard"}}))
+            store = SettingsStore(path)
+            self.assertEqual(store.snapshot()["values"]["jelly.design"], "v1")
+
+    def test_jelly_saved_under_its_earlier_name_reads_as_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps({"version": 2, "jelly": {"design": "parcel"}}))
+            for strict in (False, True):
+                with self.subTest(strict=strict):
+                    store = SettingsStore(path, strict=strict)
+                    self.assertEqual(store.snapshot()["values"]["jelly.design"], "v2")
+            store = SettingsStore(path)
+            store.update(values={"jelly.design": "parcel"})
+            self.assertEqual(json.loads(path.read_text())["jelly"]["design"], "v2")
+            with self.assertRaisesRegex(ValueError, "jelly.design"):
+                store.update(values={"jelly.design": "v3"})
+
+    def test_wrist_camera_is_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            store = SettingsStore(path)
+            store.update(values={"axol.wrist_camera": "zed_x_nano"})
+            self.assertEqual(
+                json.loads(path.read_text())["axol"]["wrist_camera"], "zed_x_nano"
+            )
+            with self.assertRaisesRegex(ValueError, "axol.wrist_camera"):
+                store.update(values={"axol.wrist_camera": "gopro"})
+            self.assertEqual(
+                store.snapshot()["values"]["axol.wrist_camera"], "zed_x_nano"
+            )
 
     def test_update_rejects_unknown_sections_and_curated_only_leaves(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -5,7 +5,7 @@ description: "Tune a joint's firmware position loop (0xA4) with a sine or consta
 
 Tunes the firmware position loop of one joint. This is the controller a joint runs when its `wire_mode` is `a4` (see the [config reference](/cli/configuration)).
 
-The tool streams a sine or a constant-speed triangle to the joint with the firmware gains, speed cap and planner acceleration you choose. It scores how well the joint tracks and how smoothly it creeps, and saves the run for the diagnostics dashboard (**Tuning → Firmware loop**). You can also run it from the dashboard (`axol serve`).
+The tool streams a sine or a constant-speed triangle to the joint with the firmware gains, speed cap and planner acceleration you choose. It scores how well the joint tracks and how smoothly it creeps, and saves the run for the diagnostics dashboard (**Calibration → Firmware loop**). You can also run it from the dashboard (`axol serve`).
 
 [`tune.pid`](/cli/tune-pid) tunes the impedance (MIT) controller instead. Under 0xA4 the motor runs its own cascade of position, speed and current loops, so the settings here are:
 

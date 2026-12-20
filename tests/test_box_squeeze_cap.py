@@ -453,6 +453,8 @@ class TeleopLoopTest(unittest.TestCase):
         teleop._ik_loop_times_lock = threading.Lock()
         teleop._vr_frame_times = []
         teleop._vr_frame_times_lock = threading.Lock()
+        teleop._motors_lock = threading.Lock()
+        teleop._motors_waiters = []
         teleop.step = lambda: (np.zeros(8, np.float32), np.zeros(8, np.float32))
         return teleop
 

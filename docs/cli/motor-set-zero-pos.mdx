@@ -18,6 +18,8 @@ Sets a motor's zero to its current position and saves it to the motor's flash. U
 | `--guided` | Walk through the arm joints and zero each one at an end stop |
 | `--joints j1,j2,…` | Joints to walk in `--guided` mode (default: all seven). The gripper has no zero, because it calibrates itself when enabled |
 
+If the service keeps Teleop ready, stop it before you run this from a terminal: press **Stop** on **Teleop** in the control panel. See [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
+
 ```bash
 axol motor.set-zero-pos --l --id 0x01                        # single motor
 axol motor.set-zero-pos --l --guided                         # all left-arm joints

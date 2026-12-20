@@ -23,6 +23,14 @@ Every sample is stored at its own time, on one clock. Nothing is resampled and n
 4. To save more details with every episode, fill in **Episode metadata** in the same form, as `key=value` pairs separated by commas. For example: `task_id=pick-12, site=lab-2`. On the command line, use `--episode_metadata`. To give one episode its own details, see [Metadata for one episode](#metadata-for-one-episode).
 5. [Calibrate the cameras](/operations/camera-calibration), so episodes place them from measurements.
 
+On the command line, pass the same choices to [`axol collect-data`](/cli/collect-data):
+
+```bash
+axol collect-data --repo_id myorg/pick-place --task "Pick the red cube" \
+    --format mcap --dataset_resolution HD1200 --fps 60 --operator sam \
+    --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
+```
+
 **Streaming resolution** only sets the headset's picture. Collect data captures at the larger of the two resolutions, so you can record at `HD1200` and stream `SVGA` to keep the headset and the Jetson's encoders lighter.
 
 **MCAP video codec**, under **Settings**, then **Recording**, picks the codec: `h264` (the default) plays in a web browser on any computer, and `h265` makes smaller files. On the command line, use `--mcap_video_codec`.

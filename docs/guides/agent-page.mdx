@@ -1,0 +1,495 @@
+---
+title: "Agent page"
+description: "Drive Axol on Jelly v2 from a full-screen 3D view, with the agent, the scene and the lidar map."
+---
+
+The **agent page** is a full-screen browser page made for Axol on Jelly v2 with its lidar. A 3D view of the robot fills the window. The controls, the camera feeds, the settings and the [Agent](/guides/agent) chat float on it. The Host Computer serves the page with [`axol serve`](/cli/serve).
+
+You drive with the mouse, the on-screen buttons, the keyboard or a game controller. The page drives Teleop only. To record data, run a policy or use the diagnostics, use the [control panel](/guides/control-panel).
+
+| Where | What is there |
+|---|---|
+| Top left | The **Motors** switch, the Teleop status, **View from**, **Layers** and **Show cameras**. |
+| Top right | **Cut power** on a Jelly with a safety board, motor health, the battery, **Settings** and **Stop motion**. |
+| Right edge | The control tabs and **Telemetry**. |
+| Bottom right | The round **Agent** button. See [Agent](/guides/agent). |
+
+## Open the page
+
+Install the software with the [one-command install](/installation). The Host Computer then serves the page at boot.
+
+1. On a computer on the same network, open `https://<host-ip>:8001/agent/`.
+2. The first time, your browser warns about the robot's certificate. Accept it.
+
+You can also open [agent.almond.bot](https://agent.almond.bot). It asks for the address of the Host Computer:
+
+1. Under **Connect to Axol**, enter the address, for example `axol.local`, and press **Connect**.
+2. If the page can't reach the Host Computer, press **Authorize certificate**, accept the certificate in the tab that opens, then come back.
+
+The status menu on this page shows the address of the Host Computer it uses. To use another address, press **Change robot computer** in the status menu, enter the address and press **Connect**.
+
+On a development install, start the server yourself with `axol serve`. See [`serve`](/cli/serve).
+
+<Note>
+  Closing the page doesn't stop Teleop or turn the motors off. To turn the arm motors off, turn off **Motors**.
+</Note>
+
+## Start and stop Teleop
+
+When you open the page and nothing else runs on the robot, the page starts Teleop. It connects Axol and Jelly. If Teleop stops while the page is open, it stays stopped: press **Start Teleop** in the status menu to start it again. To keep Teleop running with no browser open, turn on [**Keep Teleop ready**](/guides/control-panel#keep-teleop-ready) in the control panel.
+
+Teleop starts with the arm motors off. The cameras, the 3D scene and the IK solver run all the time. With the arm motors off, you can drive Jelly, watch the cameras and use the map. The arms hang where they are, and the page follows them when you move them by hand.
+
+The Host Computer never turns the arm motors on. They stay off until you turn on **Motors**, also after the Host Computer starts and after an update. The **Motors** switch on the control panel's **Teleop** operation works the same way.
+
+The **Motors** switch is first on the toolbar. The button next to it shows the status in one word. Click the button to open the status menu, which says what the status means.
+
+| Status | What it means | What to do |
+|---|---|---|
+| **Offline** | The page can't reach the Host Computer. | Check that the Host Computer is on and on this network. |
+| **Connecting** | The Host Computer is connecting to the robot. | Wait. |
+| **Waiting** | The Host Computer can't start Teleop yet. The menu says what it waits for, for example **Axol isn't answering. Turn on its power.** | Fix what the menu names. Teleop then starts by itself. |
+| **Starting** | Teleop is starting. The menu names the step, such as **Connecting to Axol.** or **Starting the IK solver. This can take a minute.** | Wait. |
+| **Motors off** | Teleop is running with the arm motors off. | Turn on **Motors** to move the arms. |
+| **Moving to rest** | You turned **Motors** on or off, and the arms are moving to the rest pose. | Wait. |
+| **Ready** | Teleop is running with the arm motors on. The arms hold their pose until you move them. | Drive. |
+| **Stopping** | Teleop is stopping. | Wait. |
+| **Stopped** | Teleop isn't running. You stopped it, or it stopped with an error. The menu says which. | Press **Start Teleop** in the status menu. |
+| **In use** | Another command has the motors, such as gravity compensation. The menu names it. | Turn off **Motors** to stop it. Teleop then starts again by itself. |
+| **Calibrating** | A [calibration](#calibration) is running. The menu names it. | Wait. If Teleop was running, it starts again with the arm motors off when the calibration ends. |
+| **Locked** | Teleop could not confirm that the motors are off. | Press the E-Stop, then release it. If the status stays, press **Check motors again**. |
+
+### Motors
+
+Turn on **Motors** to turn the arm motors on. The arms then move to the rest pose. The status shows **Moving to rest**, then **Ready**.
+
+Turn off **Motors** to turn the arm motors off. The arms first move to the rest pose. With **Park to zero on stop** on, they then move to zero and hang straight down. The motors then turn off, and Teleop, the cameras and the 3D scene keep running.
+
+- Turn on **Motors** only with the arms near zero. If a shoulder or an elbow is more than 25° from zero, the motors stay off and the status menu names the joint. See [Starting](/operations/teleop#starting).
+- If an arm hits something on its way to rest, the arms stop and hold where they are, and the motors stay on. Move the arms clear, then turn off **Motors** again.
+- Turn off **Motors** before you power Axol down.
+
+If nothing runs, turning on **Motors** starts Teleop with the arm motors on.
+
+### Stop Teleop
+
+Stop Teleop to use the robot or the cameras from a terminal, for example to run [`axol collect-data`](/cli/collect-data). Only one program can use them at a time. An operation you start from the control panel stops an idle Teleop by itself.
+
+1. Click the status button next to **Motors**.
+2. Press **Stop Teleop**.
+
+If the arm motors are on and the arms are not at rest, the page asks what they should do:
+
+| Choice | What happens |
+|---|---|
+| **Go to rest** | The arms move to the rest pose, then the motors turn off. |
+| **Gravity comp** | The arms stay where they are, then go weightless so you can move them by hand. |
+
+Press **Keep running** to go back to Teleop. See [Stopping](/operations/teleop#stopping) for how the arms park.
+
+Teleop stays stopped until you press **Start Teleop** in the status menu, or until the Host Computer restarts. **Start Teleop** starts it with the arm motors off. Pressing **Stop** on the control panel's **Teleop** operation does the same as **Stop Teleop**.
+
+After **Gravity comp**, the status shows **In use** and the **Motors** switch is on. Turn off **Motors** to end gravity compensation. Teleop then starts again by itself, with the arm motors off.
+
+## Drive Axol
+
+The control tabs are on the right edge. Press the arrow beside the tabs to fold them, and click a tab to open them again.
+
+| Tab | What it does | Shown on |
+|---|---|---|
+| **Arm** | Plan a move of a gripper to a target, then execute it. | Every Axol |
+| **Jog** | Hold a button to move or turn a gripper. | Every Axol |
+| **Lift** | Hold a button to raise or lower the lift. | Axol on Jelly |
+| **Drive** | Hold the drive pad to drive Jelly. | Axol on Jelly |
+| **Navigate** | Build a lidar map and drive to waypoints on it. | Axol on Jelly with a lidar |
+
+### Arm
+
+1. Drag a target in the 3D view. Each arm has a target, and it starts on the gripper.
+2. Press **Plan move**. One plan moves every target you moved. An orange preview shows where the arms will go.
+3. Press **Execute move**, or press `Space`. Press **Stop move** to halt the arms.
+
+- Drag the ball on a target to move it where you look. Scroll while you drag to push it away or pull it closer.
+- Set **Handles** to **Arrows** or **Rings** to move a target along the gripper's axes or turn it. **Ball only** keeps the ball easy to grab.
+- The **Arm** menu picks the arm that the **Gripper** slider and the step buttons act on.
+- The **Gripper** slider opens or closes that arm's gripper.
+- Under **Move target** and **Turn target**, choose a step size and press a button to nudge the target. X is forward, Y is left and Z is up.
+- If the target is out of reach, the plan goes to the closest pose it can reach and says how far off it is.
+- **Reset targets** puts both targets back on the grippers. **Go to rest** moves the arms to the rest pose. An arm that is already at rest stays still.
+- Drag empty space to orbit, and scroll to zoom.
+
+On Axol on Jelly, a target the arm can't reach from where the robot stands gets a plan that moves the lift and the base first. The plan line says how far. **Execute move** then moves the lift, drives the base and moves the arm. Holding any drive control, or pressing **Stop move**, stops it.
+
+Every plan avoids collisions between the arms and the body. With a [scene](#scene), you can also [click a point](#pick-a-point-on-the-scene) to aim a gripper at it.
+
+### Jog
+
+Hold a button to move the gripper along one axis or turn it about one. It stops when you let go.
+
+| Control | What it sets |
+|---|---|
+| **Arm** | The arm the buttons move. |
+| **Axes** | **Robot** moves along the robot's axes: X is forward, Y is left and Z is up. **Gripper** moves along the gripper's axes, which turn with it. |
+| **Speed** | How fast the gripper moves. |
+
+When the gripper can't move further one way, the tab says so.
+
+### Lift
+
+Hold **Raise** or **Lower** to move Jelly's lift. It stops when you let go. The bar under the buttons shows the lift height.
+
+### Drive
+
+Hold the drive pad to drive Jelly. Push further from the center to go faster. Hold **Turn left** or **Turn right** to turn in place. **Speed limit** caps the speed.
+
+The 3D view hides the arm targets while the **Drive** or **Navigate** tab is open.
+
+### Navigate
+
+Turn on **Map** to build a lidar map while you drive, or to find the robot on a saved map. On a saved map, press **Go here** and click the map, or drive to a saved waypoint. See [Mapping and Navigation](/guides/navigation).
+
+### Keyboard and game controller
+
+The keyboard and a game controller work on every tab. Press the **?** button beside the tabs for the list.
+
+| Input | Action |
+|---|---|
+| `W` `A` `S` `D`, or the left stick | Drive Jelly |
+| Left and right arrow keys, or the right stick | Turn Jelly in place |
+| Up and down arrow keys, or the D-pad up and down | Raise or lower the lift |
+| D-pad left and right | Choose the left or right arm |
+| Hold LT | Move the gripper: left stick across, right stick up and down |
+| Hold RT | Turn the gripper: left stick tilts, right stick turns |
+| `Space` | Execute the planned move |
+| `Esc` | Stop motion |
+
+To use a game controller, plug it in, click the page and press any button on it. The gripper moves along the axes and at the speed set on the **Jog** tab.
+
+If the page says **Controller not supported**, the browser can't read the controller's buttons. On a Logitech controller, move the switch on the back to the other letter (D on a Mac), then press a button.
+
+Everything you hold stops when you let go or leave the page.
+
+## Stop motion
+
+Press **Stop motion** on the toolbar, or `Esc`, to stop an arm move or a drive to a goal. Controls you hold stop when you let go. **Stop motion** doesn't stop Teleop or cut power: the arms hold their pose.
+
+<Warning>
+  **Stop motion** needs the Host Computer and the network to work. Keep the E-Stop within reach.
+</Warning>
+
+## Cut power
+
+On a Jelly with a safety board, a red **Cut power** button sits on the toolbar. It works while Teleop runs.
+
+- Press **Cut power** to cut power to Axol. It works like the E-Stop, and the arms drop.
+- While power is off, the button turns green and reads **Restore power**. Press it to switch power back on, or press the green on-switch on Jelly.
+- While power can't come back on, the button shows why, for example **E-Stop pressed**. Click it for details.
+- When an arm motor or a Jelly wheel reports a fault, a **Motor fault** button appears next to **Cut power**. Click it to see the faults, then press **Power-cycle motors**. Support the arms first, because they drop while power is off.
+
+See [Software E-Stop](/hardware-setup/jelly#software-e-stop) for how it fits with the E-Stop.
+
+## The 3D view
+
+The 3D view shows the robot where it is, the lidar scan and map, and a scene built from the depth cameras.
+
+### Layers
+
+Press **Layers** on the toolbar to choose what the 3D view shows. The same menu holds each layer's settings and status.
+
+| Layer | What it shows |
+|---|---|
+| **Scan** | What the lidar sees now. Shown with a lidar. |
+| **Scene** | The 3D scene built from the depth cameras. See [Scene](#scene). |
+| **Live view** | What each depth camera sees now, in the camera's colors. Shown while **Scene** is on. |
+| **Earlier views** | What the depth cameras saw before, until they see that spot again. Shown while **Scene** is on. |
+| **View cones** | Where each depth camera looks. Shown while **Scene** is on. |
+
+With a lidar, the menu also has **History**, **Point size**, **Hide above** and **Color by**. They apply to the scan and the map. **Hide above** hides points above a height, so you can see under a ceiling.
+
+### Scene
+
+With a depth camera streaming, the **Scene** layer shows a 3D model of what is around Axol, in color. The ZED X Mini head camera and ZED X Nano wrist cameras add to it. A ZED X One S wrist camera shows video only. Axol leaves its arms and body out of the scene.
+
+The scene grows as the cameras look around. Where something moves, the scene replaces it with what the head camera sees now.
+
+- What an arm covers stays in the scene. It goes when a camera sees that place empty with nothing in the way.
+- A ZED X Nano wrist camera only adds to the scene, in places where the scene shows nothing yet. It never removes anything.
+
+| Control | What it does |
+|---|---|
+| **Scene age** | **Live** shows only what the cameras see now. **Last minute** adds what they saw in the last minute. **All** shows everything. |
+| **Pause scene** | Stops adding to the scene. **Resume scene** starts again. |
+| **Clear scene** | Forgets the scene and builds it again from what the cameras see now. |
+
+The **Scene** line in the **Layers** menu says what the scene is doing. On Axol on Jelly without a lidar, the scene pauses while Jelly drives. See [The 3D scene](/operations/teleop#the-3d-scene) for the cameras and depth models.
+
+### Live view
+
+**Live view** draws what each depth camera sees now as points over the scene. Each point takes its color from the camera image, so printed text, labels and edges look as sharp as in the image.
+
+- Where a camera's points show a surface, the scene there hides. The scene still shows where no camera looks.
+- A camera's points hide when the camera stops streaming.
+- A click picks on the scene, not on the points.
+
+### Earlier views
+
+**Earlier views** keeps what the depth cameras saw while they held still, as points in each camera's colors. The points stay after the camera looks away. What a wrist camera sees during [Fill gaps](#fill-gaps-in-the-scene) stays after the arm goes back.
+
+- A newer view of the same place replaces the older one.
+- Where the cameras see that something has moved, that part of an earlier view hides.
+- **Scene age** applies to earlier views too. **Clear scene** clears them.
+
+### Pick a point on the scene
+
+1. On the **Arm** tab, click an object in the 3D view. The target moves to a gripper pose aimed at that point, and the move is planned. The orange preview shows where the arm will go.
+2. Adjust the pick if you need to. Each change plans the move again.
+3. Check the preview, then press **Execute move** or `Space`.
+
+A click on the robot doesn't pick. Drag in the view to turn it without picking.
+
+When a click picks nothing, the page says why:
+
+| Message | What to do |
+|---|---|
+| **No scene point there. Click on something the cameras see.** | Click where the scene has points, such as the table or an object on it. |
+| **The 3D scene has no points yet. Wait for the cameras, then click again.** | Wait until the scene shows the table, then click again. |
+| **The robot is in front of that point. Turn the view, then click again.** | Drag to turn the view so the robot doesn't hide the point. |
+
+| Control | What it sets |
+|---|---|
+| **Pick with** | The arm a click moves. **Closest arm** uses the arm on the side of the point. **Left arm** or **Right arm** always uses that arm. |
+| **Approach** | How the gripper comes in: **From above**, or **Along surface** (straight at the surface you clicked). |
+| **Stop before the point** | How far short of the point the gripper stops, from 0 to 20 cm. At 0 it goes to the point. |
+| **Angle** | The gripper's turn about its approach, from -90° to 90°. Check **Set** to choose it. Leave **Set** off to turn the wrist as little as it can. |
+| **Open gripper to** | How far the gripper opens on the way, from closed to fully open. |
+
+The page remembers these settings in this browser.
+
+### Plans and the scene
+
+While the scene shows, every plan and preview keeps the arms clear of what the cameras see, such as the table and the objects on it. A move that would pass through them goes up and over, so it can take longer than a straight move. The arm slows for each turn on the way and does not stop there. The gripper can still reach a point on a surface, such as the top of an object you picked.
+
+- If the scene blocks the way, the plan stops at the closest pose that stays clear and says how far it is from the target. Move the target, or turn off **Avoid scene**.
+- **Avoid scene** is on the **Arm** tab while the scene shows. Turn it off to plan as if the scene weren't there, for example when the scene still shows an object you moved away.
+- With the scene off, plans avoid only the arms and the body.
+- The scene holds only what the cameras have seen. Check the 3D view before you execute a move near something the cameras haven't seen.
+- **Go to rest** goes around the scene too. An arm that is low over something, such as a box it put a part in, goes straight up first. If the scene blocks the way, the arms stop short of rest and the page says so. Clear the way, or turn off **Avoid scene**, then press **Go to rest** again.
+
+### Fill gaps in the scene
+
+The head camera can't see behind objects or under overhangs. On Axol with depth wrist cameras, press **Fill gaps** on the **Arm** tab to fill those places in.
+
+1. Axol finds the places in the arms' reach that no camera has seen yet.
+2. It moves one wrist camera at a time to look at each.
+3. It holds each view for a moment, then moves the arm back to where it started.
+
+The line under the buttons shows each step. Press **Stop scan** or **Stop move** to stop the arms where they are. Clear space around the arms before you start, because the scene can't show what no camera has seen.
+
+### View from a camera
+
+Choose a camera under **View from** to see the 3D view as that camera sees it: **Head camera**, **Left wrist** or **Right wrist**. The view stays with the camera as the arms, the lift and Jelly move, so you can line up a pick from the gripper's point of view.
+
+- The list shows only the cameras assigned on the [**Cameras** tab](#cameras).
+- Drag or scroll the view to go back to **Free**.
+- The page remembers your choice in this browser.
+
+### Lidar map
+
+With a [lidar](/hardware-setup/lidar), open the **Navigate** tab and turn on **Map**. The map draws around the robot and grows as you drive. It stays on when you change tabs. Turn off **Map** to hide it.
+
+| Control | What it does |
+|---|---|
+| **Map** menu | **Live map** builds a map from where the robot is. A **Saved** map finds the robot on that map. |
+| **Reset map** | Clears the live map and starts again from where the robot is. |
+| **Find robot** | On a saved map, starts the search for the robot over right away. The robot also searches by itself until it is found. |
+| **Save map** | Saves the live map so the robot can navigate on it. |
+| **Update map** | The robot drives around a saved map and adds what it sees now. |
+| **Delete map** | Deletes a saved map. |
+
+When the map starts, the robot looks for a saved map it is on and switches to it. It keeps looking while it stays in place. Choose a map or press **Reset map** to stop this.
+
+The view follows the robot as it drives and turns with it. Pan away and the view stays where you put it. Press **Follow robot**, at the bottom left of the view, to center the view on the robot again.
+
+See [Mapping and Navigation](/guides/navigation) for making, updating and driving on a map.
+
+## Camera panels
+
+The camera feeds float on the 3D view as panels, one per camera. The cameras stream while Teleop runs, with **Motors** on or off.
+
+- Drag a panel to move it. Drag its bottom-right corner to resize it.
+- Press the **×** on a panel to hide it.
+- Press **Hide cameras** to hide them all, and **Show cameras** to bring them all back.
+- The page remembers each panel's place and size in this browser.
+
+While the video is starting, the toolbar shows **Waiting for cameras**. If it never connects, press **Authorize cameras** and accept the certificate once. While a camera reconnects, its panel shows **Reconnecting…**. See [When a camera stops](/operations/teleop#when-a-camera-stops).
+
+Choose which camera sits where on the [**Cameras** tab](#cameras).
+
+## Telemetry
+
+**Telemetry** sits under the control tabs. Folded, it shows the lift height and the base speed. Click it to see both arms' joint angles, the lift, and the base position and speed. After you plan a move, it also shows the planned joint angles.
+
+## Motor health and battery
+
+The health button on the toolbar shows one line for the whole robot, with the hottest motor's temperature.
+
+| Label | What it means |
+|---|---|
+| **Motors OK** | Every motor answers and reports no fault. |
+| **Motors warm** | A motor is at 60 °C or more. Let the arms rest. |
+| **1 fault**, **2 faults** and so on | A motor reports a fault, doesn't answer, or is at 75 °C or more. |
+| **No motor data** | Axol isn't connected yet. |
+
+Click the button to see:
+
+- What is wrong, one line for each problem.
+- A table of the arm joints, with the left and right arm side by side. Each joint shows its angle in degrees and its motor's temperature. A motor with a problem shows the problem in place of the numbers, such as **No reply**.
+- The supply voltage each arm's motors read.
+- On Axol on Jelly, each wheel motor's temperature and the lift.
+- The battery's charge and voltage, and the time left.
+
+The table shows live readings with **Motors** on or off.
+
+If the list says **Axol isn't answering. Turn on its power.**, turn Axol on. The Host Computer connects and starts Teleop once the motors answer.
+
+On Axol on Jelly, the battery charge also shows on the toolbar. Hover over it for details. A charge with `~`, such as `~40%`, was measured while Jelly was moving, so it reads low. See [Battery packs](/hardware-setup/jelly#battery-packs).
+
+## Settings
+
+Press **Settings** on the toolbar. The menu has five tabs.
+
+### Session
+
+The **Session** tab shows while Teleop runs. A change applies right away and lasts until Teleop stops.
+
+| Setting | What it does |
+|---|---|
+| **Grip force** | How hard a closed gripper squeezes. |
+| **Arm speed** | The fastest the arm joints move. Lower it for careful, slow work. |
+
+If the settings never load, press **Authorize** and accept the certificate once.
+
+### Robot
+
+The **Robot** tab holds the saved settings that describe your robot. They are saved on the Host Computer in [`~/.almond/settings.json`](/cli/configuration#the-shared-settings-file), so the `axol` commands and the SDK use them too.
+
+| Setting | What it sets |
+|---|---|
+| **Mount** | What Axol is mounted on: **Axol Legacy**, **Axol Standalone**, **Axol on Ox Cart** or **Axol on Owl Mount**. Axol uses it so the arms don't hit the mount. Not shown on Axol on Jelly. |
+| **Jelly type** | **Jelly v1** or **Jelly v2**. Shown on Axol on Jelly. |
+| **Jelly wheels** | Turn off to leave Jelly's wheels still. Shown on Axol on Jelly. |
+| **Jelly lift** | Turn off to leave Jelly's lift still. Shown on Axol on Jelly. |
+| **Gripper** | The gripper on both arms: **Parallel**, **Parcel v1** or **Parcel v2**. |
+| **Wrist camera** | The camera on each parallel gripper: **ZED X One S** or **ZED X Nano**. |
+| **Left arm stiffness**, **Right arm stiffness** | How stiff each arm is, from 0 to 1. Lower values make the arm softer. |
+| **Park to zero on stop** | When Teleop stops, the arms go to rest, then hang straight down before the motors turn off. When off, the arms stop at the rest pose. |
+| **IK solver** | **JAX** or **Mink**. See [Mink IK](/operations/mink). |
+| **Use camera calibration** | Teleop places the cameras and the arms from this robot's [camera calibration](/operations/camera-calibration#how-teleop-uses-the-calibration). Turn it off to use the positions from CAD. |
+
+When Jelly is attached, Axol uses **Axol on Jelly** by itself.
+
+A change is saved when you make it. It applies the next time Teleop starts. While Teleop runs, the menu shows **Restart Teleop to use the new settings.** Press **Restart Teleop**. The arms hold their pose while Teleop restarts.
+
+Every other setting is in the control panel's [**Settings**](/guides/control-panel#settings) page and in the [settings file](/guides/control-panel-settings).
+
+### Cameras
+
+The **Cameras** tab sets which camera sits where: **Head camera**, **Left wrist camera** and **Right wrist camera**.
+
+1. Press **Stop Teleop** in the status menu. Teleop uses the cameras while it runs, so the page can't list them.
+2. Open **Settings**, then **Cameras**. Each menu lists the cameras plugged into the Host Computer, by serial number and model.
+3. Choose a camera for each place, or **None**.
+4. Press **Start Teleop** in the status menu.
+
+Press **Look again** after you plug in a camera. If the page couldn't look for cameras, check their cables, then press **Look again**.
+
+### Calibration
+
+The **Calibration** tab lists the calibrations your robot offers. Each one needs the robot to itself.
+
+| Calibration | What it does | More |
+|---|---|---|
+| **Factory calibration (all joints)** | Measures friction and gravity for all 14 joints of both arms. Plan for about 1.5 hours. | [Calibrating Axol](/guides/axol-calibration) |
+| **Calibrate cameras** | Measures where the head and wrist cameras sit. You need the calibration board and about 30 minutes. The line under it says whether Teleop uses the result. | [Camera calibration](/operations/camera-calibration) |
+| **Set zero position** | Sets the zero of an arm's joints. **Guided** zeros each joint you select against an end stop. **One motor** sets one motor's zero to where it is. | [`motor.set-zero-pos`](/cli/motor-set-zero-pos) |
+| **Home the lift** | Drives both lift legs to their end stops. Plan for 1 to 2 minutes. Shown on Axol on Jelly. | [`lift.home`](/cli/lift-home) |
+
+Tests and tuning are on the control panel's [Diagnostics dashboard](/guides/diagnostics-dashboard).
+
+To run one:
+
+1. Open **Settings**, then **Calibration**, and press the calibration.
+2. Fill in the dialog. **Set zero position** also asks for the **Arm**.
+3. Press **Run**. If Teleop is running on the robot, it stops and the arms go to rest before the calibration starts.
+4. Follow the panel at the top left. It shows the latest line of the run. At each hands-on step, do what it says, then press **Continue**.
+5. Press **Show output** to read every line. Press **Stop** to end the run early.
+6. When the run ends, the panel shows **Finished**, **Stopped** or **Failed**. Press **Close**.
+
+While a calibration runs, the status on the toolbar reads **Calibrating**. If Teleop was running, it starts again when the calibration ends.
+
+### System
+
+The **System** tab shows the software version, its channel, and the Host Computer's name and address. It also holds the update, channel and power buttons.
+
+## Update the software
+
+When a newer [release](https://github.com/almond-bot/axol/releases) is out, the **System** tab shows its version and an **Update** button. Nothing updates until you press it.
+
+1. Open **Settings**, then **System**.
+2. Press **Update**. The arms move to rest and Teleop stops.
+3. Wait. The tab shows each step: **Upgrading…**, **Installing packages…**, **Restarting…** or **Rebooting host…**.
+
+When the update finishes, Teleop starts by itself with the arm motors off. Turn on **Motors** to move the arms. If the update fails, the tab shows the error. Each step's full output is in `/var/log/almond-axol/` on the Host Computer.
+
+On a Host Computer without internet access, see [Offline updates](/offline-updates).
+
+### Change the channel
+
+The **Channel** line on the **System** tab shows where the software comes from:
+
+| Channel | What it installs | When the tab offers **Update** |
+|---|---|---|
+| **Release** | The latest release. This is the default. | A newer release is out. |
+| **Main** | The latest code on the `main` branch. It has changes that are not in a release and has had less testing. | `main` has changes to install. |
+| **Branch** | The latest code on a branch you pick. Use it to try a change before it reaches `main`. It may not be finished or tested. | That branch has changes to install. |
+
+On **Main** or **Branch**, the **Channel** line shows the branch and the installed commit.
+
+To change the channel:
+
+1. Open **Settings**, then **System**, and press **Change channel**.
+2. Pick **Release**, **Main** or **Branch**. For **Branch**, type the branch name or pick it from the list.
+3. Check the line that shows what the robot moves from and to. **View changes** or **Release notes** opens the list of changes.
+4. Press **Switch to release**, **Switch to main** or **Switch to branch**. The arms move to rest and Teleop stops.
+5. Wait. The tab shows each step, the same as for an update.
+
+Each switch to **Main** or **Branch**, and each update on them, also builds the agent page and the control panel on the Host Computer. This adds a few minutes. See [`web.install`](/cli/web-install).
+
+If a branch is deleted, the Host Computer stays on the code it has. Switch to **Release** or **Main** to get updates again. Running the install command again also puts the Host Computer back on **Release**.
+
+## Restart or shut down
+
+On the **System** tab, press **Restart computer** or **Shut down**, then press the button again to confirm. Both move the arms to rest and stop Teleop first.
+
+- After **Restart computer**, the page reconnects by itself and Teleop starts with the arm motors off. Turn on **Motors** to move the arms.
+- After **Shut down**, you need to be at the Host Computer to turn it back on.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Control panel" icon="sliders" href="/guides/control-panel">
+    Run every operation, set up cameras and change settings.
+  </Card>
+  <Card title="Teleop" icon="gamepad" href="/operations/teleop">
+    How the arms start, stop and stay safe during Teleop.
+  </Card>
+  <Card title="Agent" icon="robot" href="/guides/agent">
+    Tell Axol a task in plain words.
+  </Card>
+  <Card title="Mapping and Navigation" icon="map" href="/guides/navigation">
+    Map a space and drive Axol on Jelly to waypoints.
+  </Card>
+  <Card title="serve reference" icon="terminal" href="/cli/serve">
+    Flags, TLS and the service that keeps Axol connected.
+  </Card>
+</CardGroup>

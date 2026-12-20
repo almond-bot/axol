@@ -1,6 +1,6 @@
 ---
-title: "Diagnostics Dashboard"
-description: "Check motor health, watch live telemetry, and run tests and tuning from the browser."
+title: "Diagnostics dashboard"
+description: "Check motor health, watch live telemetry, and run tests, calibration and tuning from the browser."
 ---
 
 The diagnostics dashboard is part of the [control panel](/guides/control-panel). Click **Diagnostics** in the sidebar, or open [axol.almond.bot/diagnostics](https://axol.almond.bot/diagnostics) (`https://<axol-host>:8001/diagnostics` on your network). It also works on a phone or tablet.
@@ -11,8 +11,10 @@ The dashboard has four pages, listed under **Diagnostics** in the sidebar:
 |---|---|
 | **Live** | The CAN devices, [motor status](#motor-status), [control loop timing](#control-loop-and-can-timing) and [live telemetry](#live-telemetry). |
 | **Tests and helpers** | [Tests](#tests) and [helpers](#helpers). |
-| **Tuning** | The [tuning](#tuning) workbench. |
+| **Calibration** | The [calibration](#calibration) cards and the [tuning workbench](#tuning-workbench). |
 | **Run history** | Past runs and their output. See [Run history](#run-history). |
+
+If Teleop is running with the arm motors off, for example because the robot [keeps it ready](/guides/control-panel#keep-teleop-ready), a notice at the top says the page can't use the robot. Press **Stop Teleop** on the notice to run tests or change motor settings. Teleop stays stopped until you start it again.
 
 The **Hardware** section at the top of **Live** lists each device on CAN (Axol or Mantis, and Jelly's wheels and lift), and lets you connect or disconnect each one.
 
@@ -129,15 +131,14 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 | **Base cycle** ([`diag.base-cycle`](/cli/diag-base-cycle)) | Drives Jelly up to 0.5 m in each direction, turns it both ways and runs the lift up and down. Jelly only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
 | **Motor burn-in** ([`motor.burn-in`](/cli/motor-burn-in)) | Sets the IDs and zeros of loose motors on a test stand, then turns each one a full turn both ways for hours. Pick the CAN interface the motors are on. Never run it on an assembled arm. |
-| **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID and pick the board. Each step you take shows a button on the run panel. You lift the arms at the start and lower them at the end. In between they move on their own. Axol only. |
 
-While a test runs, a panel in the corner shows the elapsed time and the run's latest line. Press **Show output** to read every line the run printed so far. When the run ends, the panel says **Finished**, **Stopped** or **Failed** and keeps the output open until you press **Close**. The full log is also kept in [Run history](#run-history).
+While a test or a calibration runs, a panel in the corner shows the elapsed time and the run's latest line. Press **Show output** to read every line the run printed so far. When the run ends, the panel says **Finished**, **Stopped** or **Failed** and keeps the output open until you press **Close**. The full log is also kept in [Run history](#run-history).
 
 The arm, lift and base cycles run for 1 hour by default. Set **Duration** in the dialog to change it, in minutes. A cycle that is running when the time is up finishes first. Set **Duration** to `0` to run until you press **Stop**.
 
 These three tests take over the CAN bus while they run. They drive the arms and Jelly with the same controllers as teleop.
 
-To check Mantis triggers against their grippers, run [Teleoperation](/operations/teleop) with Mantis selected. It needs only CAN.
+To check Mantis triggers against their grippers, run [Teleop](/operations/teleop) with Mantis selected. It needs only CAN.
 
 ### Lift cycle
 
@@ -173,9 +174,24 @@ Some tests pause for you, for example to put an item in the gripper or to clear 
 
 The lift helpers appear only on Axol on Jelly. **Update Mantis firmware** appears only when Mantis is selected. To restart or shut down the Host Computer, use **Restart** or **Shut down** on the control panel's [Host Computer card](/guides/control-panel#host-computer).
 
-## Tuning
+## Calibration
 
-The tuning workbench runs the tuning commands with every option on the page. Pick a tab, set the values, and press **Run**. Sine and step runs chart live while they run, and the full charts and scores appear when the run finishes.
+The **Calibration** page has a card for each calibration, above the tuning workbench. Click a card, set the options in the dialog, and press **Run**. Each one needs the robot to itself.
+
+| Card | What it does |
+|---|---|
+| **Factory calibration** ([`tune.factory`](/cli/tune-factory)) | Measures friction and gravity for all 14 joints, on both arms at the same time, starting at the wrists. Plan for about 50 minutes. On Axol on Jelly, Jelly's wheels are held in place. See [Calibrating Axol](/guides/axol-calibration). |
+| **Calibrate cameras** ([`calibration.cameras`](/cli/calibration-cameras)) | Measures where the head and wrist cameras sit. Type the board's ID and pick the board. Turn on **Wall step** for arms that work reaching forward, such as at shelves. You lift the arms at the start and lower them at the end. In between they move on their own. Plan for about 30 minutes, or 40 with the wall step. See [Calibrating the Cameras](/operations/camera-calibration). |
+
+On the **Factory calibration** card, leave **Velocities (°/s)** empty to use the default slow speeds (1, 2, 3, 5, 8, 15 and 30 °/s). Fewer velocities make the run faster and the friction fit coarser.
+
+Each step you take shows a button on the run panel, such as **Continue**. The calibrations are Axol only.
+
+<a id="tuning"></a>
+
+## Tuning workbench
+
+The tuning workbench is on the **Calibration** page, under the calibration cards. It runs the tuning commands with every option on the page. Pick a tab, set the values, and press **Run**. Sine and step runs chart live while they run, and the full charts and scores appear when the run finishes.
 
 Gain fields (kp, kd, kd_host, kd_host_hz, kd_host_q) start at the joint's current value: the defaults plus this robot's calibration. That is what runs if you leave a field empty. Angles are in degrees. Gains are in Nm/rad and Nm·s/rad.
 
@@ -186,7 +202,6 @@ Gain fields (kp, kd, kd_host, kd_host_hz, kd_host_q) start at the joint's curren
 | **Recorded motion** | [`tune.motion`](/cli/tune-motion): replays a reference motion and scores how well each joint follows it. |
 | **Friction** | [`tune.friction`](/cli/tune-friction): measures one joint's friction. Turn on **Save to calibration** to keep the result. |
 | **Gravity** | [`tune.gravity`](/cli/tune-gravity): measures one link's center of mass. Run it after friction, from the wrist to the shoulder. |
-| **Factory** | [`tune.factory`](/cli/tune-factory): measures friction and gravity for all 14 joints. See [Calibrating Axol](/guides/axol-calibration). |
 | **Build motion** | [`motion.build`](/cli/motion-build): turns a recorded session into a reference motion for **Recorded motion**. |
 | **IK** | [`diag.offline kinematics`](/cli/diag-offline): analyzes a teleop recording without hardware. |
 
@@ -196,11 +211,11 @@ Gain fields (kp, kd, kd_host, kd_host_hz, kd_host_q) start at the joint's curren
 - kd_host_q sets the band's width. Raise it to 2 or 3 when the center sits on a measured ring.
 - **Holder wobble** shows how far the other joints moved during the run. Above about 0.5°, part of the ring came from a neighboring joint, not the one under test.
 
-### Friction, gravity and factory
+### Friction and gravity
 
 Gravity fixes the sag a joint shows when it holds still under load, which gain tuning can't fix. Its chart shows measured torque against joint angle, with the model before and after the fit.
 
-On the **Factory** tab, leave **Velocities** empty to use the default slow speeds (1, 2, 3, 5, 8, 15 and 30 °/s). On the **Friction** tab, an empty field sweeps 7.2 to 72 °/s. A factory run takes about 1.5 hours.
+On the **Friction** tab, an empty field sweeps 7.2 to 72 °/s.
 
 ### Recorded motion
 

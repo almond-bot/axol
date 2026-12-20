@@ -1,0 +1,45 @@
+---
+title: "diag.sensor-align"
+description: "Measure how far apart the lidar, the head camera and the wrist cameras put the same surfaces."
+---
+
+Measures how well Axol's depth sensors agree. Each sensor places what it sees through the robot's model: the lidar through its mount on Jelly, the head camera through the lift and the torso, and each wrist camera through its arm. When the model is right, they all put a wall, a shelf or a box in the same place.
+
+The command reads the 3D scene's newest frame from each camera and a few seconds of lidar scans, then compares:
+
+- the head camera against the lidar
+- each wrist camera against the head camera
+
+It only reads. Nothing moves and no setting changes.
+
+## Before you run it
+
+1. Start Teleop. The arm motors can stay off.
+2. Park Jelly. The base must not move while the command reads the lidar.
+3. Point each wrist camera at something with edges in every direction, such as a shelf with boxes on it, or a table edge with the wall behind it. Keep the head camera's view of the same things clear.
+
+A floor or a single wall can't show where along it a camera sits. The result names any direction the view doesn't pin down, and leaves it out of the numbers.
+
+## Run it
+
+```bash
+axol diag.sensor-align                                 # on the robot
+axol diag.sensor-align --host 192.168.2.4              # from another computer
+axol diag.sensor-align --output align.json             # also save the numbers
+axol diag.sensor-align --save-clouds align.pkl         # also save what it read
+axol diag.sensor-align --lidar-s 0                     # cameras only
+```
+
+## Read the result
+
+For each pair, the result gives:
+
+| Line | Meaning |
+|---|---|
+| **puts what it sees ... mm from where ... puts it** | How far apart the two sensors put the same surfaces, in the robot's map frame, in the middle of what they both see. This is the number to fix. |
+| **Surfaces ... mm apart before, ... mm after the fit** | The typical gap between the two clouds as they are, then after the best rigid fit. A small "after" means a rigid move explains the difference. |
+| **As a move of the ... itself** | The same correction as a move of the sensor. A camera with a narrow view can't tell a small turn from a small sideways move, so this is less certain than the line above. |
+| **Not pinned down by this view** | Directions the view can't measure. Point the camera at more edges and run it again. |
+| **Depth scaled by ... instead** | For a wrist camera: how well a depth error would explain the gap instead of a pose error. If this fits as well as the move, suspect the camera's depth. |
+
+A few millimetres is normal. A gap of 1 cm or more between the head camera and a wrist camera shows in the 3D scene as doubled edges, and the gripper lands that far off what the head camera sees.

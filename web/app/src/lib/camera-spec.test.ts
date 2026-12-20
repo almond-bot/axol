@@ -30,6 +30,24 @@ describe("camera specification", () => {
     expect(selEyes(true, "overhead")).toBe("both")
   })
 
+  it("keeps the depth model picked for each camera role", () => {
+    const out = materializeCameraSpec(
+      { ...spec, depth_models: { head: "NEURAL_PLUS", wrist: "NEURAL_LIGHT" } },
+      [],
+      {}
+    )
+    expect(out.depth_models).toEqual({ head: "NEURAL_PLUS", wrist: "NEURAL_LIGHT" })
+    const auto = materializeCameraSpec(
+      { ...spec, depth_models: { head: "auto", wrist: "NEURAL" } },
+      [],
+      {}
+    )
+    expect(auto.depth_models).toEqual({ wrist: "NEURAL" })
+    expect(
+      materializeCameraSpec({ ...spec, depth_models: { head: "auto" } }, [], {})
+    ).not.toHaveProperty("depth_models")
+  })
+
   it("materializes UI defaults based on detected camera kind", () => {
     const devices = [
       { serial: 101, model: "ZED X", kind: "stereo" as const },

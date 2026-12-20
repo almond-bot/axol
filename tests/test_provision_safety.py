@@ -5,6 +5,7 @@ import io
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -186,15 +187,30 @@ class ProvisionSafetyTest(unittest.TestCase):
         step.assert_not_called()
 
     def _run_with_failures(
-        self, failing: set[str], *, under_serve: bool = False
+        self,
+        failing: set[str],
+        *,
+        under_serve: bool = False,
+        clock: Callable[[], float] | None = None,
+        env: dict[str, str] | None = None,
     ) -> tuple[list[str], SystemExit | None, str]:
-        """Run provision with every step stubbed; ``failing`` steps raise."""
+        """Run provision with every step stubbed; ``failing`` steps raise.
+
+        Stdout lines (the required-phase marker) are recorded in ``attempted``
+        as ``"stdout: <line>"`` where they fall between the steps.
+        """
         attempted: list[str] = []
 
         def step(label: str) -> None:
             attempted.append(label)
             if label in failing:
                 raise RuntimeError(f"{label} failed")
+
+        class _Stdout(io.StringIO):
+            def write(self, text: str) -> int:
+                if text.strip():
+                    attempted.append(f"stdout: {text.strip()}")
+                return len(text)
 
         def stub(label: str) -> Mock:
             return Mock(side_effect=lambda *_, **__: step(label))
@@ -216,6 +232,7 @@ class ProvisionSafetyTest(unittest.TestCase):
                 (provision.adb, "install", stub("adb")),
                 (provision.tracker_install, "run", stub("tracker")),
                 (provision.zed_driver, "ensure_driver", stub("driver")),
+                (provision.zed_sdk, "ensure", stub("sdk")),
                 (provision.gyro, "install", stub("gyro")),
                 (provision.rtprio, "install", stub("rtprio")),
                 (provision.can_purge, "install", stub("can-purge")),
@@ -227,12 +244,24 @@ class ProvisionSafetyTest(unittest.TestCase):
                 ),
                 (provision.gst_install, "run", stub("gst")),
                 (provision.gst_build_zed, "run", stub("gst-build")),
+                (provision.zed_depth_model, "ensure", stub("depth-model")),
+                (provision.servo_gpu, "run", stub("servo-gpu")),
                 (provision.rt_install, "run", stub("rt")),
+                (provision.web_install, "run", stub("web")),
+                (provision, "_warm_ik", stub("ik-warm")),
                 (provision.shared_install, "share", stub("share")),
                 (provision, "tune_host", stub("tuning")),
             ):
                 stack.enter_context(patch.object(target, name, value))
+            if clock is not None:
+                stack.enter_context(
+                    patch.object(provision, "time", SimpleNamespace(monotonic=clock))
+                )
+            stack.enter_context(patch.dict(provision.os.environ, env or {}))
+            if not env:
+                provision.os.environ.pop(provision.OPTIONAL_BUDGET_ENV, None)
             stack.enter_context(contextlib.redirect_stderr(stderr))
+            stack.enter_context(contextlib.redirect_stdout(_Stdout()))
             try:
                 provision.run()
             except SystemExit as exc:
@@ -245,17 +274,25 @@ class ProvisionSafetyTest(unittest.TestCase):
         self.assertEqual(
             attempted,
             [
+                # Required first, so a slow optional step can't starve them.
+                "rt",
+                "web",
+                "ik-warm",
+                "share",
+                f"stdout: {provision.REQUIRED_DONE_LINE}",
                 "adb",
-                "tracker",
-                "driver",
                 "gyro",
                 "rtprio",
                 "can-purge",
+                "tracker",
+                "driver",
+                "sdk",
                 "pyzed",
                 "calibration",
                 "gst",
                 "gst-build",
-                "rt",
+                "depth-model",
+                "servo-gpu",
                 "share",
                 "tuning",
             ],
@@ -290,6 +327,58 @@ class ProvisionSafetyTest(unittest.TestCase):
                 message = str(exc.code)
                 self.assertTrue(message.startswith("Provisioning failed for: "))
                 self.assertIn("axol-rt realtime core (rt.install)", message)
+
+    def test_no_required_done_line_when_the_core_failed(self) -> None:
+        attempted, _exc, _stderr = self._run_with_failures({"rt"})
+
+        self.assertNotIn(f"stdout: {provision.REQUIRED_DONE_LINE}", attempted)
+        # Every other step still has its chance.
+        self.assertIn("depth-model", attempted)
+
+    def test_slow_steps_do_not_start_past_the_callers_budget(self) -> None:
+        # Each step takes 10 min on this clock; the updater gave the optional
+        # steps 30 min (less the start margin).
+        ticks = iter(range(0, 10_000, 600))
+        attempted, exc, stderr = self._run_with_failures(
+            set(),
+            under_serve=True,
+            clock=lambda: float(next(ticks)),
+            env={provision.OPTIONAL_BUDGET_ENV: str(30 * 60)},
+        )
+
+        self.assertIsNone(exc)
+        self.assertIn("rt", attempted)
+        self.assertNotIn("servo-gpu", attempted)
+        last_line = stderr.strip().splitlines()[-1]
+        self.assertTrue(last_line.startswith(provision.OPTIONAL_FAILURE_PREFIX))
+        self.assertIn(
+            "visual servo GPU environment (servo.gpu) (not started, out of time)",
+            last_line,
+        )
+        self.assertEqual(attempted[-2:], ["share", "tuning"])
+
+    def test_an_operator_run_has_no_budget(self) -> None:
+        ticks = iter(range(0, 100_000, 3600))
+        attempted, exc, _stderr = self._run_with_failures(
+            set(), clock=lambda: float(next(ticks))
+        )
+
+        self.assertIsNone(exc)
+        self.assertIn("servo-gpu", attempted)
+
+    def test_an_older_updater_gets_its_whole_run_limit(self) -> None:
+        # A released updater sets no budget and kills the run at 35 min.
+        started = 1000.0
+        with (
+            patch.dict(provision.os.environ, {}, clear=False),
+            patch.object(provision, "spawned_by_serve", return_value=True),
+        ):
+            provision.os.environ.pop(provision.OPTIONAL_BUDGET_ENV, None)
+            deadline = provision._optional_deadline(started)
+        assert deadline is not None
+        self.assertLess(deadline, started + 35 * 60)
+        with patch.object(provision, "spawned_by_serve", return_value=False):
+            self.assertIsNone(provision._optional_deadline(started))
 
     def test_realtime_core_failure_names_every_failed_step(self) -> None:
         _attempted, exc, _stderr = self._run_with_failures({"rt", "gst-build"})

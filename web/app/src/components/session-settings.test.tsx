@@ -33,6 +33,7 @@ let container: HTMLDivElement
 describe("SessionSettings", () => {
   beforeEach(() => {
     ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    localStorage.clear()
     container = document.createElement("div")
     document.body.appendChild(container)
     root = createRoot(container)
@@ -60,6 +61,9 @@ describe("SessionSettings", () => {
       })
     )
     expect(container.textContent).toContain("Session settings")
+    // Folded to its header until opened.
+    expect(container.textContent).not.toContain("1.9 x")
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-expanded]")!.click())
     expect(container.textContent).toContain("Reach")
     expect(container.textContent).toContain("1.9 x")
 
@@ -74,5 +78,65 @@ describe("SessionSettings", () => {
     expect(container.querySelector<HTMLButtonElement>('[aria-label="Reach up"]')!.disabled).toBe(
       true
     )
+  })
+
+  it("files settings under group tabs and hides box settings while Box mode is off", async () => {
+    const boxMode = {
+      ...reach,
+      key: "box_mode",
+      label: "Box mode",
+      type: "boolean",
+      group: "Box mode",
+    }
+    const lead = {
+      ...reach,
+      key: "box_lead_hand",
+      label: "Box lead hand",
+      type: "select",
+      options: ["right", "left"],
+      group: "Box mode",
+      requires: "box_mode",
+    }
+    const haptics = {
+      ...reach,
+      key: "haptics",
+      label: "Haptics",
+      type: "boolean",
+      group: "Haptics",
+    }
+    const schema = [boxMode, lead, haptics, reach]
+    const ws = new FakeSocket()
+    await act(async () => root.render(<SessionSettings socket={ws as unknown as WebSocket} />))
+    const announce = (values: object) =>
+      act(async () => ws.push({ type: "settings", value: { schema, values } }))
+    await announce({
+      box_mode: false,
+      box_lead_hand: "right",
+      haptics: true,
+      position_multiplier: 1,
+    })
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-expanded]")!.click())
+
+    const tabs = () => [...container.querySelectorAll('[role="tab"]')].map((t) => t.textContent)
+    expect(tabs()).toEqual(["Arms", "Haptics", "Box mode"])
+    // Arms shows first; other groups' rows stay out of the way.
+    expect(container.textContent).toContain("Reach")
+    expect(container.textContent).not.toContain("Box lead hand")
+
+    const boxTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (t) => t.textContent === "Box mode"
+    )!
+    await act(async () => boxTab.click())
+    expect(container.textContent).toContain("Box mode")
+    expect(container.textContent).not.toContain("Box lead hand")
+
+    await announce({
+      box_mode: true,
+      box_lead_hand: "right",
+      haptics: true,
+      position_multiplier: 1,
+    })
+    expect(container.textContent).toContain("Box lead hand")
+    expect(container.textContent).not.toContain("Reach")
   })
 })

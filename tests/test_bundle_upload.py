@@ -384,7 +384,12 @@ def _updater(monkeypatch, tmp_path: Path) -> update.SelfUpdater:
     monkeypatch.setattr(update, "installed_version", lambda: "1.0.0")
     monkeypatch.setattr(update, "installed_commit", lambda: None)
     monkeypatch.setattr(update.shutil, "which", lambda name: f"/bin/{name}")
-    return update.SelfUpdater(lambda: True)
+    updater = update.SelfUpdater(lambda: True)
+    # No background `git ls-remote`: these tests don't use it, and on Python
+    # 3.12 asyncio.run hangs at exit if it cancels a subprocess that is still
+    # starting (fixed in 3.13).
+    monkeypatch.setattr(updater, "_schedule_remote_refresh", lambda: None)
+    return updater
 
 
 def test_updater_installs_the_bundle_offline(monkeypatch, tmp_path: Path, keys) -> None:
@@ -410,7 +415,6 @@ def test_updater_installs_the_bundle_offline(monkeypatch, tmp_path: Path, keys) 
         assert status["source"] == "bundle" and status["targetVersion"] == "1.2.3"
         await updater._update_task
 
-        # (status() also starts a background `git ls-remote`; ignore it.)
         steps = [call for call in calls if call[0][0] != "git"]
         (install, install_env), (provision, provision_env) = steps
         assert install[-1] == "almond-axol[lerobot,sim]==1.2.3"

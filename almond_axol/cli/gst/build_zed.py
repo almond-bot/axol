@@ -75,6 +75,22 @@ _PATCHES = tuple(
         # zedsrc's imu-socket property: every IMU sample of the stereo camera,
         # sent to the MCAP recorder (almond_axol.recording.mcap.imu).
         "zed-gstreamer-imu-socket.patch",
+        # zedsrc's depth-shm property: the ZED SDK's depth for the 3D scene,
+        # a few frames a second, written to shared memory
+        # (almond_axol.video.depth_frames.DepthMapWriter).
+        "zed-gstreamer-depth-shm.patch",
+        # zedsrc's depth-mode NEURAL_MAX (ZED SDK 5.6+). Too slow for the
+        # scene's cameras today (almond_axol.video.depth_specs.depth_modes).
+        "zed-gstreamer-neural-max.patch",
+        # zedsrc's pool of side-by-side stereo surfaces: 16 slots, not 4. With
+        # every slot held downstream it made and destroyed a surface per
+        # frame, which faulted the GPU (Xid 31) once depth was running and
+        # took every camera's depth down with it.
+        "zed-gstreamer-sbs-pool.patch",
+        # zedsrc's depth-minimum-distance down to 30 mm, the ZED X Nano's own
+        # nearest depth, not 100: a gripper's fingertips reach a table with
+        # the wrist camera 7 cm above it.
+        "zed-gstreamer-depth-near.patch",
     )
 )
 
@@ -643,7 +659,9 @@ def run(_args: object = None) -> None:
     if not _sync_source(src):
         raise SystemExit("Could not fetch zed-gstreamer source; retry the build.")
 
-    print("Applying the sensor-exposure-timestamp and newer-L4T patches...")
+    print(
+        "Applying the sensor-exposure-timestamp, newer-L4T and depth-sharing patches..."
+    )
     if not _apply_patches(src):
         raise SystemExit(
             "The zed-gstreamer patches did not apply; check upstream drift."

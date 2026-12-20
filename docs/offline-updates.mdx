@@ -23,9 +23,9 @@ The `linux-aarch64` bundle is for the Jetson Host Computers that Axol supports. 
 3. On the **Offline update** line, press **Install from file**, then **Choose file**, and pick the `.tar` file.
 4. Wait for the upload. If the connection drops, choose the same file again to continue where it stopped.
 5. The Host Computer checks the file. It installs only bundles signed by Almond, for this computer's platform.
-6. Stop any running operation, then press **Install update**.
+6. Stop any running operation, then press **Install update**. This includes a Teleop the robot keeps ready: press **Stop** on **Teleop**.
 
-The banner at the top shows each step of the install. The Host Computer restarts when it finishes, and the panel reloads.
+The banner at the top shows each step of the install. The Host Computer restarts when it finishes, and the panel reloads. If [**Keep Teleop ready**](/guides/control-panel#keep-teleop-ready) is on, Teleop then starts again with the arm motors off.
 
 The control panel's usual update banner checks GitHub for releases, so it doesn't appear on a Host Computer without internet access. Install each release from its bundle instead.
 
@@ -41,7 +41,8 @@ Use this the first time, when the Host Computer runs a release without **Install
    scp axol-offline-v0.2.47-linux-aarch64.tar user@<host-ip>:
    ```
 
-2. On the Host Computer, extract the bundle and run its installer:
+2. Stop any running operation in the control panel. The install restarts the `axol` service.
+3. On the Host Computer, extract the bundle and run its installer:
 
    ```bash
    tar -xf axol-offline-v0.2.47-linux-aarch64.tar

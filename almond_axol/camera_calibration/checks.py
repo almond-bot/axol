@@ -8,10 +8,11 @@ factory); the fit finds where each camera sits on the robot.
 On Recording B, every corner's error is the distance (native image pixels)
 between where it was found and where the locked values put it:
 
-- a view of the board lying on the table: the board's place on the table is
-  found from B's wrist views with A's camera mounts held fixed, then every
-  camera's view of it is predicted through the robot's joints and A's
-  mounts (the head's right eye through the factory stereo transform);
+- a view of the board lying on the table (or taped on the wall, with the
+  wall step): the board's place is found from B's wrist views with A's
+  camera mounts held fixed, then every camera's view of it is predicted
+  through the robot's joints and A's mounts (the head's right eye through
+  the factory stereo transform);
 - a view of the board held in front of the head: the board's pose is found
   from that one image with the factory lens, so the error tests the lens.
 
@@ -44,7 +45,7 @@ import numpy as np
 from .board import Board
 from .optics import Lens
 from .poses import Coverage, distinct, in_edge, tilted_views
-from .recording import Frame, Recording
+from .recording import PLACED, Frame, Recording
 
 # The cameras on the arms: their views are predicted through the joints.
 WRIST_CAMERAS = ("left_wrist", "right_wrist")
@@ -103,6 +104,12 @@ class ProcedureLimits:
     # A sanity bound on each fitted joint offset (not in the procedure): this
     # far means the joint was zeroed at the wrong place.
     max_joint_offset_deg: float = 5.0
+    # The same for each arm's turn on the shoulder bar. It holds the arm's
+    # shoulder 1 offset and how its mounting sits, and a bracket or a bar a
+    # few degrees off is real, so it gets more room than a zero.
+    max_arm_mount_deg: float = 8.0
+    # The same for each fitted joint axis tilt: this far is a bent arm.
+    max_axis_tilt_deg: float = 3.0
     # Arm accuracy (see arm_accuracy): the RMS distance between each arm's
     # tool point from its joints and where the head camera measures it.
     # None reports it without judging; arm_samples is the fewest wrist views
@@ -110,6 +117,10 @@ class ProcedureLimits:
     arm_translation_rmse_mm: float | None = 10.0
     arm_rotation_rmse_deg: float | None = 5.0
     arm_samples: int = 10
+    # The head camera against its own IMU on Recording B (see level_and_reach):
+    # how far the fitted head camera is tilted from level. The torso stands
+    # straight, so a tilt this large means the fit is wrong. None reports it.
+    head_level_deg: float | None = 0.75
 
 
 def changed_limits(limits: ProcedureLimits) -> dict[str, dict[str, Any]]:
@@ -211,12 +222,18 @@ class Rig:
         mounts: Mapping[str, np.ndarray],
         stereo: np.ndarray,
         offsets: Mapping[str, float] | None = None,
+        arm_mounts: Mapping[str, np.ndarray] | None = None,
+        joint_axes: Mapping[str, np.ndarray] | None = None,
     ) -> None:
         self.tree = tree
         self.mounts = dict(mounts)  # head, left_wrist, right_wrist (camera in mount)
         self.stereo = stereo
         # Joint offsets (rad): corrected position = reading + offset.
         self.offsets = dict(offsets or {})
+        # Each arm's rotation on the shoulder bar, by its first joint.
+        self.arm_mounts = dict(arm_mounts or {})
+        # Joint axes as fitted (unit, in each joint's frame).
+        self.joint_axes = dict(joint_axes or {})
 
     def camera(self, key: str, joints: Mapping[str, float]) -> np.ndarray:
         if key == "head_left":
@@ -226,7 +243,19 @@ class Rig:
         side = key.split("_", 1)[0]
         if self.offsets:
             joints = {n: v + self.offsets.get(n, 0.0) for n, v in joints.items()}
-        return self.tree.fk("root", f"{side}_w2", joints) @ self.mounts[key]
+        from .solve import fk_turned
+
+        return (
+            fk_turned(
+                self.tree,
+                "root",
+                f"{side}_w2",
+                joints,
+                self.arm_mounts,
+                self.joint_axes,
+            )
+            @ self.mounts[key]
+        )
 
 
 def placements(
@@ -235,8 +264,9 @@ def placements(
     board: Board,
     cameras: Iterable[str] = ("left_wrist", "right_wrist"),
 ) -> dict[int, np.ndarray]:
-    """Each table placement's board pose in root, from ``cameras``' views
-    with the locked values (refined by least squares over all their corners).
+    """Each placement's board pose in root (on the table or the wall), from
+    ``cameras``' views with the locked values (refined by least squares over
+    all their corners).
 
     The default, the wrist views, places the board through the arms. The
     head's two eyes place it with no arm involved.
@@ -249,7 +279,7 @@ def placements(
     groups: dict[int, list[Frame]] = {}
     for key in cameras:
         for frame in recording.frames.get(key, []):
-            if frame.phase == "table":
+            if frame.phase in PLACED:
                 groups.setdefault(frame.placement, []).append(frame)
     for placement, seen in groups.items():
         # A view whose camera pose isn't finite (a joint reading missing)
@@ -299,7 +329,8 @@ def camera_errors(
     """Per camera: corner errors on this recording with the locked values,
     over all its views and, under ``by_phase``, over each kind of view
     (``table``: the board on the table; ``head``: the board held in front of
-    the head)."""
+    the head; ``wall``: the board on the wall, only when there are such
+    views)."""
     out: dict[str, dict[str, Any]] = {}
     for key, frames in recording.frames.items():
         lens = recording.lenses.get(key)
@@ -307,12 +338,12 @@ def camera_errors(
             continue
         errors: list[np.ndarray] = []
         edge: list[np.ndarray] = []
-        kinds = {"table": 0, "head": 0}
-        phase_errors: dict[str, list[np.ndarray]] = {"table": [], "head": []}
-        phase_edge: dict[str, list[np.ndarray]] = {"table": [], "head": []}
+        kinds = {"table": 0, "head": 0, "wall": 0}
+        phase_errors: dict[str, list[np.ndarray]] = {k: [] for k in kinds}
+        phase_edge: dict[str, list[np.ndarray]] = {k: [] for k in kinds}
         for frame in frames:
             pts = board.points[frame.detection.ids]
-            if frame.phase == "table":
+            if frame.phase in PLACED:
                 place = places.get(frame.placement)
                 if place is None:
                     continue
@@ -332,12 +363,16 @@ def camera_errors(
         stats = _error_stats(errors, edge)
         stats["table_views"] = kinds["table"]
         stats["head_views"] = kinds["head"]
+        # A recording without the wall step reads as it always has.
+        shown = ("head", "table", "wall") if kinds["wall"] else ("head", "table")
+        if kinds["wall"]:
+            stats["wall_views"] = kinds["wall"]
         stats["by_phase"] = {
             phase: {
                 **_error_stats(phase_errors[phase], phase_edge[phase]),
                 "views": kinds[phase],
             }
-            for phase in ("head", "table")
+            for phase in shown
         }
         out[key] = stats
     return out
@@ -629,6 +664,11 @@ def judge(
     offsets_b: Mapping[str, float] | None = None,
     joint_labels: Mapping[str, tuple[str, str]] | None = None,
     stereo: Mapping[str, np.ndarray | None] | None = None,
+    arm_mounts_a: Mapping[str, np.ndarray] | None = None,
+    arm_mounts_b: Mapping[str, np.ndarray] | None = None,
+    joint_axes_a: Mapping[str, np.ndarray] | None = None,
+    joint_axes_b: Mapping[str, np.ndarray] | None = None,
+    nominal_axes: Mapping[str, np.ndarray] | None = None,
 ) -> Outcome:
     """Every check on Recording B. ``stereo`` holds the head eye-to-eye
     transform: ``factory``, and ``A`` and ``B`` from :func:`fit_stereo`
@@ -685,17 +725,18 @@ def judge(
             else bool(judged.get("edge_corners")) and edge <= L.edge_p95_px,
         )
         out.add("reprojection RMS", key, f"{rms:.3f} px", "report", None)
-        table = phases.get("table", {})
-        if held_only and table.get("views"):
-            out.add(
-                "reprojection on the table, through the arms",
-                key,
-                f"median {_num(table.get('median_px')):.3f} px, "
-                f"p95 {_num(table.get('p95_px')):.3f} px "
-                f"({table['views']} views)",
-                "report",
-                None,
-            )
+        for phase, where in (("table", "on the table"), ("wall", "on the wall")):
+            placed = phases.get(phase, {})
+            if held_only and placed.get("views"):
+                out.add(
+                    f"reprojection {where}, through the arms",
+                    key,
+                    f"median {_num(placed.get('median_px')):.3f} px, "
+                    f"p95 {_num(placed.get('p95_px')):.3f} px "
+                    f"({placed['views']} views)",
+                    "report",
+                    None,
+                )
         da, db = int(a.get("distinct_poses", 0)), int(b.get("distinct_poses", 0))
         out.add(
             "distinct poses A / B",
@@ -857,7 +898,55 @@ def judge(
             f"<= {L.max_joint_offset_deg} deg",
             abs(deg) <= L.max_joint_offset_deg,
         )
+    for name, rotation in (arm_mounts_a or {}).items():
+        side, _label = labels.get(name, ("", name))
+        deg = _turn_deg(rotation)
+        alone = (arm_mounts_b or {}).get(name)
+        text = f"turned {deg:.2f} deg" + (
+            f", {_turn_deg(alone):.2f} deg from B alone" if alone is not None else ""
+        )
+        out.add(
+            "arm mount",
+            f"{side} arm" if side else "arm",
+            text,
+            f"<= {L.max_arm_mount_deg} deg",
+            deg <= L.max_arm_mount_deg,
+        )
+    for name, axis in (joint_axes_a or {}).items():
+        nominal = (nominal_axes or {}).get(name)
+        if nominal is None:
+            continue
+        side, label = labels.get(name, ("", name))
+        deg = _angle_deg(nominal, axis)
+        alone = (joint_axes_b or {}).get(name)
+        text = f"tilted {deg:.2f} deg" + (
+            f", {_angle_deg(nominal, alone):.2f} deg from B alone"
+            if alone is not None
+            else ""
+        )
+        out.add(
+            f"joint axis: {label}",
+            f"{side} arm" if side else "arm",
+            text,
+            f"<= {L.max_axis_tilt_deg} deg",
+            deg <= L.max_axis_tilt_deg,
+        )
     return out
+
+
+def _angle_deg(a: np.ndarray, b: np.ndarray) -> float:
+    """The angle between two directions (degrees)."""
+    a = np.asarray(a, np.float64) / np.linalg.norm(a)
+    b = np.asarray(b, np.float64) / np.linalg.norm(b)
+    return math.degrees(math.acos(max(-1.0, min(1.0, float(a @ b)))))
+
+
+def _turn_deg(rotation: np.ndarray) -> float:
+    """How far a rotation turns (degrees)."""
+    r = np.asarray(rotation, np.float64)
+    return math.degrees(
+        math.acos(max(-1.0, min(1.0, (float(np.trace(r)) - 1.0) / 2.0)))
+    )
 
 
 def _num(x: Any) -> float:
@@ -1029,14 +1118,17 @@ def arm_accuracy(
     """Each arm's tool point from its joints against where it is measured,
     on Recording B with A's values held fixed.
 
-    The head camera's two eyes place the board on the table, with no arm
-    involved (:func:`placements`). Each wrist view's board pose, fitted with
-    the factory lens alone (:func:`view_pose`), then gives where the wrist
-    camera is, and the camera's fitted mount carries that to the tool point.
-    The joints give the other tool pose: the readings plus the joint offsets,
-    through the URDF. ``tools`` is ``{side: (frame name, tool point in
-    <side>_w2)}``. Returns the per-arm checks and the block saved with the
-    calibration (:func:`arm_accuracy_report`).
+    The head camera's two eyes place the board on the table, and on the wall
+    when the recording has the wall step and the head camera sees it there,
+    with no arm involved (:func:`placements`). Each wrist view's board pose,
+    fitted with the factory lens alone (:func:`view_pose`), then gives where
+    the wrist camera is, and the camera's fitted mount carries that to the
+    tool point. The joints give the other tool pose: the readings plus the
+    joint offsets, through the URDF. ``tools`` is ``{side: (frame name, tool
+    point in <side>_w2)}``. Every view counts toward the judged numbers; the
+    views of the board on the wall (the arm reaching forward) are also given
+    on their own, as ``wall``. Returns the per-arm checks and the block saved
+    with the calibration (:func:`arm_accuracy_report`).
     """
     places = placements(rig, recording, board, cameras=("head_left", "head_right"))
     stats: dict[str, dict[str, Any]] = {}
@@ -1050,9 +1142,11 @@ def arm_accuracy(
         in_camera = np.linalg.inv(mount) @ tool
         mm: list[float] = []
         deg: list[float] = []
+        wall_mm: list[float] = []
+        wall_deg: list[float] = []
         for frame in recording.frames.get(key, []):
             place = places.get(frame.placement)
-            if frame.phase != "table" or place is None:
+            if frame.phase not in PLACED or place is None:
                 continue
             seen = view_pose(
                 lens, board.points[frame.detection.ids], frame.detection.pixels
@@ -1064,7 +1158,12 @@ def arm_accuracy(
             d_mm, d_deg = change(predicted, measured)
             mm.append(d_mm)
             deg.append(d_deg)
+            if frame.phase == "wall":
+                wall_mm.append(d_mm)
+                wall_deg.append(d_deg)
         stats[side] = arm_stats(point, mm, deg)
+        if wall_mm:
+            stats[side]["wall"] = arm_stats(point, wall_mm, wall_deg)
     return arm_accuracy_report(limits, stats)
 
 
@@ -1143,12 +1242,28 @@ def arm_accuracy_report(
             ),
         ]
         checks += own
+        wall = s.get("wall")
+        if wall:
+            checks.append(
+                Check(
+                    "arm accuracy on the wall: translation RMSE",
+                    f"{side} arm",
+                    f"{float(wall['translation_rmse_mm']):.2f} mm, "
+                    f"{float(wall['rotation_rmse_deg']):.3f} deg over "
+                    f"{int(wall['sample_count'])} views",
+                    "report",
+                    None,
+                )
+            )
         results[side] = {
             "coordinate_frame": "root",
             "measurement_point": s["measurement_point"],
             "reference": (
                 "The calibration board on the table, placed by the head camera's "
                 "two eyes and seen by the wrist camera."
+                if not wall
+                else "The calibration board on the table and on the wall, placed "
+                "by the head camera's two eyes and seen by the wrist camera."
             ),
             "sample_count": n,
             "translation_rmse_mm": _finite(t_rmse, 3),
@@ -1158,6 +1273,15 @@ def arm_accuracy_report(
             "rotation_max_deg": _finite(s.get("rotation_max_deg"), 3),
             "result": _result(own),
         }
+        if wall:
+            # The views of the board on the wall alone: the arm reaching
+            # forward. Reported, not judged.
+            results[side]["wall"] = {
+                "sample_count": int(wall["sample_count"]),
+                "translation_rmse_mm": _finite(wall["translation_rmse_mm"], 3),
+                "rotation_rmse_deg": _finite(wall["rotation_rmse_deg"], 3),
+                "translation_max_mm": _finite(wall.get("translation_max_mm"), 3),
+            }
     block: dict[str, Any] = {
         # No arm measured: a set limit fails; with none there is no result.
         "result": _result(checks)
@@ -1193,3 +1317,276 @@ def _result(checks: Iterable[Check]) -> str:
     if not judged:
         return "MEASURED"
     return "PASS" if all(judged) else "FAIL"
+
+
+# The range (m) at which the head camera's tilt is given as a height: about
+# where its view meets the floor on Axol on Jelly with the lift raised.
+FLOOR_RANGE_M = 1.5
+# The arm poses the reach check looks from (radians, shoulder 1 to wrist 3):
+# the Teleop rest pose (teleop/config.py), wrist cameras looking down ...
+REST_POSE = {
+    "left": (-0.05 * math.pi, 0.0, 0.0, 0.1 * math.pi, 0.0, 0.0, -0.05 * math.pi),
+    "right": (0.05 * math.pi, 0.0, 0.0, -0.1 * math.pi, 0.0, 0.0, 0.05 * math.pi),
+}
+# ... and a forward reach: a point this far ahead of root, out to the arm's
+# side and below the shoulder bar (about a 55 cm shelf for Axol on Jelly with
+# the lift raised), seen by the wrist camera from this far behind and above.
+REACH_POINT = (0.60, 0.12, -0.75)
+REACH_CAMERA = (-0.17, 0.0, 0.10)
+# A rest pose's shared point: this far along the wrist camera's view.
+REST_RANGE_M = 0.5
+# The forward reach may miss its camera pose by this much (m); its shared
+# point is then on the camera's view as the arm reached it.
+REACH_MISS_M = 0.03
+
+
+def _level_tilt(rotation: np.ndarray, ups: list[np.ndarray]) -> np.ndarray | None:
+    """Where root's up is (unit, in root) by a camera's IMU readings, with the
+    camera turned by ``rotation`` in root; None without readings."""
+    if not ups:
+        return None
+    mean = np.mean([rotation @ (u / np.linalg.norm(u)) for u in ups], axis=0)
+    return mean / np.linalg.norm(mean)
+
+
+def _angle_deg(a: np.ndarray, b: np.ndarray) -> float:
+    return math.degrees(math.acos(float(np.clip(a @ b, -1.0, 1.0))))
+
+
+def _leveled(up: np.ndarray) -> np.ndarray:
+    """The smallest rotation (3x3) that turns ``up`` onto root's z."""
+    from scipy.spatial.transform import Rotation
+
+    z = np.array([0.0, 0.0, 1.0])
+    axis = np.cross(up, z)
+    norm = float(np.linalg.norm(axis))
+    if norm < 1e-12:
+        return np.eye(3)
+    angle = math.atan2(norm, float(up @ z))
+    return Rotation.from_rotvec(axis / norm * angle).as_matrix()
+
+
+def head_floor_offset_mm(head: np.ndarray, up: np.ndarray) -> float:
+    """How far up (mm) the head camera at ``head`` (in root) puts the point
+    on its optical axis :data:`FLOOR_RANGE_M` away, against where it is when
+    the camera is turned level with its IMU's ``up`` (in root)."""
+    centre = head[:3, 3]
+    point = centre + FLOOR_RANGE_M * head[:3, 2]
+    level = centre + _leveled(up) @ (point - centre)
+    return 1000.0 * float(point[2] - level[2])
+
+
+def reach_poses(tree: Any, sides: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """``{"<side> <pose>": {"side", "joints", "point"}}``: the rest pose and a
+    forward reach for each arm, with the point its wrist camera looks at (in
+    root, through the drawing). A reach the arm can't make is left out."""
+    from ..synthetic.episode import READY
+    from ..synthetic.motion import ArmKinematics
+    from .poses import look_at
+
+    kin = ArmKinematics(tree)
+    out: dict[str, dict[str, Any]] = {}
+    for side in sides:
+        names = list(kin.joints.get(side, ()))
+        optical = f"{side}_wrist_camera_optical"
+        if len(names) != 7 or not tree.has_link(optical):
+            continue
+        rest = dict(zip(names, REST_POSE[side], strict=True))
+        camera = tree.fk("root", optical, rest)
+        out[f"{side} rest"] = {
+            "side": side,
+            "joints": rest,
+            "point": camera[:3, 3] + REST_RANGE_M * camera[:3, 2],
+        }
+        sign = 1.0 if side == "left" else -1.0
+        shoulder = tree.fk("root", tree.joints[names[0]].child, {})[:3, 3]
+        point = np.array(
+            [REACH_POINT[0], sign * REACH_POINT[1], shoulder[2] + REACH_POINT[2]]
+        )
+        seed = dict(zip(names, READY[side], strict=True))
+        tcp_camera = np.linalg.inv(kin.tcp(side, seed)) @ tree.fk("root", optical, seed)
+        # The camera's roll about its view is free: the one the arm reaches
+        # best.
+        best: tuple[float, dict[str, float]] | None = None
+        for hint in ((0.0, 1.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)):
+            want = look_at(point + np.asarray(REACH_CAMERA), point, np.array(hint))
+            q, err = kin.solve(
+                side, want @ np.linalg.inv(tcp_camera), seed, iterations=300
+            )
+            if best is None or err < best[0]:
+                best = (err, q)
+        if best is None or best[0] > REACH_MISS_M:
+            continue
+        q = best[1]
+        camera = tree.fk("root", optical, q)
+        reach = float(np.linalg.norm(np.asarray(REACH_CAMERA)))
+        out[f"{side} forward reach"] = {
+            "side": side,
+            "joints": q,
+            "point": camera[:3, 3] + reach * camera[:3, 2],
+        }
+    return out
+
+
+def level_and_reach(
+    limits: ProcedureLimits,
+    rig: Rig,
+    recording: Recording,
+    nominal: Rig,
+    poses: Mapping[str, Mapping[str, Any]],
+    other: Rig | None = None,
+    stance: np.ndarray | None = None,
+) -> tuple[list[Check], dict[str, Any]]:
+    """Whether the fit holds where Recording A didn't look, on Recording B
+    with A's values held fixed.
+
+    - **Head camera level.** The fitted head camera should agree with its
+      own IMU on where up is: root's ``z`` when the robot stands straight,
+      ``stance`` (up in root) when it leans. A tilt shows as a
+      floor offset: how far the head camera puts the floor
+      :data:`FLOOR_RANGE_M` away up or down (:func:`head_floor_offset_mm`).
+      Judged on ``limits.head_level_deg``.
+    - **Wrist camera level.** The same for each wrist camera through its arm
+      (reported): a wrist IMU that sits turned in its camera, or an arm that
+      sags, shows here.
+    - **Reach.** For each of ``poses`` (:func:`reach_poses`), a point the
+      wrist camera looks at: where the wrist camera puts it against where the
+      head camera puts it, with the fitted values, when the robot is as
+      drawn (``nominal``). This is how far the calibration moves what the arm
+      sees against what the head sees there (reported). With ``other`` (B
+      fitted on its own), how far apart the two fits put it.
+    """
+    checks: list[Check] = []
+    block: dict[str, Any] = {"recording": "B", "floor_range_m": FLOOR_RANGE_M}
+    # Judged in root turned so the stance's up is z.
+    lean = np.eye(3) if stance is None else _leveled(np.asarray(stance, np.float64))
+    if stance is not None:
+        block["stance_up"] = [round(float(v), 6) for v in stance]
+
+    def ups(key: str) -> list[tuple[Frame, np.ndarray]]:
+        return [
+            (f, f.up)
+            for f in recording.frames.get(key, [])
+            if f.phase in PLACED and f.up is not None
+        ]
+
+    head = rig.mounts.get("head")
+    if head is not None:
+        head = head.copy()
+        head[:3, :] = lean @ head[:3, :]
+    seen = ups("head_left")
+    up = _level_tilt(head[:3, :3], [u for _f, u in seen]) if head is not None else None
+    if up is None or head is None:
+        checks.append(
+            Check("head camera level", "head_left", "no IMU readings", "report", None)
+        )
+    else:
+        tilt = _angle_deg(up, np.array([0.0, 0.0, 1.0]))
+        floor = head_floor_offset_mm(head, up)
+        limit = limits.head_level_deg
+        checks.append(
+            Check(
+                "head camera level",
+                "head_left",
+                f"{tilt:.2f} deg from its IMU, floor {floor:+.0f} mm "
+                f"at {FLOOR_RANGE_M:g} m",
+                "report" if limit is None else f"<= {limit:g} deg",
+                None if limit is None else tilt <= limit,
+            )
+        )
+        block["head"] = {
+            "views": len(seen),
+            "tilt_deg": round(tilt, 3),
+            "floor_offset_mm": round(floor, 1),
+        }
+    for key in WRIST_CAMERAS:
+        if key not in rig.mounts:
+            continue
+        angles = [
+            _angle_deg(
+                lean @ rig.camera(key, f.joints)[:3, :3] @ (u / np.linalg.norm(u)),
+                np.array([0.0, 0.0, 1.0]),
+            )
+            for f, u in ups(key)
+        ]
+        if not angles:
+            continue
+        median = float(np.median(angles))
+        checks.append(
+            Check(
+                "wrist camera level",
+                key,
+                f"{median:.2f} deg from its IMU (median of {len(angles)} views)",
+                "report",
+                None,
+            )
+        )
+        block[key] = {"views": len(angles), "median_tilt_deg": round(median, 3)}
+
+    reach: dict[str, Any] = {}
+    for name, pose in poses.items():
+        side, q = str(pose["side"]), pose["joints"]
+        key = f"{side}_wrist"
+        if key not in rig.mounts or "head" not in rig.mounts:
+            continue
+        point = np.append(np.asarray(pose["point"], np.float64), 1.0)
+        in_wrist = np.linalg.inv(nominal.camera(key, q)) @ point
+        in_head = np.linalg.inv(nominal.camera("head_left", {})) @ point
+
+        def apart(r: Rig, in_wrist=in_wrist, in_head=in_head, key=key, q=q):
+            return (r.camera(key, q) @ in_wrist - r.camera("head_left", {}) @ in_head)[
+                :3
+            ]
+
+        moved = apart(rig)
+        row = {
+            "point_in_root_m": [round(float(v), 3) for v in point[:3]],
+            "wrist_against_head_mm": [round(1000.0 * float(v), 1) for v in moved],
+            "distance_mm": round(1000.0 * float(np.linalg.norm(moved)), 1),
+        }
+        value = f"the calibration moves it {row['distance_mm']:.0f} mm"
+        if other is not None and key in other.mounts and "head" in other.mounts:
+            spread = 1000.0 * float(np.linalg.norm(moved - apart(other)))
+            row["a_and_b_apart_mm"] = round(spread, 1)
+            value += f", A and B fitted alone {spread:.0f} mm apart"
+        reach[name] = row
+        checks.append(
+            Check(
+                f"wrist view against head camera, {name.split(' ', 1)[1]}",
+                f"{side} arm",
+                value,
+                "report",
+                None,
+            )
+        )
+    block["reach"] = reach
+    return checks, block
+
+
+def level_lines(block: Mapping[str, Any]) -> list[str]:
+    """The :func:`level_and_reach` numbers as lines for the operator."""
+    lines: list[str] = []
+    head = block.get("head")
+    if head:
+        lines.append(
+            f"Head camera: {head['tilt_deg']:.2f} degrees from level by its IMU. "
+            f"That moves the floor {abs(head['floor_offset_mm']):.0f} mm at "
+            f"{block.get('floor_range_m', FLOOR_RANGE_M):g} m."
+        )
+    for key, label in (("left_wrist", "Left"), ("right_wrist", "Right")):
+        wrist = block.get(key)
+        if wrist:
+            lines.append(
+                f"{label} wrist camera: {wrist['median_tilt_deg']:.2f} degrees from "
+                "level by its IMU."
+            )
+    for name, row in block.get("reach", {}).items():
+        side, pose = name.split(" ", 1)
+        text = (
+            f"{side.capitalize()} arm, {pose}: the calibration moves what the wrist "
+            f"camera sees {row['distance_mm']:.0f} mm against the head camera."
+        )
+        if "a_and_b_apart_mm" in row:
+            text += f" Recordings A and B agree to {row['a_and_b_apart_mm']:.0f} mm."
+        lines.append(text)
+    return lines

@@ -7,7 +7,14 @@
 import { useEffect, useRef, useState } from "react"
 import { Box3, Group, LoadingManager, Vector3 } from "three"
 import URDFLoader, { type URDFRobot } from "urdf-loader"
-import { apiUrl, urdfUrl, type AxolModel, type GripperType } from "@/lib/supervisor"
+import {
+  apiUrl,
+  urdfUrl,
+  type AxolModel,
+  type GripperType,
+  type JellyDesign,
+  type WristCamera,
+} from "@/lib/supervisor"
 
 export interface JointLimits {
   [jointName: string]: { lower: number; upper: number }
@@ -33,10 +40,13 @@ export interface LoadedModel {
 export function useUrdfRobot(
   robotModel: AxolModel,
   gripper: GripperType,
+  jelly: JellyDesign,
   onLoaded?: (limits: JointLimits) => void,
   /** Let joints take values past their URDF limits (a recorded take shown
    *  as it was), instead of clamping them. */
-  ignoreLimits = false
+  ignoreLimits = false,
+  /** The camera on each parallel gripper (it has a URDF per camera). */
+  camera: WristCamera = "zed_x_one_s"
 ): { model: LoadedModel | null; error: string | null } {
   const [model, setModel] = useState<LoadedModel | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -54,7 +64,7 @@ export function useUrdfRobot(
     // directory at /api/urdf, so both resolve.
     loader.packages = { assembly: apiUrl("/api/urdf") }
     let robot: URDFRobot | null = null
-    loader.load(urdfUrl(robotModel, gripper), (r) => {
+    loader.load(urdfUrl(robotModel, gripper, jelly, camera), (r) => {
       robot = r
       if (ignoreLimits) for (const joint of Object.values(r.joints)) joint.ignoreLimits = true
     })
@@ -116,7 +126,7 @@ export function useUrdfRobot(
       cancelled = true
       clearTimeout(timer)
     }
-  }, [robotModel, gripper, ignoreLimits])
+  }, [robotModel, gripper, jelly, ignoreLimits, camera])
 
   return { model, error }
 }
