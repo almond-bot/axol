@@ -428,16 +428,25 @@ class LiftTest(unittest.TestCase):
             )
 
 
-class _HeadEye:
-    """A head camera that sees the board, moving it a little each frame."""
+class _Stopped(Exception):
+    """The operator pressed Stop: the head step has no time limit, so a
+    test ends it this way."""
 
-    def __init__(self) -> None:
+
+class _HeadEye:
+    """A head camera that sees the board, moving it a little each frame,
+    for ``frames_left`` frames; then the operator presses Stop."""
+
+    def __init__(self, frames_left: int = 6) -> None:
+        self.frames_left = frames_left
         self.lens = SimpleNamespace(width=1920, height=1200)
         u, v = np.meshgrid(np.linspace(480, 960, 9), np.linspace(300, 600, 6))
         self.last_pixels = np.stack([u.ravel(), v.ravel()], axis=1)
         self.frames = 0
 
     def board_pose(self) -> np.ndarray:
+        if self.frames >= self.frames_left:
+            raise _Stopped
         self.frames += 1
         pose = np.eye(4)
         pose[:3, 3] = [0.01 * self.frames, 0.0, 0.6]
@@ -453,14 +462,13 @@ class HeadGuideTest(unittest.TestCase):
         session, _ = _session(_Robot())
         session.web_prompts = web_prompts
         session.head = _HeadEye()
-        session.plan.head_timeout_s = 0.6
 
         async def ask(text: str, button: str = "Continue") -> None:
             pass
 
         session.ask = ask
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), self.assertRaises(_Stopped):
             asyncio.run(session._head_phase(14, []))
         return [
             json.loads(line[len("@@live ") :])["guide"]
@@ -497,14 +505,15 @@ class HeadGuideTest(unittest.TestCase):
         spots = [0.0, 0.02, 0.04, *[0.04] * 12, 0.3, *[0.3] * 10, 0.04, *[0.04] * 12]
 
         def board_pose() -> np.ndarray:
+            if eye.frames >= len(spots):
+                raise _Stopped
             pose = np.eye(4)
-            pose[:3, 3] = [spots[min(eye.frames, len(spots) - 1)], 0.0, 0.6]
+            pose[:3, 3] = [spots[eye.frames], 0.0, 0.6]
             eye.frames += 1
             return pose
 
         eye.board_pose = board_pose
         session.head = eye
-        session.plan.head_timeout_s = 0.1 * len(spots) + 1.0
 
         async def ask(text: str, button: str = "Continue") -> None:
             pass
@@ -520,6 +529,7 @@ class HeadGuideTest(unittest.TestCase):
             contextlib.redirect_stdout(out),
             mock.patch.object(robot_mod.time, "monotonic", lambda: clock[0]),
             mock.patch.object(robot_mod.asyncio, "sleep", sleep),
+            self.assertRaises(_Stopped),
         ):
             asyncio.run(session._head_phase(14, []))
         guides = [
@@ -542,7 +552,7 @@ class HeadGuideTest(unittest.TestCase):
         ]
         self.assertTrue(all(0.0 < p <= 1.0 for p in holding), holding)
         self.assertEqual(max(g["spots"][0] for g in guides if g), 2)
-        self.assertTrue(all(g["time_left"] is not None for g in guides if g))
+        self.assertTrue(all("time_left" not in g for g in guides if g))
 
 
 class FindTableTest(unittest.TestCase):

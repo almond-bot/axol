@@ -278,7 +278,6 @@ def head_guide(
     current: np.ndarray | None = None,
     hold: str | None = None,
     hold_progress: float = 0.0,
-    time_left_s: float | None = None,
 ) -> dict[str, Any]:
     """What the control panel draws for the head camera step.
 
@@ -298,7 +297,9 @@ def head_guide(
       directions of the tilted sides kept, from ``poses``.
     * ``areas``: the image cells the eye with the fewest has, of those needed.
     * ``needs``: the requirements still missing (see :func:`head_needs`).
-    * ``time_left``: seconds until the step goes on without them.
+
+    The step has no time limit: it waits for every requirement, and the
+    operator can press Stop.
     """
     width, height = covs[0].width, covs[0].height
     cells = [
@@ -323,7 +324,6 @@ def head_guide(
             "progress": round(min(max(hold_progress, 0.0), 1.0), 2),
         },
         **_tilt_fields(kept, current, tilted),
-        "time_left": None if time_left_s is None else max(0, round(time_left_s)),
     }
 
 
@@ -570,7 +570,6 @@ def wrist_guide(
     current: np.ndarray | None = None,
     hold: str | None = None,
     hold_progress: float = 0.0,
-    time_left_s: float | None = None,
 ) -> dict[str, Any]:
     """What the control panel draws while the operator guides a wrist camera
     by hand: :func:`head_guide`'s fields for one camera, with ``kind``
@@ -599,7 +598,6 @@ def wrist_guide(
             "progress": round(min(max(hold_progress, 0.0), 1.0), 2),
         },
         **_tilt_fields(kept, current, tilted),
-        "time_left": None if time_left_s is None else max(0, round(time_left_s)),
     }
 
 
@@ -799,9 +797,6 @@ class RobotPlan:
     # After a Stop, how long the arms float before they turn off. The panel
     # allows 15 s for the whole stop.
     stop_float_s: float = 8.0
-    # Longest the head phase waits for enough views (s); the checks then say
-    # what is missing.
-    head_timeout_s: float = 300.0
 
 
 def smooth_path(
@@ -1425,9 +1420,7 @@ class RobotSession:
         eyes = [self.head] if self.head_right is None else [self.head, self.head_right]
         poses: list[np.ndarray] = []
         covs = [Coverage(e.lens.width, e.lens.height) for e in eyes]
-        self._show_guide(
-            head_guide(0, wanted, 0, covs, None, time_left_s=self.plan.head_timeout_s)
-        )
+        self._show_guide(head_guide(0, wanted, 0, covs, None))
         await self.ask(
             "Stand in front of the robot and hold the board in front of the head "
             "camera, 40 to 80 cm away. Move it slowly to every part of the "
@@ -1436,7 +1429,6 @@ class RobotSession:
             button="Start",
         )
         start = time.time_ns()
-        deadline = time.monotonic() + self.plan.head_timeout_s
         last_report = 0.0
         last_guide = 0.0
         last_hold = "none"
@@ -1506,18 +1498,11 @@ class RobotSession:
                             current=camera_in_board,
                             hold=hold,
                             hold_progress=progress,
-                            time_left_s=deadline - now,
                         )
                     )
                 if now - last_report > 2.0:
                     last_report = now
                     self.say(head_progress(len(poses), wanted, tilted, covs))
-                if now > deadline:
-                    self.say(
-                        "Time is up for the head camera views. The run carries on "
-                        "with what it has, and the checks say if it isn't enough."
-                    )
-                    break
                 await asyncio.sleep(0.1)
         finally:
             self._show_guide(None)

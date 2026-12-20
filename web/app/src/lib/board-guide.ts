@@ -49,7 +49,7 @@ export interface HeadGuide {
   tilt_min?: number
   /** Image directions (as `tilt.direction`) of the tilted sides kept. */
   tilt_done?: number[]
-  /** Seconds until the step goes on with the views it has. */
+  /** Seconds until the step goes on with the views it has (older robots). */
   time_left?: number | null
 }
 

@@ -406,7 +406,6 @@ class GuideByHandTest(unittest.TestCase):
         asyncio.run(session._guide_short(1, []))
         self.assertIn("  left wrist camera: has the views it needs", said)
         self.assertEqual(len(lifted), 1)
-        self.assertTrue(all(g["time_left"] is None for g in guides if g))
 
     def test_a_camera_over_the_limits_is_not_guided(self) -> None:
         session, asked, _said, _guides, lifted, _floated = _hand_session(
@@ -432,7 +431,6 @@ class WristGuideTest(unittest.TestCase):
             current=_view(2),
             hold="holding",
             hold_progress=0.5,
-            time_left_s=42.4,
         )
         self.assertEqual(guide["kind"], "wrist")
         self.assertEqual(guide["side"], "right")
@@ -445,4 +443,3 @@ class WristGuideTest(unittest.TestCase):
         self.assertEqual(len(guide["targets"]), 2)
         self.assertTrue(guide["tilt"]["new"])
         self.assertEqual(guide["hold"], {"state": "holding", "progress": 0.5})
-        self.assertEqual(guide["time_left"], 42)

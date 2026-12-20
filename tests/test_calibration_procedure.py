@@ -250,11 +250,12 @@ class HeadGuideTest(unittest.TestCase):
         full.cells.update({(u, v) for u in range(4) for v in range(4)})
         short = Coverage(1920, 1200)
         short.cells.update({(u, v) for u in range(4) for v in range(2)})
-        guide = head_guide(3, 14, 4, [full, short], None, time_left_s=61.4)
+        guide = head_guide(3, 14, 4, [full, short], None)
         self.assertEqual(guide["needs"], ["spots", "areas"])
         # The eye with the fewest cells.
         self.assertEqual(guide["areas"], [8, 12])
-        self.assertEqual(guide["time_left"], 61)
+        # No time limit: the step waits for what it needs.
+        self.assertNotIn("time_left", guide)
         # Not seen: no tilt, no hold.
         self.assertIsNone(guide["tilt"])
         self.assertEqual(guide["hold"], {"state": "none", "progress": 0.0})
@@ -263,7 +264,6 @@ class HeadGuideTest(unittest.TestCase):
         done = head_guide(14, 14, 4, [full, full], None)
         self.assertEqual(done["needs"], [])
         self.assertEqual(done["areas"], [12, 12])
-        self.assertIsNone(done["time_left"])
 
     def test_shows_the_tilt_now_and_the_sides_done(self) -> None:
         from almond_axol.camera_calibration.robot import head_guide
@@ -1336,9 +1336,7 @@ class RobotSessionTest(unittest.TestCase):
             recorder=recorder,
             head=head,
             wrist_lens={"left": _lens(True), "right": _lens(True)},
-            plan=robot_mod.RobotPlan(
-                head_a=4, rate_hz=50.0, hold_s=0.02, head_timeout_s=30.0
-            ),
+            plan=robot_mod.RobotPlan(head_a=4, rate_hz=50.0, hold_s=0.02),
             work=Path("."),
             say=said.append,
             wrist={"left": Wrist(), "right": Wrist()},
