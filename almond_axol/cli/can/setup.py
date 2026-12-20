@@ -3940,17 +3940,29 @@ def _release_direct_jelly(keep: dict[str, tuple[DirectPort, str]]) -> None:
     """Give built-in ports that lose a Jelly name their kernel name back.
 
     Runs before any USB adapter is renamed, so a Jelly name a built-in port
-    held is free for the adapter that takes it over.
+    held is free for the adapter that takes it over. The kernel name may be
+    taken already: a USB adapter plugged in while the port held the Jelly name
+    gets the port's old kernel name. The port then takes the first free
+    ``canN`` until the next boot, when the kernel names everything afresh.
     """
     for name, (port, kernel) in configured_direct_jelly().items():
         if keep.get(name, (None,))[0] == port or _iface_of_direct_port(port) != name:
             continue
-        if (Path("/sys/class/net") / kernel).exists():
+        free = _free_can_name(kernel)
+        if free is None:
             print(f"  WARNING: {name} keeps its name until the next reboot.")
             continue
-        print(f"  {name} -> {kernel} (no longer used for Jelly)")
+        print(f"  {name} -> {free} (no longer used for Jelly)")
         run_root(["ip", "link", "set", name, "down"], check=True)
-        run_root(["ip", "link", "set", name, "name", kernel], check=True)
+        run_root(["ip", "link", "set", name, "name", free], check=True)
+
+
+def _free_can_name(preferred: str) -> str | None:
+    """*preferred* when no interface has it, else the first free ``canN``."""
+    for candidate in (preferred, *(f"can{n}" for n in range(64))):
+        if not _interface_name_taken(candidate):
+            return candidate
+    return None
 
 
 def _interface_name_taken(name: str) -> bool:

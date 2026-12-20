@@ -270,6 +270,28 @@ class ReleaseDirectJellyTest(unittest.TestCase):
             setup._release_direct_jelly({})
         root.assert_any_call(["ip", "link", "set", B, "name", "can0"], check=True)
 
+    def test_port_whose_kernel_name_a_usb_adapter_took_moves_to_a_free_name(
+        self,
+    ) -> None:
+        # A USB wheel adapter plugged in while the built-in port held
+        # can_alm_axol_b came up as can0, the port's kernel name. The port
+        # must still give up can_alm_axol_b, or the adapter can't take it.
+        taken = {B, "can0", "can1", "can2", "can3"}
+        with (
+            patch.object(
+                setup, "configured_direct_jelly", return_value={B: (PORT0, "can0")}
+            ),
+            patch.object(setup, "_iface_of_direct_port", return_value=B),
+            patch.object(
+                setup, "_interface_name_taken", side_effect=lambda n: n in taken
+            ),
+            patch.object(setup, "run_root") as root,
+            _quiet(),
+        ):
+            setup._release_direct_jelly({})
+        root.assert_any_call(["ip", "link", "set", B, "down"], check=True)
+        root.assert_any_call(["ip", "link", "set", B, "name", "can4"], check=True)
+
     def test_port_keeping_its_name_is_left_alone(self) -> None:
         with (
             patch.object(
