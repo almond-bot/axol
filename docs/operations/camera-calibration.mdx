@@ -77,12 +77,23 @@ The arms only move on their own above the table. You lift them above it by hand 
    | **Grid squares** | 12 of the 16 squares in each eye, with the board in every quarter of the view |
 
    The run moves on when all three are done. After 5 minutes (**Time left**), it moves on with the views it has, and the checks at the end say if they aren't enough.
-6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds the board with the head camera and plans poses around it for both arms. Then:
-   - If an arm can reach fewer than half of its poses, the run asks you to move the board toward the middle of the table, and plans again. It asks up to twice.
+6. When the run asks, lay the board flat on the table in front of the robot. The control panel shows the table from the head camera, with the robot at the top, and a checklist:
+
+   | Item | What it needs |
+   |---|---|
+   | **Board seen** | The head camera sees the whole board. |
+   | **Flat on the table** | The board lies flat, printed side up. |
+   | **Moved from the last place** | From the second spot on: the board is at least 5 cm from its last spot, or turned at least 15 degrees. The last spot is drawn as a faint outline. |
+   | **Near the first place** | From the second spot on: the board stays within 15 cm of its first spot, turned less than 45 degrees from it. The dashed area shows where. |
+
+   The board's outline turns green when every item has a check. Press **Continue**. If an item still fails, the run says what to change and asks again. Then:
+   - The run plans the poses for both arms. If an arm can reach fewer than half of them, the run asks you to move the board toward the middle of the table, and plans again. It asks up to twice.
    - The left arm, then the right arm, moves through its poses. It holds each pose for about a second.
-   - If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
-7. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
+   - The run counts what each wrist camera sees as it goes. At the last spot of a recording, an arm adds poses until its wrist camera has enough different views, tilted views and parts of the image.
+7. Recording A asks for a second spot on the table. Move the board a little and turn it, keeping it in the dashed area, and press **Continue**.
 8. Recording B repeats steps 5 and 6 with one board spot.
+
+If a wrist camera is still short of views at the end of a recording, the run asks for one more board spot for that arm. If that isn't enough, the run stops before the next step, and says which camera and what it lacks.
 9. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.
 
 Keep your hands and body out of the head camera's view of the board while the arms move.
@@ -151,7 +162,7 @@ A calibration passes only if every check passes:
 | Corners within 3 px | 95% or more | Head camera, board held in front of it |
 | Error in the outer 20% of the image, 95th percentile | 5 px or less | Head camera, board held in front of it |
 | [Arm accuracy](#arm-accuracy-check), RMS | 10 mm and 5 degrees or less, from 10 or more views | Each arm |
-| Distinct poses in A and in B | 20 and 10 or more | Each camera |
+| Distinct poses in A and in B | 14 and 10 or more | Each camera |
 | Tilted views (15 degrees or more, from directions 10 degrees apart) | 4 or more | Each camera |
 | Image coverage | 12 of 16 cells, all four quadrants | Each camera |
 | Views where both eyes see the board, in A and in B | 10 or more each | Head camera |
@@ -199,7 +210,7 @@ To fix a failed check:
 | Failed check | What to do |
 |---|---|
 | Distinct poses, tilted views or image coverage of the head camera | Move the board to more parts of the view, and tilt it more. |
-| Distinct poses or coverage of a wrist camera | Put the board nearer the middle of the table, where both arms reach it. If the result says it left out views where the camera was still moving, check that the wrist camera mounts are tight and the base is parked. |
+| Distinct poses or coverage of a wrist camera | Check that the wrist camera's lens is clean and the board is well lit. If the result says it left out views where the camera was still moving, check that the wrist camera mounts are tight and the base is parked. |
 | Reprojection error | Check the board is flat and undamaged, and the board size is right. |
 | Distance from CAD | Check the camera mounts are tight, then calibrate again. |
 | Joint offset | Zero that arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |
