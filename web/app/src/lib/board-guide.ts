@@ -1,7 +1,7 @@
 /**
  * The board guide a camera calibration run streams while the operator holds
  * the board for a camera: `@@live {"guide": {...}}` lines from
- * `almond_axol/camera_calibration/robot.py` (`head_guide`), and
+ * `almond_axol/camera_calibration/robot.py` (`head_guide`, `table_guide`), and
  * `@@live {"guide": null}` when the step ends. Each step's guide has its own
  * `kind`.
  */
@@ -52,7 +52,32 @@ export interface HeadGuide {
   time_left?: number | null
 }
 
-export type BoardGuide = HeadGuide
+/** One thing a board placement on the table needs, and whether it has it. */
+export interface PlaceCheck {
+  label: string
+  ok: boolean
+}
+
+/**
+ * The table step: the operator lays the board on the table. Outlines are in
+ * the head camera's image, as fractions (x right, y down).
+ */
+export interface TableGuide {
+  kind: "table"
+  /** The camera image's width over its height. */
+  aspect: number
+  /** Where the board is now; null when not seen. */
+  board: [number, number][] | null
+  /** The recording's earlier placements. */
+  previous: [number, number][][]
+  /** The area near the run's first placement; null before the first. */
+  zone: [number, number][] | null
+  checks: PlaceCheck[]
+  /** Every check passes. */
+  ready: boolean
+}
+
+export type BoardGuide = HeadGuide | TableGuide
 
 const PREFIX = "@@live "
 
@@ -91,6 +116,8 @@ function isGuide(value: unknown): value is BoardGuide {
   switch ((value as { kind?: unknown }).kind) {
     case "head":
       return isHeadGuide(value as Partial<HeadGuide>)
+    case "table":
+      return isTableGuide(value as Partial<TableGuide>)
     default:
       return false
   }
@@ -107,5 +134,15 @@ function isHeadGuide(g: Partial<HeadGuide>): g is HeadGuide {
     Array.isArray(g.targets) &&
     Array.isArray(g.spots) &&
     Array.isArray(g.tilts)
+  )
+}
+
+function isTableGuide(g: Partial<TableGuide>): g is TableGuide {
+  return (
+    typeof g.aspect === "number" &&
+    g.aspect > 0 &&
+    Array.isArray(g.previous) &&
+    Array.isArray(g.checks) &&
+    typeof g.ready === "boolean"
   )
 }

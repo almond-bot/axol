@@ -809,7 +809,7 @@ class BoardPlacementTest(unittest.TestCase):
             asked.append(text)
 
         async def locate():
-            return np.eye(4)
+            return np.diag([1.0, -1.0, -1.0, 1.0])  # flat, printed side up
 
         async def plan_wrist(side, board, q_now, **kw):
             return [None] * reach[side].pop(0)
@@ -837,6 +837,13 @@ class BoardPlacementTest(unittest.TestCase):
         session._visit = visit
         session._go_raised = go_raised
         session.raised = {"left": np.zeros(7), "right": np.zeros(7)}
+        session.plan = robot_mod.RobotPlan()
+        session.board = Board()
+        session.web_prompts = False
+        session.table_z = None
+        session.first_place = None
+        session.places = []
+        session.wrist_seen = {}
         phases: list = []
         asyncio.run(session._table_phase(1, count, phases, last=False))
         return asked, said, visited, phases
@@ -855,5 +862,5 @@ class BoardPlacementTest(unittest.TestCase):
         self.assertIn("and the right arm only 2", asked[1])
         self.assertIn("The left arm can reach only 3 of the 8", asked[2])
         self.assertEqual(visited, {"left": 1, "right": 2})
-        self.assertTrue(any("checks may fail for the left wrist" in m for m in said))
-        self.assertTrue(any("checks may fail for the right wrist" in m for m in said))
+        self.assertTrue(any("The left arm reaches only 1 of 8" in m for m in said))
+        self.assertTrue(any("The right arm reaches only 2 of 8" in m for m in said))

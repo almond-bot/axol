@@ -47,6 +47,23 @@ describe("latestBoardGuide", () => {
     expect(latestBoardGuide([line({ ...GUIDE, kind: "table" })])).toBeNull()
   })
 
+  it("reads the table step's guide", () => {
+    const table = {
+      kind: "table",
+      aspect: 1.6,
+      board: [
+        [0.4, 0.4],
+        [0.6, 0.4],
+        [0.6, 0.6],
+      ],
+      previous: [],
+      zone: null,
+      checks: [{ label: "Board seen", ok: true }],
+      ready: true,
+    }
+    expect(latestBoardGuide([line(GUIDE), line(table)])).toEqual(table)
+  })
+
   it("reads what newer robots add", () => {
     const newer = {
       ...GUIDE,

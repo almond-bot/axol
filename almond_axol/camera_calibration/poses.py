@@ -621,7 +621,7 @@ def _select(
                 choose(c)
                 directions.append(d)
                 added += 1
-        if added >= tilted or len(chosen) >= max(count, 1):
+        if added >= tilted:
             break
     rest = [c for c in candidates if c not in chosen]
 

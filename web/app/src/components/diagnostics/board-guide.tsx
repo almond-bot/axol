@@ -1,7 +1,13 @@
 import { Check, Circle } from "lucide-react"
 import type { ReactNode } from "react"
 
-import { headNeeds, type BoardGuide, type HeadGuide, type HoldState } from "@/lib/board-guide"
+import {
+  headNeeds,
+  type BoardGuide,
+  type HeadGuide,
+  type HoldState,
+  type TableGuide,
+} from "@/lib/board-guide"
 import { cn } from "@/lib/utils"
 
 /** The guide for whichever calibration step streams one. */
@@ -9,6 +15,8 @@ export function BoardGuideView({ guide }: { guide: BoardGuide }) {
   switch (guide.kind) {
     case "head":
       return <HeadGuideView guide={guide} />
+    case "table":
+      return <TableGuideView guide={guide} />
   }
 }
 
@@ -180,6 +188,100 @@ function HeadGuideView({ guide }: { guide: HeadGuide }) {
           </span>
         )}
       </div>
+    </div>
+  )
+}
+
+/**
+ * The table as the operator sees it, standing in front of the robot: the
+ * head camera's image turned half a turn, so the robot is at the top and the
+ * operator's left is on the left. The dashed area is where the board may go
+ * (near its first place), faint outlines are its earlier places, and the
+ * board's outline turns green when every check passes.
+ */
+function TableGuideView({ guide }: { guide: TableGuide }) {
+  const h = W / guide.aspect
+  const pts = (outline: [number, number][]) =>
+    outline.map(([u, v]) => `${(1 - u) * W},${(1 - v) * h}`).join(" ")
+  const board = guide.board?.length ? guide.board : null
+
+  return (
+    <div className="flex flex-col gap-1.5" data-testid="board-guide" data-kind="table">
+      <span className="text-center text-[0.65rem] text-white/40">Robot</span>
+      <div className="flex items-center gap-1.5">
+        <span className="w-8 shrink-0 text-right text-[0.65rem] leading-tight text-white/40">
+          Your left
+        </span>
+        <svg
+          viewBox={`0 0 ${W} ${h}`}
+          className="min-w-0 flex-1 rounded-md border border-white/15 bg-black/40"
+          role="img"
+          aria-label="Where the board lies on the table, from the head camera"
+        >
+          {guide.zone && (
+            <polygon
+              data-zone=""
+              points={pts(guide.zone)}
+              className="fill-emerald-400/10 stroke-emerald-300/60"
+              strokeWidth={1}
+              strokeDasharray="3 2"
+            />
+          )}
+          {guide.previous.map((outline, i) => (
+            <polygon
+              key={i}
+              data-previous=""
+              points={pts(outline)}
+              className="fill-none stroke-white/35"
+              strokeWidth={1}
+              strokeDasharray="2 2"
+            />
+          ))}
+          {board && (
+            <polygon
+              data-board=""
+              data-ready={guide.ready ? "yes" : "no"}
+              points={pts(board)}
+              className={
+                guide.ready
+                  ? "fill-emerald-400/30 stroke-emerald-300"
+                  : "fill-white/15 stroke-white"
+              }
+              strokeWidth={1}
+              strokeLinejoin="round"
+            />
+          )}
+        </svg>
+        <span className="w-8 shrink-0 text-[0.65rem] leading-tight text-white/40">Your right</span>
+      </div>
+      <span className="text-center text-[0.65rem] text-white/40">You</span>
+      <ul className="flex flex-col gap-1 text-[0.7rem] text-white/70">
+        {guide.checks.map((check) => (
+          <Need key={check.label} done={check.ok}>
+            {check.label}
+          </Need>
+        ))}
+      </ul>
+      <p className="text-[0.65rem] leading-snug text-white/45">
+        {guide.ready
+          ? "The board is in a good place. Press Continue."
+          : "Move the board until every item has a check."}
+      </p>
+      {(guide.zone || guide.previous.length > 0) && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.65rem] text-white/45">
+          {guide.zone && (
+            <span className="flex items-center gap-1">
+              <span className="size-2 rounded-sm border border-dashed border-emerald-300" /> Keep
+              the board here
+            </span>
+          )}
+          {guide.previous.length > 0 && (
+            <span className="flex items-center gap-1">
+              <span className="size-2 rounded-sm border border-dashed border-white/50" /> Last place
+            </span>
+          )}
+        </div>
+      )}
     </div>
   )
 }

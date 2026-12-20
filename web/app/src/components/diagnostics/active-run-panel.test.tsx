@@ -265,6 +265,54 @@ describe("ActiveRunPanel", () => {
     expect(status()).toBe("You have this spot. Move or turn the board.")
   })
 
+  const TABLE = {
+    kind: "table",
+    aspect: 1.6,
+    board: [
+      [0, 0],
+      [0.25, 0],
+      [0.25, 0.25],
+    ],
+    previous: [
+      [
+        [0.5, 0.5],
+        [0.75, 0.5],
+        [0.75, 0.75],
+      ],
+    ],
+    zone: [
+      [0.2, 0.2],
+      [0.8, 0.2],
+      [0.8, 0.8],
+    ],
+    checks: [
+      { label: "Board seen", ok: true },
+      { label: "Flat on the table", ok: true },
+      { label: "Moved from the last place", ok: false },
+    ],
+    ready: false,
+  }
+
+  it("draws the table step turned, with the robot at the top", () => {
+    renderWith([guideLine(TABLE)])
+    const guide = container.querySelector("[data-testid=board-guide]")
+    expect(guide?.getAttribute("data-kind")).toBe("table")
+    expect(guide?.textContent).toContain("Robot")
+    expect(guide?.textContent).toContain("Keep the board here")
+    expect(guide?.textContent).toContain("Last place")
+    expect(guide?.textContent).toContain("Move the board until every item has a check.")
+    const open = container.querySelectorAll("[data-need=open]")
+    expect([...open].map((li) => li.textContent)).toEqual(["Moved from the last place"])
+    // The image's top-left corner is drawn at the bottom right.
+    const board = container.querySelector("[data-board]")
+    expect(board?.getAttribute("points")).toBe("160,100 120,100 120,75")
+    expect(board?.getAttribute("data-ready")).toBe("no")
+    expect(container.querySelectorAll("[data-previous]")).toHaveLength(1)
+    renderWith([guideLine({ ...TABLE, ready: true, checks: [{ label: "Board seen", ok: true }] })])
+    expect(container.querySelector("[data-board]")?.getAttribute("data-ready")).toBe("yes")
+    expect(container.textContent).toContain("The board is in a good place. Press Continue.")
+  })
+
   it("says when the board isn't seen, and hides the guide once cleared or ended", () => {
     renderWith([guideLine({ ...GUIDE, board: null, targets: [] })])
     expect(container.textContent).toContain("Board not seen")

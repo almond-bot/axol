@@ -17,9 +17,17 @@ so the calibration sees exactly the images episodes get. Each recording:
    finds it with the head camera, checks the board's size with the head
    camera's two eyes, generates wrist camera poses around it and
    moves each arm through them, pausing at each (the other arm stays raised).
-   The tool finds the board in the wrist camera's image at each pose; when
-   a recording's last placement leaves a wrist camera short of 12 image
-   cells or 4 quadrants, it adds poses aimed at the cells still missing.
+   Before the operator confirms a placement, the control panel shows the
+   board in the head camera's view with a checklist (flat on the table,
+   moved from the last place, near the first place). Each arm's tour is
+   planned with spare views, so views left out for want of a clear route
+   don't leave it short. The tool finds the board in the wrist camera's
+   image at each pose and counts what the checks count (distinct poses,
+   tilted views, image cells). In a recording's last placement each arm
+   adds views aimed at what its camera still lacks, until it has the
+   checks' limits plus a margin. A camera still under the limits gets one
+   more board placement; after that the run stops then and there, not at
+   the end.
 
 Recording A uses two board placements, Recording B one. At the end the arms
 float again and the operator lowers them before they turn off. Then
@@ -56,11 +64,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
 from .board import Board, Detection
+from .checks import ProcedureLimits
 from .clearance import Clearance
 from .optics import Lens
 from .poses import (
@@ -75,9 +84,6 @@ from .poses import (
     tilted_views,
     wrist_poses,
 )
-
-if TYPE_CHECKING:
-    pass
 from .recording import Phase, phases_json
 
 _logger = logging.getLogger(__name__)
@@ -508,7 +514,7 @@ def wrist_short(
     tilted = tilted_views(seen)
     if tilted < want.tilted:
         out["tilted"] = (tilted, want.tilted)
-    if len(cov.cells) < want.cells or cov.quadrants < 4:
+    if want.cells and (len(cov.cells) < want.cells or cov.quadrants < 4):
         out["cells"] = (len(cov.cells), want.cells)
     return out
 
@@ -604,6 +610,23 @@ class RecordingFailed(StopRun):
         )
 
 
+class TooFewViews(StopRun):
+    """A wrist camera saw the board in too few views for the checks."""
+
+    def __init__(self, label: str, low: dict[str, dict[str, tuple[int, int]]]) -> None:
+        detail = " ".join(
+            f"The {side} wrist camera has {short_text(short)}."
+            for side, short in low.items()
+        )
+        super().__init__(
+            f"Recording {label} stopped: too few wrist camera views. {detail} "
+            f"Recording {label} was not saved.",
+            f"The wrist cameras need more views of the board. {detail} Check that "
+            "each wrist camera's lens is clean and the board is well lit. Then run "
+            "Calibrate cameras again.",
+        )
+
+
 def _joint_label(joint: str) -> str:
     """``"left ELBOW"`` as ``"left arm (elbow)"``."""
     side, _, name = joint.partition(" ")
@@ -662,6 +685,21 @@ class RobotPlan:
     wrist_b: int = 16  # per arm (one placement)
     # Most poses added per arm when a recording's wrist coverage is short.
     top_up: int = 6
+    # Extra views planned per placement, as a fraction of the views wanted:
+    # a view with no clear route from the one before is left out, and the
+    # spares take its place.
+    spare: float = 0.5
+    # A recording keeps adding wrist views until each wrist camera has the
+    # checks' distinct poses, tilted views and image cells plus these
+    # margins (a view the recording's reader later finds still swaying
+    # doesn't count), in up to ``fill_rounds`` rounds per placement.
+    views_margin: int = 2
+    tilted_margin: int = 1
+    cells_margin: int = 2
+    fill_rounds: int = 3
+    # When a wrist camera is still under the checks' limits after that, the
+    # operator moves the board this many more times before the run stops.
+    extra_places: int = 1
     speed: float = 0.4  # rad/s, the fastest joint
     # How long an arm holds each view (s), so it settles before the frame
     # that counts (see recording._PICK_BEFORE_END_S).
@@ -875,6 +913,17 @@ class _Camera:
         """The board corners in a fresh frame (``None``: not seen)."""
         return self._detect(400)
 
+    def view(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """The board corners in a fresh frame and the camera's pose in the
+        board (``None``: not seen)."""
+        detection = self.detection()
+        if detection is None:
+            return None
+        pose = self.lens.board_pose(self.board.points[detection.ids], detection.pixels)
+        if pose is None:
+            return None
+        return detection.pixels, np.linalg.inv(pose)
+
     def board_pixels(self) -> np.ndarray:
         """The board corners in a fresh frame (none: not seen)."""
         detection = self.detection()
@@ -965,8 +1014,12 @@ class RobotSession:
         head_right: _Camera | None = None,
         head_stereo: np.ndarray | None = None,
         web_prompts: bool = False,
+        limits: ProcedureLimits | None = None,
     ) -> None:
         self.web_prompts = web_prompts
+        # The checks the recordings must pass: each wrist camera's views are
+        # counted as they come, against these.
+        self.limits = limits or ProcedureLimits()
         self.wrist_lens = wrist_lens
         # The head camera's right eye (``board_pixels()``), when it's
         # recorded: the head views then fill both eyes' images.
@@ -991,6 +1044,15 @@ class RobotSession:
         # isn't followed and nothing is added.
         self.wrist = wrist or {}
         self.wrist_cov: dict[str, Coverage] = {}
+        # Each wrist camera's pose in the board at every view it saw the
+        # board (this recording), and what the recording wants of it.
+        self.wrist_seen: dict[str, list[np.ndarray]] = {}
+        self.wrist_want = ViewTargets(0, 0, 0)
+        self.wrist_floor = ViewTargets(0, 0, 0)
+        # Every board placement on the table: the run's first, and this
+        # recording's (board in root).
+        self.first_place: np.ndarray | None = None
+        self.places: list[np.ndarray] = []
         self.robot = robot
         # Every pose the session solves keeps clear of the joints' end stops.
         self.kin = kept_from_stops(kin)
@@ -1463,6 +1525,10 @@ class RobotSession:
                 "view on the table."
             )
 
+    def _spare(self, count: int) -> int:
+        """Views planned beyond ``count``, for views left out of the tour."""
+        return math.ceil(count * self.plan.spare) if count > 0 else 0
+
     async def _table_phase(
         self,
         number: int,
@@ -1470,29 +1536,48 @@ class RobotSession:
         phases: list[Phase],
         last: bool = True,
         first: bool = False,
+        text: str | None = None,
+        sides: list[str] | None = None,
     ) -> None:
-        moved = (
-            ""
-            if first
-            else " Put it in a different place, at another angle from before."
-        )
-        await self.ask(
-            "Lay the board flat on the table in front of the robot, with nothing "
-            f"else near it.{moved} The arms move around it next."
-        )
+        """One board placement: the operator lays the board down, each arm
+        (of ``sides``) moves its wrist camera around it. In a recording's
+        ``last`` placement each arm then adds views until its wrist camera
+        has what the recording wants (:meth:`_fill`)."""
+        if text is None:
+            moved = (
+                ""
+                if first
+                else " Put it in a different place, at another angle from before."
+            )
+            text = (
+                "Lay the board flat on the table in front of the robot, with "
+                f"nothing else near it.{moved} The arms move around it next."
+            )
+        sides = sides or self._sides()
+        previous = self.places[-1] if self.places else None
         # Both arms' tours are planned before either moves: a board where an
         # arm reaches too few views is moved first, not found out at the end.
         for attempt in range(_BOARD_MOVES + 1):
-            board = await self._locate()
+            board = await self._place_board(text, previous)
             self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
             tours: dict[str, tuple[list[list[np.ndarray]], int]] = {}
-            for side in self._sides():
+            for side in sides:
                 q_now = self.arms.side_q(self.arms.current(), side)
                 self.say(f"Planning the {side} arm's views…")
-                found = await self._plan_wrist(side, board, q_now, count=count)
-                tours[side] = await asyncio.to_thread(
+                spare = self._spare(count)
+                found = await self._plan_wrist(
+                    side,
+                    board,
+                    q_now,
+                    count=count + spare,
+                    seen=list(self.wrist_seen.get(side, [])),
+                )
+                routes, _skipped = await asyncio.to_thread(
                     self._plan_tour, side, found, self._commanded(side)
                 )
+                # The spares stand in for views left out; the rest are dropped.
+                routes = routes[: max(count, len(found) - spare)]
+                tours[side] = (routes, max(0, count - len(routes)))
             short = {
                 side: len(routes)
                 for side, (routes, _) in tours.items()
@@ -1504,20 +1589,94 @@ class RobotSession:
                 for side, n in short.items():
                     self.say(
                         f"  The {side} arm reaches only {n} of {count} views here. "
-                        f"The checks may fail for the {side} wrist camera."
+                        "It adds views around the board to make up for it."
                     )
                 break
-            await self.ask(_move_board_text(short, count))
-        for side in self._sides():
+            text = _move_board_text(short, count)
+        if self.first_place is None:
+            self.first_place = board
+        self.places.append(board)
+        for side in sides:
             routes, skipped = tours[side]
             start = time.time_ns()
             current = await self._visit(
                 side, [], self.raised[side], routes=routes, skipped=skipped
             )
             if last:
-                current = await self._top_up(side, board, current)
+                current = await self._fill(side, board, current)
             await self._go_raised(side, hold=0.2)
             phases.append(Phase("table", start, time.time_ns(), number, side))
+
+    async def _place_board(self, text: str, previous: np.ndarray | None) -> np.ndarray:
+        """Ask for the board on the table until its placement passes
+        :func:`placement_checks`. Meanwhile the control panel shows the head
+        camera's view of the board with the checklist. Returns the board in
+        ``root``."""
+        while True:
+            stop = asyncio.Event()
+            follow = (
+                asyncio.create_task(self._follow_placement(stop, previous))
+                if self.web_prompts
+                else None
+            )
+            try:
+                await self.ask(text)
+            finally:
+                stop.set()
+                if follow is not None:
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await follow
+                    self._show_guide(None)
+            board = await self._locate()
+            failed = [
+                check
+                for check in placement_checks(
+                    board,
+                    size_m=self.board.size_m,
+                    table_z=self.table_z,
+                    previous=previous,
+                    first=self.first_place,
+                )
+                if not check.ok
+            ]
+            if not failed:
+                return board
+            text = " ".join(check.fix for check in failed)
+
+    async def _follow_placement(
+        self, stop: asyncio.Event, previous: np.ndarray | None
+    ) -> None:
+        """Send the table guide (:func:`table_guide`) until ``stop``."""
+        lens = self.head.lens
+        earlier = list(self.places)
+        while not stop.is_set():
+            pose = await asyncio.to_thread(self.head.board_pose)
+            board = None if pose is None else self.head_in_root @ pose
+            outline = (
+                None
+                if pose is None
+                else board_outline(self.head.last_pixels, lens.width, lens.height)
+            )
+            checks = placement_checks(
+                board,
+                size_m=self.board.size_m,
+                table_z=self.table_z,
+                previous=previous,
+                first=self.first_place,
+            )
+            self._show_guide(
+                table_guide(
+                    lens,
+                    self.head_in_root,
+                    size_m=self.board.size_m,
+                    board=outline,
+                    checks=checks,
+                    previous=earlier,
+                    first=self.first_place,
+                )
+            )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), 0.3)
 
     async def _plan_wrist(
         self, side: str, board: np.ndarray, q_now: np.ndarray, **kw: Any
@@ -1588,44 +1747,116 @@ class RobotSession:
             await self._follow(side, steps)
             current = steps[-1]
             if camera is not None and side in self.wrist_cov:
-                pixels = await asyncio.to_thread(camera.board_pixels)
-                self.wrist_cov[side].add(pixels)
+                seen = await asyncio.to_thread(camera.view)
+                if seen is not None:
+                    pixels, camera_in_board = seen
+                    self.wrist_cov[side].add(pixels)
+                    self.wrist_seen.setdefault(side, []).append(camera_in_board)
         return current
 
-    async def _top_up(
+    async def _fill(
         self, side: str, board: np.ndarray, current: np.ndarray
     ) -> np.ndarray:
-        """When this recording's wrist views miss image cells, add poses
-        aimed at the cells still missing."""
+        """Add views until this wrist camera has what the recording wants
+        (``wrist_want``), aimed at what it still lacks, in up to
+        ``plan.fill_rounds`` rounds. Stops early when a round adds nothing:
+        the arm reaches no more views around this placement."""
         cov = self.wrist_cov.get(side)
         if cov is None or side not in self.wrist:
             return current
-        if not cov.cells:
+        seen = self.wrist_seen.setdefault(side, [])
+        for _ in range(self.plan.fill_rounds):
+            short = wrist_short(seen, cov, self.wrist_want)
+            if not short:
+                break
+            if not seen:
+                self.say(
+                    f"  The {side} wrist camera didn't see the board. Check its "
+                    "lens and cable."
+                )
+                break
             self.say(
-                f"  The {side} wrist camera didn't see the board. Check its "
-                "lens and cable; the checks will say what is missing."
+                f"  {side} wrist camera: {short_text(short)}. Planning more views…"
             )
-            return current
-        if len(cov.cells) < 12 or cov.quadrants < 4:
-            self.say(
-                f"  {side} wrist camera: {len(cov.cells)} of 12 image cells, "
-                f"{cov.quadrants} of 4 quadrants. Planning views for the rest…"
-            )
+            views = short.get("views")
+            more = 0 if views is None else views[1] - views[0]
+            tilted = short.get("tilted")
+            cells = "cells" in short
             found = await self._plan_wrist(
                 side,
                 board,
                 current,
-                count=0,
-                extra=self.plan.top_up,
-                min_cells=GRID * GRID,
-                covered=set(cov.cells),
+                count=more + self._spare(more),
+                extra=self.plan.top_up if cells else 0,
+                min_cells=GRID * GRID if cells else 0,
+                covered=set(cov.cells) if cells else (),
+                seen=list(seen),
+                tilted=0 if tilted is None else tilted[1] - tilted[0] + 1,
             )
-            current = await self._visit(side, found, current)
+            if not found:
+                break
+            routes, _skipped = await asyncio.to_thread(
+                self._plan_tour, side, found, self._commanded(side)
+            )
+            # Spares unused stay out, as in the placement's tour.
+            routes = routes[: max(more, len(found) - self._spare(more))]
+            current = await self._visit(side, [], current, routes=routes)
+            if wrist_short(seen, cov, self.wrist_want) == short:
+                break
+        short = wrist_short(seen, cov, self.wrist_want)
         self.say(
-            f"  {side} wrist camera: {len(cov.cells)} of 12 image cells, "
-            f"{cov.quadrants} of 4 quadrants"
+            f"  {side} wrist camera: "
+            + (f"{short_text(short)} here" if short else "has the views it needs")
         )
         return current
+
+    def _below_floor(self) -> dict[str, dict[str, tuple[int, int]]]:
+        """The wrist cameras still under the checks' limits, with what each
+        lacks."""
+        out = {}
+        for side in self._sides():
+            cov = self.wrist_cov.get(side)
+            if cov is None or side not in self.wrist:
+                continue
+            short = wrist_short(self.wrist_seen.get(side, []), cov, self.wrist_floor)
+            if short:
+                out[side] = short
+        return out
+
+    async def _more_places(
+        self, label: str, placements: int, count: int, phases: list[Phase]
+    ) -> None:
+        """Before a recording ends: a wrist camera still under the checks'
+        limits gets views around another board placement, up to
+        ``plan.extra_places`` times; then the run stops rather than find out
+        at the end.
+
+        Raises:
+            TooFewViews: A wrist camera is still under the limits.
+        """
+        extra = 0
+        while low := self._below_floor():
+            if extra >= self.plan.extra_places:
+                raise TooFewViews(label, low)
+            extra += 1
+            cameras = " and the ".join(f"{side} wrist camera" for side in low)
+            verb = "needs" if len(low) == 1 else "need"
+            detail = ". ".join(
+                f"The {side} wrist camera has {short_text(short)}"
+                for side, short in low.items()
+            )
+            await self._table_phase(
+                placements + extra,
+                count,
+                phases,
+                last=True,
+                text=(
+                    f"The {cameras} {verb} more views of the board. {detail}. Move "
+                    "the board to a new place on the table, close to where it was. "
+                    "The arms move around it next."
+                ),
+                sides=list(low),
+            )
 
     def _check_recording(self) -> None:
         """Stop the run as soon as the recorder fails, not when the
@@ -1654,6 +1885,16 @@ class RobotSession:
             side: Coverage(lens.width, lens.height)
             for side, lens in self.wrist_lens.items()
         }
+        self.wrist_seen = {side: [] for side in self.wrist_lens}
+        self.places = []
+        limits, p = self.limits, self.plan
+        views = limits.distinct_a if label == "A" else limits.distinct_b
+        self.wrist_floor = ViewTargets(views, limits.tilted, limits.coverage_cells)
+        self.wrist_want = ViewTargets(
+            views + p.views_margin,
+            limits.tilted + p.tilted_margin,
+            min(GRID * GRID, limits.coverage_cells + p.cells_margin),
+        )
         self.recorder.start_episode(f"Camera calibration, recording {label}")
         self._recording = label
         self.relay.set_raw_enabled(True)
@@ -1667,6 +1908,7 @@ class RobotSession:
                     last=number == placements,
                     first=label == "A" and number == 1,
                 )
+            await self._more_places(label, placements, wrist_count, phases)
         except BaseException:
             # Already stopping (a Stop, an error, a contact): the recorder and
             # relay may be gone too, and their errors mustn't hide why.
@@ -1956,6 +2198,7 @@ async def run_robot_session(
                 head_right=head_right,
                 head_stereo=scene.stereo,
                 web_prompts=bool(getattr(cfg, "web_prompts", False)),
+                limits=getattr(cfg, "checks", None),
             )
             # The panel's Stop is a SIGINT. asyncio's handler cancels the run;
             # note it first, so an error raised on the way out (the camera

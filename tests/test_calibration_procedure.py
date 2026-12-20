@@ -1222,6 +1222,7 @@ class RobotSessionTest(unittest.TestCase):
         from unittest import mock
 
         from almond_axol.camera_calibration import robot as robot_mod
+        from almond_axol.camera_calibration.checks import ProcedureLimits
         from almond_axol.camera_calibration.poses import WristPose
         from almond_axol.constants import AxolModel, urdf_path
         from almond_axol.recording.mcap.urdf_tree import UrdfTree
@@ -1292,18 +1293,24 @@ class RobotSessionTest(unittest.TestCase):
 
         class Wrist:
             """Sees the board in the image's centre at the first pose, then
-            everywhere."""
+            everywhere; each view from a new place, tilted a new way."""
 
             def __init__(self) -> None:
                 self.views = 0
 
-            def board_pixels(self):
+            def view(self):
                 self.views += 1
+                pose = _pose(
+                    Rotation.from_euler(
+                        "ZX", [45 * self.views, 20], degrees=True
+                    ).as_matrix(),
+                    [0.1 * self.views, 0.0, 0.3],
+                )
                 if self.views == 1:
                     return np.array(
                         [[x, y] for x in (700.0, 1200.0) for y in (450.0, 750.0)]
-                    )
-                return Head.last_pixels
+                    ), pose
+                return Head.last_pixels, pose
 
         class HeadRight:
             """The right eye: sees only the left half of its image for its
@@ -1336,6 +1343,8 @@ class RobotSessionTest(unittest.TestCase):
             say=said.append,
             wrist={"left": Wrist(), "right": Wrist()},
             head_right=HeadRight(),
+            # Wants 5 distinct views, 1 tilted and 14 cells; needs 3, 0, 12.
+            limits=ProcedureLimits(distinct_a=3, tilted=0, coverage_cells=12),
         )
 
         def linear(_solver, a, b, **_kw):
@@ -1393,13 +1402,25 @@ class RobotSessionTest(unittest.TestCase):
         # The arms end raised, out of the head camera's way.
         last_left = sent[-1][0][:7]
         np.testing.assert_allclose(last_left, session.raised["left"], atol=1e-5)
-        # Each wrist camera saw 4 image cells at its planned pose, so views
-        # aimed at the other cells were added; they filled the image.
-        added = [c for c in planned if c.get("count") == 0]
-        self.assertEqual([c["side"] for c in added], ["left", "right"])
-        self.assertEqual(len(added[0]["covered"]), 4)
+        # The tour was planned with a spare view. Each wrist camera saw 4
+        # image cells at its planned pose, so views aimed at the other cells
+        # were added (planned against the views it had); they filled the
+        # image. Then one view at a time while short of distinct views, for
+        # the three rounds a placement gets.
+        tours = [c for c in planned if c.get("seen") == []]
+        self.assertEqual(
+            [(c["side"], c["count"]) for c in tours], [("left", 2), ("right", 2)]
+        )
+        fills = [c for c in planned if c.get("seen")]
+        self.assertEqual([c["side"] for c in fills], ["left"] * 3 + ["right"] * 3)
+        self.assertEqual(len(fills[0]["covered"]), 4)
+        self.assertEqual([len(c["seen"]) for c in fills[:3]], [1, 2, 3])
         self.assertEqual({len(c.cells) for c in session.wrist_cov.values()}, {16})
-        self.assertEqual(sum("Planning views for the rest" in m for m in said), 2)
+        self.assertEqual({len(v) for v in session.wrist_seen.values()}, {4})
+        self.assertEqual(sum("Planning more views" in m for m in said), 6)
+        # Four views, short of the 5 wanted but over the checks' 3: the
+        # recording carries on with them.
+        self.assertIn("  left wrist camera: 4 of 5 different views here", said)
         # The head phase went on until the right eye's image was covered too,
         # at its 9th view.
         self.assertEqual(HeadRight.views, 9)
