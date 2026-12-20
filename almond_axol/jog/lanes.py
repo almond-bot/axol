@@ -102,6 +102,8 @@ class Lane:
     stop_s: float
     """How long it takes to slow to a stop, and to start again (s)."""
     touch: bool = False
+    settle: bool = True
+    """Settle on its end once done (see JogController's settle)."""
     t: float = 0.0
     """How far along it is (s)."""
     phase: str = "run"

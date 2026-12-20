@@ -406,3 +406,19 @@ def test_teleop_reads_the_motors_not_the_command() -> None:
     sim = TeleopArbiter(_Planner, mode="sim", rate=RATE)
     sim.bind_measured(read)
     assert sim.controller._robot.measured_arms() is None  # noqa: SLF001
+
+
+def test_a_move_to_rest_or_along_a_joint_path_does_not_settle() -> None:
+    from almond_axol.jog.controller import _Execution
+
+    player = _Player(_Robot(_elbow_bias()))
+    q = player.controller.current_q()
+    goal = q.copy()
+    goal[ELBOW] += 0.2
+    trajectory = [q + (goal - q) * (i + 1) / 60 for i in range(60)]
+    with player.controller._lock:  # noqa: SLF001
+        player.controller._execution = _Execution(7, "left", trajectory, RATE)  # noqa: SLF001
+    player.tick(3.0)
+    state = player.controller.state()
+    assert state["lastExecution"]["status"] == "done"
+    assert state["settle"] == {"active": False, "last": None}

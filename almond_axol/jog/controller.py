@@ -303,6 +303,9 @@ class _Execution:
     cancelled: bool = False
     touch: bool = False
     """Played slower because it may touch something (see execute)."""
+    settle: bool = False
+    """Settle on its end once it is done (a plan's move to a pose; not a
+    move to rest, nor a joint path that repeats by design)."""
 
 
 def _execution_dict(
@@ -1399,7 +1402,12 @@ class JogController(TwoArmMoves):
             if speed < 1.0:
                 trajectory = _slowed(trajectory, speed)
             self._execution = _Execution(
-                plan.id, plan.arm, trajectory, float(plan.rate), touch=speed < 1.0
+                plan.id,
+                plan.arm,
+                trajectory,
+                float(plan.rate),
+                touch=speed < 1.0,
+                settle=True,
             )
             self._grip_goal.update(self._plan_grips.pop(plan_id, {}))
             self._last_result = None
@@ -2222,7 +2230,7 @@ class JogController(TwoArmMoves):
                         "stopped" if execution.cancelled else "done",
                     )
                     self._execution = None
-                    if not execution.cancelled:
+                    if not execution.cancelled and execution.settle:
                         self._settle_after_locked(execution.arm, execution.touch)
                 else:
                     at = execution.elapsed * execution.rate

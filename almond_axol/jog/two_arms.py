@@ -544,6 +544,7 @@ class TwoArmMoves:
             move.rate,
             stop_time(own, move.rate, limits),
             touch=move.touch,
+            settle=move.settle,
         )
         lane.t = min(move.played, lane.end)
         self._lanes = {move.arm: lane}
@@ -740,7 +741,7 @@ class TwoArmMoves:
                 self._crossing = None
                 done = lane.done and not lane.cancelled
                 self._record_locked(lane.id, arm, "done" if done else STOPPED)
-                if done:
+                if done and lane.settle:
                     self._settle_after_locked(arm, lane.touch)
                 for other in self._lanes.values():
                     if any(g.ends and lane.t <= g.past for g in other.gates):
