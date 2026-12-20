@@ -18,6 +18,9 @@ export interface SchemaField {
   ui?: SettingsFieldUI
   /** Advanced-tree fields shown only while another setting holds a value. */
   showWhen?: ShowWhen
+  /** Shown only while the host suggests a value for it (Calibrate cameras'
+   * Continue the last run, when a stopped run can be continued). */
+  hideWithoutSuggestions?: boolean
 }
 
 /** A nested config section (a dataclass / dict in the config tree). */

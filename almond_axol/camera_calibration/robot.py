@@ -31,7 +31,9 @@ so the calibration sees exactly the images episodes get. Each recording:
 
 Recording A uses two board placements, Recording B one. At the end the arms
 float again and the operator lowers them before they turn off. Then
-:mod:`.procedure` fits A, locks it, checks B and writes the package.
+:mod:`.procedure` fits A, locks it, checks B and writes the package. A run
+that stops after Recording A is saved can be continued: it records only B
+(:mod:`.resume`).
 
 Safety. Every move is a straight line in joint space, so the path checked is
 the path played. Before it starts, every point of it is checked against the
@@ -598,6 +600,30 @@ class UnsafeMove(StopRun):
     """A planned move would bring an arm too close to the table."""
 
 
+class CannotResume(StopRun):
+    """The last run can't be continued: nothing to continue, or the robot
+    changed since its Recording A."""
+
+
+def continue_text(web: bool, hours: float, both: bool = False) -> str:
+    """What the operator reads when a run stops with Recording A saved
+    (``both``: and Recording B)."""
+    how = (
+        "turn on Continue the last run"
+        if web
+        else "run `axol calibration.cameras` with `--resume true`"
+    )
+    if both:
+        return (
+            f"Both recordings are saved. Within {hours:g} hours, {how} to check "
+            "them without recording again."
+        )
+    return (
+        f"Recording A is saved. Within {hours:g} hours, {how} to record only "
+        "Recording B."
+    )
+
+
 class RecordingFailed(StopRun):
     """The recorder stopped saving camera video during a recording."""
 
@@ -1015,11 +1041,22 @@ class RobotSession:
         head_stereo: np.ndarray | None = None,
         web_prompts: bool = False,
         limits: ProcedureLimits | None = None,
+        saved: set[str] | None = None,
+        on_saved: Callable[[str], None] | None = None,
     ) -> None:
         self.web_prompts = web_prompts
         # The checks the recordings must pass: each wrist camera's views are
         # counted as they come, against these.
         self.limits = limits or ProcedureLimits()
+        # The recordings already saved ("A" when this run continues one that
+        # stopped): the run records only the others.
+        self.saved: set[str] = set(saved or ())
+        # Called (on a worker thread) with each recording's label once it is
+        # saved.
+        self.on_saved = on_saved
+        # How long a run can continue from a saved Recording A (hours), for
+        # the stop prompt.
+        self.resume_within_h = 24.0
         self.wrist_lens = wrist_lens
         # The head camera's right eye (``board_pixels()``), when it's
         # recorded: the head views then fill both eyes' images.
@@ -1250,11 +1287,15 @@ class RobotSession:
         )
 
     async def run(self) -> None:
-        """Both recordings, from arms at rest to arms lowered by hand."""
+        """Both recordings, from arms at rest to arms lowered by hand. A
+        recording already saved (see ``saved``) isn't recorded again; the
+        table is measured and the arms lifted either way."""
         await self._find_table()
         await self._lift_by_hand()
-        await self.record("A", self.plan.head_a, self.plan.wrist_a, 2)
-        await self.record("B", self.plan.head_b, self.plan.wrist_b, 1)
+        if "A" not in self.saved:
+            await self.record("A", self.plan.head_a, self.plan.wrist_a, 2)
+        if "B" not in self.saved:
+            await self.record("B", self.plan.head_b, self.plan.wrist_b, 1)
         await self.float_arms(
             "Both recordings are done. The arms float now. Lower them to the rest "
             "pose by hand, then press Turn off arms.",
@@ -1931,6 +1972,9 @@ class RobotSession:
         if self.board_size is not None:
             info["board_size_check"] = json.dumps(self.board_size)
         self.recorder.save_episode(info)
+        self.saved.add(label)
+        if self.on_saved is not None:
+            await asyncio.to_thread(self.on_saved, label)
         self.say(f"Recording {label} saved ({frames} frames per camera).")
 
 
@@ -1960,6 +2004,10 @@ async def run_safely(session: RobotSession) -> None:
             if isinstance(exc, StopRun)
             else f"The run stopped on an error: {exc}."
         )
+        if "A" in session.saved:
+            prompt += " " + continue_text(
+                session.web_prompts, session.resume_within_h, "B" in session.saved
+            )
         _logger.error("calibration stopped: %s", exc)
         try:
             await session.float_until_off(prompt)
@@ -2039,7 +2087,9 @@ async def run_robot_session(
     """Record A and B on this robot and run the procedure on them.
 
     ``cfg`` is the calibration command's config (arms, kinematics, output
-    paths, limits).
+    paths, limits). With ``cfg.resume``, the last run that stopped is
+    continued (see :mod:`.resume`): only Recording B is recorded, or, with
+    both saved, they are only checked.
     """
     from ..cli.collect_data import (
         _start_mcap_recorder,
@@ -2050,10 +2100,12 @@ async def run_robot_session(
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
+    from ..robot.identity import hub_serial
     from ..settings import resolve_gripper, resolve_robot_model
     from ..synthetic.motion import ArmKinematics
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
+    from . import resume
 
     plan = plan or RobotPlan()
     # Production mode: Collect data's own cameras, resolution, rate and codec.
@@ -2062,6 +2114,26 @@ async def run_robot_session(
     collect.mcap_frames = ""
     collect.operator = "calibration"
     collect.episode_metadata = "calibration_recording=true"
+    root = resume.recordings_root(cfg.packages)
+    web = bool(getattr(cfg, "web_prompts", False))
+    hours = float(getattr(cfg, "resume_within_h", resume.RESUME_WITHIN_H))
+    ident = resume.identity(collect, board, hub_serial() or "")
+    work: Path | None = None
+    if getattr(cfg, "resume", False):
+        work = resume_folder(root, ident, hours, web)
+        if "B" in resume.saved(work):
+            say("Both recordings of the last run are saved. Checking them.")
+            return solve_recordings(cfg, board, work, say=say, collect=collect)
+        resume.drop_partials(work)
+        say(
+            f"Continuing the last run. {resume.describe(work)} This run records "
+            "only Recording B."
+        )
+    elif resume.resumable(root, hours) is not None:
+        say(
+            "Starting over. The last run's recordings are deleted when this run "
+            "saves its Recording A."
+        )
     collect.robot_config.apply_detected_stereo(stereo_serials())
     codec = collect.mcap_video_codec
     say(f"Image mode: {collect.dataset_resolution} at {collect.fps} fps, {codec}.")
@@ -2127,22 +2199,32 @@ async def run_robot_session(
     robot = Axol(
         config=cfg.axol, left_channel=cfg.left_channel, right_channel=cfg.right_channel
     )
-    work = (
-        Path(cfg.packages).expanduser() / "recordings" / time.strftime("%Y%m%dT%H%M%S")
-    )
-    work.mkdir(parents=True, exist_ok=True)
-    recorder = _start_mcap_recorder(
-        collect,
-        SimpleNamespace(axol=robot),
-        SimpleNamespace(jelly=None),
-        relay,
-        expected,
-        work,
-        250,
-        # The relay runs the policy ring beside the dataset branch, which
-        # leaves the background cores almost no time for the recorder.
-        share_ik_core=True,
-    )
+    if work is None:
+        work = root / time.strftime("%Y%m%dT%H%M%S")
+        work.mkdir(parents=True, exist_ok=True)
+        resume.start(work, ident, software_version=_software_version())
+    session_folder = work
+
+    def on_saved(label: str) -> None:
+        note_saved(root, session_folder, label)
+
+    try:
+        recorder = _start_mcap_recorder(
+            collect,
+            SimpleNamespace(axol=robot),
+            SimpleNamespace(jelly=None),
+            relay,
+            expected,
+            work,
+            250,
+            # The relay runs the policy ring beside the dataset branch, which
+            # leaves the background cores almost no time for the recorder.
+            share_ik_core=True,
+        )
+    except BaseException:
+        relay.shutdown()
+        resume.discard_if_unsaved(work)
+        raise
     solver = KinematicsSolver(cfg.kinematics)
     head = _Camera(
         relay.raw_cameras[head_src], _lens(scene.cameras[head_src].intrinsics), board
@@ -2197,9 +2279,12 @@ async def run_robot_session(
                 wrist=wrist,
                 head_right=head_right,
                 head_stereo=scene.stereo,
-                web_prompts=bool(getattr(cfg, "web_prompts", False)),
+                web_prompts=web,
                 limits=getattr(cfg, "checks", None),
+                saved=set(resume.saved(work)),
+                on_saved=on_saved,
             )
+            session.resume_within_h = hours
             # The panel's Stop is a SIGINT. asyncio's handler cancels the run;
             # note it first, so an error raised on the way out (the camera
             # and recorder processes get it too) still counts as a Stop.
@@ -2216,11 +2301,70 @@ async def run_robot_session(
             finally:
                 signal.signal(signal.SIGINT, previous)
     finally:
-        recorder.close()
-        relay.shutdown()
-        restore_cores()
+        try:
+            recorder.close()
+            relay.shutdown()
+            restore_cores()
+        finally:
+            # A run that saved nothing leaves nothing behind.
+            resume.discard_if_unsaved(work)
     say(f"Both recordings are saved in {work}.")
     return solve_recordings(cfg, board, work, say=say, tree=tree, collect=collect)
+
+
+def _software_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("almond-axol")
+    except PackageNotFoundError:
+        return ""
+
+
+def note_saved(root: Path, folder: Path, label: str) -> None:
+    """Note in the run's session file that recording ``label`` is saved.
+    Once Recording A is, every other run folder under ``root`` is deleted:
+    only the newest run can be continued."""
+    from . import resume
+
+    # The recorder numbers episodes on from the files there: the newest is
+    # the one just saved.
+    files = sorted(folder.glob("episode_*.mcap"))
+    if files:
+        resume.mark_saved(folder, label, files[-1].name)
+    if label == "A":
+        resume.prune(root, keep=folder)
+
+
+def resume_folder(root: Path, ident: dict[str, Any], hours: float, web: bool) -> Path:
+    """The last run's folder, to continue it on this robot as it is now.
+
+    Raises:
+        CannotResume: There is no run to continue, or the robot, its
+            cameras, the image mode, the arms' zeroing or the board changed
+            since its Recording A, or that recording is too old.
+    """
+    from . import resume
+
+    start_over = (
+        "turn off Continue the last run" if web else "run it without `--resume`"
+    )
+    folder = resume.newest(root)
+    if folder is None:
+        raise CannotResume(
+            "There is no stopped run to continue: no saved Recording A was "
+            f"found in {root}. Start over: {start_over}.",
+            "There is no stopped run to continue.",
+        )
+    reasons = resume.problems(resume.load(folder) or {}, ident, max_age_h=hours)
+    if reasons:
+        raise CannotResume(
+            "Can't continue the last run. "
+            + " ".join(reasons)
+            + f" Start over: {start_over}.",
+            "The last run can't be continued.",
+        )
+    return folder
 
 
 def solve_recordings(
@@ -2237,15 +2381,23 @@ def solve_recordings(
 
     ``folder`` is where a run recorded (``episode_*.mcap``) or an evidence
     package (``recording_A.mcap`` and ``recording_B.mcap``, which stay in it).
+    A run's folder whose recordings went into the package is deleted.
     """
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot.identity import hub_serial
     from ..settings import resolve_gripper, resolve_robot_model
+    from . import resume
     from .procedure import run
 
     folder = Path(folder).expanduser()
-    paths = sorted(folder.glob("episode_*.mcap"))
+    # A run's session file says which file is which recording.
+    named = resume.saved(folder)
+    paths = (
+        [named["A"], named["B"]]
+        if "A" in named and "B" in named
+        else sorted(folder.glob("episode_*.mcap"))
+    )
     stored = [folder / "recording_A.mcap", folder / "recording_B.mcap"]
     keep = len(paths) < 2 and all(p.is_file() for p in stored)
     if keep:
@@ -2262,7 +2414,7 @@ def solve_recordings(
     collect = collect or collect_config()
     codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}
-    return run(
+    result = run(
         paths[-2],
         paths[-1],
         board=board,
@@ -2279,3 +2431,7 @@ def solve_recordings(
         progress=say,
         keep_recordings=keep,
     )
+    if not keep and resume.load(folder) is not None:
+        # The recordings are in the evidence package now.
+        resume.discard(folder)
+    return result

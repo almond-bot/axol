@@ -2,8 +2,13 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { CommandSpec, SchemaField } from "@/lib/supervisor"
+import { fetchFieldSuggestions, type CommandSpec, type SchemaField } from "@/lib/supervisor"
 import { ActionDialog, type ActionMode, type BusOption } from "./diagnostic-actions"
+
+vi.mock("@/lib/supervisor", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/supervisor")>()),
+  fetchFieldSuggestions: vi.fn(),
+}))
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 function field(over: Partial<SchemaField> & Pick<SchemaField, "key" | "type">): SchemaField {
@@ -122,6 +127,50 @@ describe("ActionDialog", () => {
     choose(container.querySelector("#cfg-bus") as HTMLSelectElement, "iface:can0")
     act(() => button("Guided").click())
     expect((container.querySelector("#cfg-bus") as HTMLSelectElement).value).toBe("")
+  })
+
+  describe("a field shown only with a host suggestion", () => {
+    // Calibrate cameras' Continue the last run: there only when a stopped
+    // run can be continued.
+    const RESUME_SPEC: CommandSpec = {
+      ...SPEC,
+      id: "calibration.cameras",
+      schema: [
+        field({
+          key: "resume",
+          type: "boolean",
+          default: false,
+          label: "Continue the last run",
+          help: "Keep the saved recordings.",
+          hideWithoutSuggestions: true,
+        }),
+        field({ key: "board.id", type: "text", default: "" }),
+      ],
+      suggestedFields: ["resume"],
+    }
+
+    async function renderWith(rows: { value: string; label: string | null }[]) {
+      vi.mocked(fetchFieldSuggestions).mockResolvedValue({ suggestions: rows, error: null })
+      render({ spec: RESUME_SPEC })
+      await act(async () => {})
+    }
+
+    it("is hidden, and not sent, when there is nothing to continue", async () => {
+      await renderWith([])
+      expect(container.textContent).not.toContain("Continue the last run")
+      act(() => button(" Run").click())
+      expect(onLaunch.mock.calls[0][0]).not.toHaveProperty("resume")
+    })
+
+    it("shows with the suggestion's note and sends its value", async () => {
+      await renderWith([{ value: "true", label: "Saved: Recording A, Dec 19 at 14:02." }])
+      expect(fetchFieldSuggestions).toHaveBeenCalledWith("calibration.cameras", "resume")
+      expect(container.textContent).toContain("Continue the last run")
+      const toggle = container.querySelector('[role="switch"]') as HTMLButtonElement
+      act(() => toggle.click())
+      act(() => button(" Run").click())
+      expect(onLaunch.mock.calls[0][0]).toMatchObject({ resume: true })
+    })
   })
 
   it("an optional select starts on a blank entry, so picking the first option counts", () => {
