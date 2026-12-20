@@ -75,6 +75,10 @@ _FRAMES = {
     "right_wrist": "right_wrist_camera_optical",
 }
 _MOUNTS = {"head": "root", "left_wrist": "left_w2", "right_wrist": "right_w2"}
+# The head camera's views of the board held in a gripper: the phase, and the
+# link that holds it.
+HELD = {"held_left": "left_gripper", "held_right": "right_gripper"}
+_HELD_PLACEMENT = {"held_left": 1000, "held_right": 2000}
 _LABELS = {
     "head": "Head camera",
     "left_wrist": "Left wrist camera",
@@ -282,6 +286,7 @@ def fit(
     tree: Any,
     arm_joints: Mapping[str, Sequence[str]] | None = None,
     stance: np.ndarray | None = None,
+    held: Sequence[Frame] = (),
 ) -> tuple[dict[str, np.ndarray], Any]:
     """Each camera's pose in its mount from one recording's views of the
     board lying still: on the table, and on the wall when the recording has
@@ -290,8 +295,14 @@ def fit(
     With ``arm_joints``, the joint offsets of each arm with a wrist camera are
     fitted too (``solution.joint_offsets``). ``stance`` is up in root as the
     robot stood (``stance.py``); None takes the robot as standing straight.
+
+    ``held`` are the head camera's views of the board clamped in a gripper
+    (phase ``held_left`` or ``held_right``, the arm's readings in ``joints``;
+    one placement per grip, numbered per arm). With them the head camera is held at its CAD
+    pose, and they measure each arm's turn on the shoulder bar against it.
     """
     specs = specs_for(recording, tree)
+    held = [f for f in held if f.phase in HELD]
     head_up = "head" in specs and head_imu_usable(recording, tree)
     joints = None
     if arm_joints:
@@ -309,16 +320,27 @@ def fit(
         )
         names = offset_joints(arm_joints, sides, mounted=leveled)
         pair = tuple(arm_joints[s][_SHOULDER_1] for s in sides)
+        at_cad = bool(held) and "head" in specs
         if leveled:
             joints = JointFit(
-                tree, names, mounts=pair, level=True, axes=names, stance=stance
+                tree,
+                names,
+                mounts=pair,
+                level=True,
+                axes=names,
+                stance=stance,
+                head_at_cad=at_cad,
             )
         elif names and len(pair) == 2 and all(n in names for n in pair):
             joints = JointFit(
-                tree, names, shared=pair, shared_sign=_shoulder_1_sign(tree, pair)
+                tree,
+                names,
+                shared=pair,
+                shared_sign=_shoulder_1_sign(tree, pair),
+                head_at_cad=at_cad,
             )
         else:
-            joints = JointFit(tree, names) if names else None
+            joints = JointFit(tree, names, head_at_cad=at_cad) if names else None
     views: list[View] = []
     for camera, key in _SPEC_OF.items():
         if key not in specs:
@@ -347,6 +369,21 @@ def fit(
                     frame.detection,
                     joints=frame.joints,
                     up=frame.up,
+                )
+            )
+    if joints is not None and "head" in specs:
+        for frame in held:
+            link = HELD[frame.phase]
+            views.append(
+                View(
+                    "head",
+                    # Apart from the table's placements and the other arm's.
+                    _HELD_PLACEMENT[frame.phase] + frame.placement,
+                    np.eye(4),
+                    frame.detection,
+                    joints=frame.joints,
+                    held=link,
+                    held_pose=tree.fk("root", link, frame.joints),
                 )
             )
     loose = Limits(

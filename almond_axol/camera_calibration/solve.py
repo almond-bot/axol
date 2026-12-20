@@ -16,6 +16,13 @@ and one round of rejecting views that disagree with the rest. A placement is
 tied to the robot only through wrist views, so the head camera is solved from
 placements a wrist camera also saw.
 
+A placement can also be **held**: the board clamped in a gripper while the
+head camera watches the arm move it (``View.held``, the link that holds it).
+The placement is then the board's pose in that link, and each view puts it
+in ``root`` through the arm's readings. These views see the arm itself, not
+a camera on it, so they measure what the wrist views can't tell apart: how
+the whole arm sits against the head camera, and so where the fingertips are.
+
 With a :class:`JointFit`, the solve also finds a zero offset for some arm
 joints (corrected position = reading + offset). A joint that reads a fixed
 angle off moves the wrist camera differently in every pose, so without the
@@ -98,6 +105,12 @@ _HEAD_LEVEL_DEG = 0.05
 # per this many degrees. Each view's level counts far more, so a turn every
 # view agrees on is found.
 _IMU_PRIOR_DEG = 1.0
+# With JointFit.head_at_cad, the pull of each fixed camera toward its CAD
+# pose: one pixel per this many degrees and millimetres. Strong: the head
+# camera's place is then taken as known, and held boards measure the arms
+# against it.
+_HEAD_CAD_DEG = 0.05
+_HEAD_CAD_MM = 0.5
 # Mount poses kept per set of joint offsets tried (the solver's Jacobian tries
 # one offset at a time, so this covers a whole step).
 _MOUNT_CACHE = 64
@@ -132,6 +145,12 @@ class View:
     # Up (unit, from gravity) in the camera's optical frame, from its IMU
     # while the view held still; None when it wasn't measured.
     up: np.ndarray | None = None
+    # The link holding the board (a held placement: see the module docs),
+    # with ``joints`` the readings that place it; None for a board lying
+    # still in root.
+    held: str | None = None
+    # ``held``'s pose in root from the readings (4x4).
+    held_pose: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +180,10 @@ class JointFit:
     stance: np.ndarray | None = None
     # Joints whose axis tilt is fitted (2 numbers each).
     axes: tuple[str, ...] = ()
+    # Hold each fixed camera (the head) at its CAD pose, by _HEAD_CAD_DEG and
+    # _HEAD_CAD_MM, instead of leveling it on its IMU. Its CAD pose is then
+    # the level, and each wrist IMU's turn in its camera is fitted.
+    head_at_cad: bool = False
 
 
 @dataclass
@@ -339,6 +362,8 @@ class _State:
     tilts: dict[str, np.ndarray] = field(default_factory=dict)
     # Each wrist IMU's turn in its camera, by camera key.
     imus: dict[str, np.ndarray] = field(default_factory=dict)
+    # Each view's holding link in root (held views), else None.
+    holders: list[np.ndarray | None] = field(default_factory=list)
 
 
 class _Problem:
@@ -403,14 +428,26 @@ class _Problem:
             and specs[v.camera].moves
             and any(n in v.joints for n in fitted)
         ]
+        # The held views, whose board rides on the arm's readings.
+        self.holding = [
+            i
+            for i, v in enumerate(views)
+            if v.held is not None and v.joints is not None
+        ]
+        head_at_cad = joints is not None and joints.head_at_cad
         self.level = [
             i
             for i, v in enumerate(views)
-            if joints is not None and joints.level and v.up is not None
+            if joints is not None
+            and joints.level
+            and v.up is not None
+            and not (head_at_cad and not specs[v.camera].moves)
         ]
-        # The head camera's IMU holds root's z; each wrist IMU's turn in its
-        # camera is then fitted (see _IMU_PRIOR_DEG).
-        anchored = any(not specs[views[i].camera].moves for i in self.level)
+        # The head camera's IMU (or its CAD pose) holds root's z; each wrist
+        # IMU's turn in its camera is then fitted (see _IMU_PRIOR_DEG).
+        anchored = head_at_cad or any(
+            not specs[views[i].camera].moves for i in self.level
+        )
         wrists = {views[i].camera for i in self.level if specs[views[i].camera].moves}
         self.imu_keys = tuple(sorted(wrists)) if anchored else ()
         imus = imus or {}
@@ -423,7 +460,7 @@ class _Problem:
             if stance is None
             else np.asarray(stance, np.float64) / np.linalg.norm(stance)
         )
-        self._mounts: dict[bytes, list[np.ndarray]] = {}
+        self._mounts: dict[bytes, tuple[list[np.ndarray], list[np.ndarray | None]]] = {}
 
     def n_params(self) -> int:
         return (
@@ -439,10 +476,10 @@ class _Problem:
         offsets: np.ndarray,
         turns: Mapping[str, np.ndarray],
         tilts: Mapping[str, np.ndarray] | None = None,
-    ) -> list[np.ndarray]:
-        """Each view's mount pose with ``offsets`` added to its readings, the
-        arms turned by ``turns`` on the shoulder bar and the axes tilted by
-        ``tilts``."""
+    ) -> tuple[list[np.ndarray], list[np.ndarray | None]]:
+        """Each view's mount pose, and each held view's holding link, with
+        ``offsets`` added to its readings, the arms turned by ``turns`` on the
+        shoulder bar and the axes tilted by ``tilts``."""
         tilts = tilts or {}
         key = (
             offsets.tobytes()
@@ -453,6 +490,7 @@ class _Problem:
         if cached is not None:
             return cached
         out = [v.mount_pose for v in self.views]
+        holders: list[np.ndarray | None] = [v.held_pose for v in self.views]
         turned = any(not np.array_equal(t, np.eye(3)) for t in turns.values())
         tilted = any(np.any(t != 0.0) for t in tilts.values())
         axes = {
@@ -474,10 +512,17 @@ class _Problem:
                     turns,
                     axes,
                 )
+            for i in self.holding:
+                view = self.views[i]
+                assert view.joints is not None and view.held is not None
+                q = {n: v + add.get(n, 0.0) for n, v in view.joints.items()}
+                holders[i] = fk_turned(
+                    self.joints.tree, "root", view.held, q, turns, axes
+                )
         if len(self._mounts) >= _MOUNT_CACHE:
             self._mounts.clear()
-        self._mounts[key] = out
-        return out
+        self._mounts[key] = (out, holders)
+        return out, holders
 
     def unpack(self, x: np.ndarray) -> _State:
         def pose(base: np.ndarray, block: np.ndarray) -> np.ndarray:
@@ -512,20 +557,26 @@ class _Problem:
             key: self.imu0[key] @ _exp(x[last + 3 * k : last + 3 * k + 3])
             for k, key in enumerate(self.imu_keys)
         }
+        mounts, holders = self._mount_poses(offsets, turns, tilts)
         return _State(
             cams,
             places,
             dict(zip(self.joint_keys, offsets.tolist(), strict=True)),
-            self._mount_poses(offsets, turns, tilts),
+            mounts,
             turns,
             tilts,
             imus,
+            holders,
         )
 
     def view_residuals(self, state: _State, i: int) -> np.ndarray:
         view = self.views[i]
         root_cam = state.mounts[i] @ state.cams[view.camera]
-        cam_board = np.linalg.inv(root_cam) @ state.places[view.placement]
+        place = state.places[view.placement]
+        holder = state.holders[i] if state.holders else None
+        if holder is not None:
+            place = holder @ place
+        cam_board = np.linalg.inv(root_cam) @ place
         pts = self.points[i] @ cam_board[:3, :3].T + cam_board[:3, 3]
         projected = self.specs[view.camera].lens.project(pts)
         return (projected - view.detection.pixels).reshape(-1)
@@ -551,8 +602,27 @@ class _Problem:
         if self.robust_views:
             views = [_huber(r) for r in views]
         return np.concatenate(
-            views + [prior, *turned, *tilted, *imus, self.level_residuals(state)]
+            views
+            + [prior, *turned, *tilted, *imus, self.level_residuals(state)]
+            + self.cad_residuals(state)
         )
+
+    def cad_residuals(self, state: _State) -> list[np.ndarray]:
+        """With ``JointFit.head_at_cad``, each fixed camera off its CAD pose
+        (degrees and millimetres, scaled to pixels)."""
+        if self.joints is None or not self.joints.head_at_cad:
+            return []
+        out = []
+        for key in self.cam_keys:
+            spec = self.specs[key]
+            if spec.moves:
+                continue
+            pose = state.cams[key]
+            turn = np.degrees(_log(spec.cad[:3, :3].T @ pose[:3, :3]))
+            move = (pose[:3, 3] - spec.cad[:3, 3]) * 1000.0
+            out.append(turn * (_HUBER_PX / _HEAD_CAD_DEG))
+            out.append(move * (_HUBER_PX / _HEAD_CAD_MM))
+        return out
 
     def level_residuals(self, state: _State) -> np.ndarray:
         """Each leveled view's up, in ``root``, off the stance's up (x and y,
@@ -602,8 +672,9 @@ def _initial(
     """Views with a board pose, each placement's first estimate, and each
     view's board pose in the camera (by ``id``).
 
-    A placement is estimated from its wrist views (CAD mounts); views of a
-    placement no wrist camera saw are dropped.
+    A placement is estimated from its wrist views (CAD mounts), and a held
+    one from the fixed camera's views of it (CAD mount, in the holding link);
+    views of a placement neither gave are dropped.
     """
     estimates: dict[int, list[np.ndarray]] = {}
     posed: list[View] = []
@@ -619,7 +690,14 @@ def _initial(
             continue
         posed.append(view)
         board_in_camera[id(view)] = pose
-        if spec.moves:
+        if view.held_pose is not None:
+            estimates.setdefault(view.placement, []).append(
+                np.linalg.inv(view.held_pose)
+                @ view.mount_pose
+                @ cameras[view.camera]
+                @ pose
+            )
+        elif spec.moves:
             estimates.setdefault(view.placement, []).append(
                 view.mount_pose @ cameras[view.camera] @ pose
             )
@@ -699,7 +777,7 @@ def solve(
         seen = [
             placements[v.placement] @ np.linalg.inv(board_in_camera[id(v)])
             for v in used
-            if v.camera == key and not spec.moves
+            if v.camera == key and not spec.moves and v.held is None
         ]
         if seen:
             cameras[key] = _average_pose(seen)
@@ -722,23 +800,28 @@ def solve(
             rms.append(float(np.sqrt(np.mean(np.sum(r * r, axis=1)))))
         for view, value in zip(used, rms, strict=True):
             view_rms[id(view)] = value
+
         # Each camera's views against its own: the head camera's fit to a pixel
         # while an arm's play leaves a wrist camera's at ten, and one cutoff
-        # for all would throw the wrist views out.
+        # for all would throw the wrist views out. A held board rides on an
+        # arm too, so the head camera's views of one are a group of their own.
+        def group(view: View) -> tuple[str, bool]:
+            return view.camera, view.held is not None
+
         cutoff = {
             key: max(
                 _OUTLIER_FACTOR
                 * float(
                     np.median(
-                        [r for v, r in zip(used, rms, strict=True) if v.camera == key]
+                        [r for v, r in zip(used, rms, strict=True) if group(v) == key]
                     )
                 ),
                 _OUTLIER_FLOOR_PX,
             )
-            for key in {v.camera for v in used}
+            for key in {group(v) for v in used}
         }
         bad = [
-            v for v, value in zip(used, rms, strict=True) if value > cutoff[v.camera]
+            v for v, value in zip(used, rms, strict=True) if value > cutoff[group(v)]
         ]
         if not bad or _round == 1:
             break
@@ -823,6 +906,8 @@ def reprojection(
     if result is None or result.transform is None or place is None:
         return None
     root_cam = view.mount_pose @ result.transform
+    if view.held_pose is not None:
+        place = view.held_pose @ place
     cam_board = np.linalg.inv(root_cam) @ place
     pts = board.points[view.detection.ids] @ cam_board[:3, :3].T + cam_board[:3, 3]
     return spec.lens.project(pts)
