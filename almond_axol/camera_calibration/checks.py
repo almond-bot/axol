@@ -77,8 +77,8 @@ class ProcedureLimits:
     # Refitting a run's A from random subsets of its wrist views moved the
     # wrist cameras' mounts at most 3.6 mm and the joint offsets at most 0.9
     # degrees from the full fit with 14 views; with 10, up to 9.5 mm. The
-    # session aims above these (RobotPlan's margins) and adds views or a board
-    # placement while a camera is under them, so a run doesn't end short.
+    # session aims above these (RobotPlan's margins), and a camera still under
+    # them is guided by hand, so a run doesn't end short.
     distinct_a: int = 14
     distinct_b: int = 10
     simultaneous_a: int = 10
