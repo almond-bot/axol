@@ -796,14 +796,10 @@ class ArmConfig:
     # Folder with this arm's Joint Tracker models. Unset turns Joint Tracker off.
     joint_tracker_model_dir: str | None = None
     # Rate [Hz] that Joint Tracker assumes between commands, so its time step is
-    # 1 / joint_tracker_hz seconds. It is also the most often Joint Tracker solves
-    # and sends a command, whatever rate commands come in at. Each solve costs
-    # CPU time (about 6 ms per arm on an Orin NX), so a higher rate takes more.
-    joint_tracker_hz: float = 30.0
-    # Commands Joint Tracker solves and sends together. `1` solves one command at a
-    # time. A larger batch solves less often, but waits for each batch to fill. Set
-    # it at startup. It cannot be larger than the model allows.
-    joint_tracker_batch_size: int = 1
+    # 1 / joint_tracker_hz seconds. It is also how often Joint Tracker solves and
+    # sends a command, whatever rate commands come in at. Each solve takes about
+    # 2 ms of CPU per arm, so a lower rate uses less CPU.
+    joint_tracker_hz: float = 120.0
 
     def __post_init__(self) -> None:
         if (
@@ -818,16 +814,6 @@ class ArmConfig:
             raise ValueError(
                 "joint_tracker_hz must be a finite number above zero, got "
                 f"{self.joint_tracker_hz:g}. This sets the control rate in Hz."
-            )
-        if (
-            isinstance(self.joint_tracker_batch_size, bool)
-            or not isinstance(self.joint_tracker_batch_size, int)
-            or self.joint_tracker_batch_size < 1
-        ):
-            raise ValueError(
-                "joint_tracker_batch_size must be a whole number of 1 or more, got "
-                f"{self.joint_tracker_batch_size!r}. Use 1 to send one command at a "
-                "time."
             )
 
     def mirror_to_right(self) -> "ArmConfig":

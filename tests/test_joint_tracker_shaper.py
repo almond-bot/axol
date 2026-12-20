@@ -23,20 +23,13 @@ from almond_axol.robot.joint_tracker import JointTrackerShaper
 
 MODEL_DIR = "/models/left"
 SAMPLE_TIME_S = 1.0 / 30.0
-# Far longer than any test waits. A worker paced by it could not send five times in
-# time, so the tests that use it show that the worker is not paced.
-LONG_SAMPLE_TIME_S = 5.0
+# Tick interval of the grid tests [s]. The timing checks allow a fraction of it for
+# scheduler jitter, so it is longer than the other tests use.
+GRID_SAMPLE_TIME_S = 0.1
 # The fake stream adds this to every arm joint, so a test can see the compensation.
 COMPENSATION_RAD = 0.1
 TIMEOUT_S = 5.0
 LOG_NAME = "almond_axol.robot.joint_tracker"
-# Sample time of the batch tests. The timing checks use slots of this length.
-BATCH_SAMPLE_TIME_S = 0.02
-# How far a sent point may land before or after its slot in a batch [s].
-EARLY_SLACK_S = 0.005
-LATE_SLACK_S = 0.1
-# Impulse horizon of the fake model [samples]. At scale 1.0 a window is this long.
-FAKE_HORIZON_SAMPLES = 8
 
 
 def _record(**fields: object) -> SimpleNamespace:
@@ -65,48 +58,38 @@ def raise_once(error: Exception) -> Callable[[], None]:
 class FakeStream:
     """Stands in for reforge-core's appendable stream.
 
-    References queue in arrival order, as in the native stream. `prefill` solves
-    the oldest unread references into one window. The window holds as many points
-    as the scale the shaper passed allows. A short window repeats its last
-    reference, as the native hold does. Each window point adds COMPENSATION_RAD to
-    the arm joints. A solve that raises leaves its references unread. Every
-    appended reference is kept in `rows`, and each window's length in `window_rows`.
+    References queue in arrival order, as in the native stream. Each solve turns the
+    oldest unread reference into one compensated point, which adds COMPENSATION_RAD
+    to the arm joints. A solve that raises leaves its reference unread. Every
+    appended reference is kept in `rows`.
     """
 
     def __init__(self, tracker: FakeTracker) -> None:
         """Start an empty stream owned by `tracker`."""
         self._tracker = tracker
         self.rows: list[np.ndarray] = []
-        self.window_rows: list[int] = []
         self.closed = False
         self._unread: list[np.ndarray] = []
         self._ready: SimpleNamespace | None = None
 
     def append_reference(self, command: np.ndarray) -> None:
-        """Queue each row of `command`, shape `(7,)` or `(N, 7)`, behind the unread."""
-        references = np.atleast_2d(np.array(command, dtype=float))
-        self._unread.extend(references)
-        self.rows.extend(references)
+        """Queue one arm reference, shape `(7,)`, behind the unread ones."""
+        reference = np.array(command, dtype=float)
+        self._unread.append(reference)
+        self.rows.append(reference)
 
     def prefill(self, count: int) -> int:
-        """Solve the oldest unread references and queue their window."""
+        """Solve the oldest unread reference and queue its compensated point."""
         self._tracker.on_solve()  # runs in the solve thread, as the native solve does
         if not self._unread:
             return 0
-        scale = self._tracker.config.optimizer_options.n_apply_scale
-        n_apply = max(1, int(FAKE_HORIZON_SAMPLES * scale))
-        taken = min(n_apply, len(self._unread))
-        references = [self._unread.pop(0) for _ in range(taken)]
-        references += [references[-1]] * (n_apply - taken)
-        self.window_rows.append(n_apply)
-        self._ready = SimpleNamespace(
-            positions=np.stack(references) + COMPENSATION_RAD,
-            metadata={"n_apply": n_apply},
-        )
+        reference = self._unread.pop(0)
+        point = np.stack([reference]) + COMPENSATION_RAD
+        self._ready = SimpleNamespace(positions=point)
         return 1
 
     def pop_nowait(self) -> SimpleNamespace | None:
-        """Return the queued window, or None when none is queued."""
+        """Return the queued point, or None when none is queued."""
         ready, self._ready = self._ready, None
         return ready
 
@@ -183,15 +166,10 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         await self.outbox.put(target)
 
     def make_shaper(
-        self,
-        sample_time_s: float = SAMPLE_TIME_S,
-        model_dir: str = MODEL_DIR,
-        batch_size: int = 1,
+        self, sample_time_s: float = SAMPLE_TIME_S, model_dir: str = MODEL_DIR
     ) -> JointTrackerShaper:
         """Build a left-arm shaper that sends through `send`, closed at teardown."""
-        shaper = JointTrackerShaper(
-            model_dir, sample_time_s, self.send, label="left", batch_size=batch_size
-        )
+        shaper = JointTrackerShaper(model_dir, sample_time_s, self.send, label="left")
         self.addAsyncCleanup(shaper.aclose)
         return shaper
 
@@ -200,7 +178,7 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         return await asyncio.wait_for(self.outbox.get(), TIMEOUT_S)
 
     def test_reforge_core_gets_the_arm_joints_model_and_sample_period(self) -> None:
-        """Passes the arm joints, model folder and sample period to reforge-core."""
+        """Passes joints, model folder, sample period and basis to reforge-core."""
         self.make_shaper()
         config = self.tracker.config
         self.assertEqual(config.num_joints, 7)
@@ -209,6 +187,7 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config.sample_time_s, SAMPLE_TIME_S)
         # Joint Tracker applies one sample per solve for scales below about 4e-4.
         self.assertLess(config.optimizer_options.n_apply_scale, 4e-4)
+        self.assertEqual(config.optimizer_options.basis_mode, "b_spline")
 
     def test_a_home_relative_model_dir_is_expanded(self) -> None:
         """Expands a leading ~ in the model folder before reforge-core loads it."""
@@ -268,7 +247,7 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
             shaper.submit(target)  # no await in between, so the worker cannot run
         out = await self.next_output()
         np.testing.assert_allclose(out[:7], targets[-1][:7] + COMPENSATION_RAD)
-        # Later cycles repeat the newest target, so no older one is ever solved.
+        # Later intervals repeat the newest target, so no older one is ever solved.
         rows = self.tracker.streams[0].rows
         self.assertTrue(rows)
         for row in rows:
@@ -297,89 +276,74 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(solve_threads)
         self.assertNotIn(threading.get_ident(), solve_threads)
 
-    async def test_with_no_new_target_the_worker_waits(self) -> None:
-        """Solves each new target once, sends nothing between submits."""
-        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
-        first = np.full(8, 0.5)
-        shaper.submit(first)
-        out = await self.next_output()
-        np.testing.assert_allclose(out[:7], first[:7] + COMPENSATION_RAD)
-        await asyncio.sleep(0.1)
-        self.assertTrue(self.outbox.empty())
-        rows = self.tracker.streams[0].rows
-        self.assertEqual(len(rows), 1)
-        second = np.full(8, 0.6)
-        shaper.submit(second)
-        out = await self.next_output()
-        np.testing.assert_allclose(out[:7], second[:7] + COMPENSATION_RAD)
-        self.assertEqual(len(rows), 2)
-        # After reset, the worker waits for a submit, so nothing more is sent.
-        shaper.reset()
-        await asyncio.sleep(0.05)
-        self.assertTrue(self.outbox.empty())
-
-    async def test_solves_at_most_once_per_sample_period_on_the_newest(
+    async def test_only_the_newest_point_that_arrives_in_one_interval_is_solved(
         self,
     ) -> None:
-        """Paces solves to the sample period and skips to the newest target."""
-        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
+        """Solves only the newest point that arrives in one interval, at its tick."""
+        shaper = self.make_shaper(GRID_SAMPLE_TIME_S)
         loop = asyncio.get_running_loop()
         sent_at_s: list[float] = []
         self.send_hook = lambda: sent_at_s.append(loop.time())
-        stop = asyncio.Event()
-        submitted: list[float] = []
+        shaper.submit(np.full(8, 1.0))
+        await self.next_output()  # interval 0: the first point is solved at once
+        for value in (2.0, 3.0, 4.0):  # all arrive in interval 1, before its tick
+            shaper.submit(np.full(8, value))
+        self.assertEqual(len(self.tracker.streams[0].rows), 1)  # none solved yet
+        out = await self.next_output()
+        np.testing.assert_allclose(out[:7], 4.0 + COMPENSATION_RAD)
+        # The newest point went out at the tick, not on arrival, so it came about
+        # one interval after the first one.
+        self.assertGreaterEqual(sent_at_s[1] - sent_at_s[0], GRID_SAMPLE_TIME_S / 2)
+        # Only the newest was solved: no row after the first holds 2.0 or 3.0.
+        for row in self.tracker.streams[0].rows[1:]:
+            np.testing.assert_array_equal(row, np.full(7, 4.0))
 
-        async def feed() -> None:
-            """Submit a new target every millisecond, far above the solve rate."""
-            value = 0.0
-            while not stop.is_set():
-                value += 0.001
-                submitted.append(value)
-                shaper.submit(np.full(8, value))
-                await asyncio.sleep(0.001)
+    async def test_the_held_point_is_solved_again_each_interval_until_a_reset(
+        self,
+    ) -> None:
+        """Re-solves the held point once per interval until a reset."""
+        shaper = self.make_shaper(GRID_SAMPLE_TIME_S)
+        loop = asyncio.get_running_loop()
+        sent_at_s: list[float] = []
+        self.send_hook = lambda: sent_at_s.append(loop.time())
+        target = np.full(8, 0.5)
+        shaper.submit(target)
+        for _ in range(4):  # the point, then three fillers
+            out = await self.next_output()
+        np.testing.assert_allclose(out[:7], target[:7] + COMPENSATION_RAD)
+        # The sends span four intervals, neither back to back nor every other one.
+        elapsed_s = sent_at_s[3] - sent_at_s[0]
+        self.assertGreaterEqual(elapsed_s, 3 * GRID_SAMPLE_TIME_S)
+        self.assertLess(elapsed_s, 5 * GRID_SAMPLE_TIME_S)
+        for row in self.tracker.streams[0].rows:
+            np.testing.assert_array_equal(row, target[:7])
+        # The reset ends the grid, so no filler goes out after it.
+        shaper.reset()
+        while not self.outbox.empty():
+            self.outbox.get_nowait()
+        await asyncio.sleep(3 * GRID_SAMPLE_TIME_S)
+        self.assertTrue(self.outbox.empty())
 
-        feeder = asyncio.create_task(feed())
-        outs = [await self.next_output() for _ in range(5)]
-        stop.set()
-        await feeder
-        gaps = np.diff(sent_at_s[:5])
-        self.assertTrue(all(gap >= BATCH_SAMPLE_TIME_S - EARLY_SLACK_S for gap in gaps))
-        # Far fewer solves than submits: the older targets were skipped.
-        self.assertLess(len(self.tracker.streams[0].rows), len(submitted) / 3)
-        # Each solve took the newest target at its slot, so outputs rise.
-        values = [out[0] for out in outs]
-        self.assertEqual(values, sorted(values))
-
-    async def test_other_tasks_run_between_back_to_back_cycles(self) -> None:
-        """Lets another task run between every two cycles of a busy stream."""
-        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
-        ticks = 0
-        ticks_at_send: list[int] = []
-
-        async def tick() -> None:
-            """Submit a new target on every turn of the event loop, and count them."""
-            nonlocal ticks
-            while True:
-                ticks += 1
-                shaper.submit(np.full(8, 0.5 + ticks * 1e-6))
-                await asyncio.sleep(0)
-
-        def record_send() -> None:
-            """Record the ticker's count at this send."""
-            ticks_at_send.append(ticks)
-            # A worker that never yields would starve this test, so stop it instead.
-            if len(ticks_at_send) >= 100 and ticks_at_send[-100] == ticks:
-                raise RuntimeError("the worker never yielded to the event loop")
-
-        ticker = asyncio.create_task(tick())
-        self.send_hook = record_send
-        for _ in range(10):
-            await self.next_output()
-        ticker.cancel()
-        self.send_hook = lambda: None  # the ticker is gone, so stop the guard
-        # The ticker ran between each pair of the first ten sends.
-        pairs = zip(ticks_at_send[:10], ticks_at_send[1:10])
-        self.assertTrue(all(later > earlier for earlier, later in pairs))
+    async def test_a_point_arriving_after_an_empty_tick_is_solved_on_arrival(
+        self,
+    ) -> None:
+        """Solves a point on arrival when its interval's tick found no point."""
+        shaper = self.make_shaper(GRID_SAMPLE_TIME_S)
+        loop = asyncio.get_running_loop()
+        sent_at_s: list[float] = []
+        self.send_hook = lambda: sent_at_s.append(loop.time())
+        shaper.submit(np.full(8, 1.0))
+        await self.next_output()  # interval 0: the first point is solved at once
+        # Tick 1 finds nothing waiting, so the worker waits for a point until tick 2.
+        # Submit halfway through interval 1, measured from the first send.
+        await asyncio.sleep(sent_at_s[0] + 1.5 * GRID_SAMPLE_TIME_S - loop.time())
+        self.assertEqual(len(self.tracker.streams[0].rows), 1)  # tick 1 solved nothing
+        submitted_at_s = loop.time()
+        shaper.submit(np.full(8, 2.0))
+        out = await self.next_output()
+        np.testing.assert_allclose(out[:7], 2.0 + COMPENSATION_RAD)
+        # Tick 2 is half an interval away, so the send came on arrival.
+        self.assertLess(sent_at_s[1] - submitted_at_s, GRID_SAMPLE_TIME_S / 4)
 
     async def test_worker_error_is_raised_once_then_the_worker_restarts(self) -> None:
         """Raises a solve or send error once, then restarts the worker on submit."""
@@ -522,59 +486,3 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         second = asyncio.run(submit_and_wait_for_a_send(2.0))
         np.testing.assert_allclose(first[:7], 1.0 + COMPENSATION_RAD)
         np.testing.assert_allclose(second[:7], 2.0 + COMPENSATION_RAD)
-
-    async def test_a_batch_waits_for_its_size_then_sends_a_sample_period_apart(
-        self,
-    ) -> None:
-        """Sends nothing until the batch is full, then one point per sample period."""
-        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S, batch_size=3)
-        loop = asyncio.get_running_loop()
-        sent_at_s: list[float] = []
-        self.send_hook = lambda: sent_at_s.append(loop.time())
-        # Each gripper differs from its arm joints, so a swapped column shows.
-        targets = [np.r_[np.full(7, value), -value] for value in (0.1, 0.2, 0.3)]
-        shaper.submit(targets[0])
-        shaper.submit(targets[1])
-        await asyncio.sleep(3 * BATCH_SAMPLE_TIME_S)  # the batch is not full yet
-        self.assertTrue(self.outbox.empty())
-        self.assertFalse(self.tracker.streams[0].rows)  # so nothing was solved
-        shaper.submit(targets[2])
-        submitted_at_s = loop.time()
-        outputs = [await self.next_output() for _ in targets]
-        for out, target in zip(outputs, targets):
-            np.testing.assert_allclose(out[:7], target[:7] + COMPENSATION_RAD)
-            self.assertEqual(out[7], target[7])
-        # Point i is due i sample periods after the batch starts, and the batch
-        # starts after the third submit. A point may come late, but not early.
-        for index, sent_s in enumerate(sent_at_s):
-            offset_s = sent_s - submitted_at_s
-            self.assertGreaterEqual(
-                offset_s, index * BATCH_SAMPLE_TIME_S - EARLY_SLACK_S
-            )
-            self.assertLess(offset_s, index * BATCH_SAMPLE_TIME_S + LATE_SLACK_S)
-        self.assertEqual(self.tracker.streams[0].window_rows, [3])
-
-    async def test_a_full_batch_solves_only_the_newest_targets(self) -> None:
-        """Solves only the newest batch-size targets when more pile up first."""
-        shaper = self.make_shaper(batch_size=3)
-        targets = [np.full(8, float(value)) for value in range(1, 6)]
-        for target in targets:
-            shaper.submit(target)  # no await in between, so the worker cannot run
-        outputs = [await self.next_output() for _ in range(3)]
-        for out, target in zip(outputs, targets[-3:]):
-            np.testing.assert_allclose(out[:7], target[:7] + COMPENSATION_RAD)
-        # Targets 1 and 2 were dropped before the solve, so no solve saw them.
-        np.testing.assert_array_equal(
-            self.tracker.streams[0].rows, [target[:7] for target in targets[-3:]]
-        )
-
-    async def test_reset_during_playout_drops_the_rest_of_the_batch(self) -> None:
-        """Sends nothing after a reset that lands between two points of a batch."""
-        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S, batch_size=3)
-        # The reset runs inside the first point's send, while two points are due.
-        self.send_hook = shaper.reset
-        for value in (1.0, 2.0, 3.0):
-            shaper.submit(np.full(8, value))
-        await self.next_output()  # only the first point goes out
-        await asyncio.sleep(3 * BATCH_SAMPLE_TIME_S)  # both due points would be out
-        self.assertTrue(self.outbox.empty())
