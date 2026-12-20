@@ -392,6 +392,21 @@ While an operation runs, its page shows how long it has run. Every other page sh
 
 Press **Stop** to end an operation. The badge shows **Stopping…** until the operation has shut down, then the robot returns to idle. You can disconnect Axol only when no operation is running.
 
+### Robot state log
+
+The control panel keeps a record of what Axol was doing. Use it to see how long the robot ran, sat idle or was switched off. The record is in `~/.almond/logs/states/` on the host, with one file per day named like `2026-12-17.jsonl`. Files older than 90 days are deleted.
+
+Each line marks a change of state. It gives the time, the new state (`state`), the state before it (`prev`) and how many seconds that state lasted (`prevDurationS`).
+
+| State | Meaning |
+|---|---|
+| `serve_started`, `serve_stopped` | The control panel started or stopped. A `serve_started` with no `serve_stopped` before it means the host lost power or the panel crashed. |
+| `idle` | Axol is connected, every motor answers and nothing is running. |
+| `powered_off` | Axol is connected, but no motor answers. The robot is switched off or the E-stop is pressed. |
+| `fault` | Some motors do not answer or report a fault. The line lists them. |
+| `disconnected`, `connecting`, `error` | The control panel is not connected to Axol, is connecting, or could not connect. |
+| An operation or command name | That operation or command is running, for example `teleop`, `collect-data` or `tune.factory`. `"source": "terminal"` marks a `teleop` started from a terminal. |
+
 ## Operator view
 
 During **Teleoperation**, **Collect data** and **Collect DAgger**, the panel shows the same camera feeds as the headset. You can watch the robot's view without wearing the headset. The [camera layout](#cameras) decides what streams. Sim runs and runs with **Axol arms** off show no feeds.
