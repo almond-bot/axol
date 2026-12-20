@@ -250,3 +250,108 @@ class SafetyApiTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Firmware 0.6 (older than the bundled image), idle with power off: E-Stop
+# released, software enable on, K1 unlatched.
+_OLD_OFF = decode_status(bytes([0x89, 0, 0, 0x06, 0x20, 0x67, 0, 0]))
+_OLD_ON = decode_status(bytes([0x8F, 0, 0, 0x06, 0x20, 0x67, 0x90, 0x65]))
+_NEW_IDLE = decode_status(bytes([0x81, 0, 8, 0x07, 0x20, 0x67, 0, 0]))
+_ANCIENT_OFF = decode_status(bytes([0x89, 0, 0, 0x02, 0x20, 0x67, 0, 0]))
+
+
+class SafetyLinkAutoUpdateTest(unittest.TestCase):
+    """The link installs the bundled firmware on an older board, power off only."""
+
+    def setUp(self) -> None:
+        FakeBoard.instances = []
+        # Boards open without a status; each test sets the one it needs.
+        FakeBoard.answers = False
+        self.addCleanup(setattr, FakeBoard, "answers", True)
+        self.installs: list[str] = []
+        self.install_error: Exception | None = None
+        self.link_ref: list[SafetyLink] = []
+
+        async def fake_install(channel, image):  # noqa: ANN001, ANN202
+            link = self.link_ref[0]
+            self.installs.append(channel)
+            self.during = (link._fw_updating, link.status())
+            if self.install_error is not None:
+                raise self.install_error
+            return None
+
+        patches = (
+            patch.object(link_module, "SafetyBoard", FakeBoard),
+            patch.object(
+                link_module, "resolve_safety_channel", return_value="can-test"
+            ),
+            patch("almond_axol.cli.can.setup.iface_up", return_value=True),
+            patch.object(link_module, "_install_firmware", fake_install),
+            patch.object(link_module, "_AUTO_UPDATE_OFF_S", 0.0),
+        )
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.link = SafetyLink(start=False)
+        self.link_ref.append(self.link)
+        self.addCleanup(self.link.shutdown)
+
+    def tick(self) -> None:
+        self.link._submit(self.link._tick())
+
+    def open_with(self, status) -> FakeBoard:  # noqa: ANN001
+        self.tick()  # opens the board
+        board = FakeBoard.instances[-1]
+        board.status = status
+        return board
+
+    def test_updates_an_older_board_while_power_is_off(self) -> None:
+        board = self.open_with(_OLD_OFF)
+        self.tick()
+        self.assertEqual(self.installs, ["can-test"])
+        updating, status = self.during
+        self.assertTrue(updating)
+        self.assertTrue(status["firmwareUpdating"])
+        self.assertIn("close", board.calls)  # the updater gets the bus
+        self.assertFalse(self.link.status()["firmwareUpdating"])
+        self.tick()  # reopens the board
+        self.assertEqual(len(FakeBoard.instances), 2)
+
+    def test_never_updates_while_power_is_on(self) -> None:
+        self.open_with(_OLD_ON)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.installs, [])
+
+    def test_leaves_a_current_board_alone(self) -> None:
+        self.open_with(_NEW_IDLE)
+        self.tick()
+        self.assertEqual(self.installs, [])
+
+    def test_leaves_firmware_without_the_updater_alone(self) -> None:
+        self.open_with(_ANCIENT_OFF)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.installs, [])
+
+    def test_a_failed_update_waits_before_the_next_try(self) -> None:
+        from almond_axol.robot.safety_firmware import FirmwareUpdateError
+
+        self.install_error = FirmwareUpdateError("power is on")
+        self.open_with(_OLD_OFF)
+        self.tick()
+        self.assertEqual(len(self.installs), 1)
+        FakeBoard.instances[-1].status = _OLD_OFF
+        self.tick()  # reopens
+        FakeBoard.instances[-1].status = _OLD_OFF
+        self.tick()
+        self.assertEqual(len(self.installs), 1)
+        self.assertFalse(self.link.status()["firmwareUpdating"])
+
+    def test_commands_during_an_update(self) -> None:
+        self.link._fw_updating = True
+        self.link.stop()  # power is already off: no error
+        with self.assertRaisesRegex(SafetyError, "installing new firmware"):
+            self.link.start()
+        with self.assertRaisesRegex(SafetyError, "installing new firmware"):
+            self.link.power_cycle()

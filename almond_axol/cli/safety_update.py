@@ -18,7 +18,10 @@ The safety board shares the lift's bus with the jelly_legs lift board. It
 answers on its own IDs and rejects the lift's firmware, so updating one
 board never touches the other.
 
-Without ``--firmware`` the command only reports the running firmware.
+Without ``--firmware`` the command only reports the running firmware and
+the version axol ships. ``--bundled`` installs the shipped firmware. The
+control panel also installs it by itself on an older board, while power is
+off (``axol serve``'s safety link).
 
 Needs safety board firmware 0.3 or newer, installed once over USB together
 with its A/B partition table (see the almond_safety firmware README). Older
@@ -26,6 +29,7 @@ boards do not answer and must be updated over USB.
 
 Usage:
     axol safety.update                               # show the running firmware
+    axol safety.update --bundled                     # install the firmware axol ships
     axol safety.update --firmware build/firmware.bin
     axol safety.update --firmware firmware.bin --force   # reflash the same build
 """
@@ -42,6 +46,7 @@ from ..robot.safety import resolve_safety_channel
 from ..robot.safety_firmware import (
     FirmwareUpdateError,
     SafetyFirmwareUpdater,
+    bundled_image,
     parse_image,
 )
 from .lift import interrupt_event
@@ -55,13 +60,19 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
     )
-    p.add_argument(
+    source = p.add_mutually_exclusive_group()
+    source.add_argument(
         "--firmware",
         type=Path,
         default=None,
         metavar="FIRMWARE_BIN",
         help="The safety board firmware file (firmware.bin). Omit it to only "
         "report the installed firmware version.",
+    )
+    source.add_argument(
+        "--bundled",
+        action="store_true",
+        help="Install the safety board firmware that ships with axol.",
     )
     p.add_argument(
         "--force",
@@ -79,7 +90,13 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
 
 async def _run(args: argparse.Namespace) -> None:
     image = None
-    if args.firmware is not None:
+    if args.bundled:
+        try:
+            image = bundled_image()
+        except FirmwareUpdateError as exc:
+            raise SystemExit(f"ERROR: {exc}") from None
+        print(f"image: {image.describe()}")
+    elif args.firmware is not None:
         try:
             data = args.firmware.read_bytes()
         except OSError as exc:
@@ -117,6 +134,15 @@ async def _run(args: argparse.Namespace) -> None:
                     "(update it over USB once)."
                 )
             print(info.describe())
+            try:
+                shipped = bundled_image()
+            except FirmwareUpdateError:
+                return
+            print(f"axol ships firmware {shipped.version}", end="")
+            if info.build_id == shipped.build_id:
+                print(" (installed)")
+            else:
+                print(": run `axol safety.update --bundled` to install it")
             return
 
         print(f"Updating the safety board firmware on {channel} (Ctrl-C aborts)...")

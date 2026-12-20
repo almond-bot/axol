@@ -5,8 +5,11 @@ description: "Update the safety board's firmware over CAN on a Jelly with a safe
 
 Installs new firmware on Jelly's safety board over the lift's CAN bus. You don't need a USB cable.
 
+axol ships with safety board firmware. When `axol serve` finds a safety board on older firmware, it installs the shipped version by itself, but only after power has been off for 5 seconds. It never cuts power for an update. While it runs (a few seconds), the green on-switch does nothing and the status at the top right shows **Updating firmware**.
+
 ```bash
-axol safety.update                                  # show the running firmware
+axol safety.update                                  # show the running and shipped firmware
+axol safety.update --bundled                        # install the shipped firmware
 axol safety.update --firmware build/firmware.bin    # install a build
 axol safety.update --firmware firmware.bin --force  # reinstall the same build
 ```

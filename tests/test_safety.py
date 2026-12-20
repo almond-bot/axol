@@ -187,6 +187,26 @@ class DecodeTest(unittest.TestCase):
         self.assertFalse(st.relay_fault)
         self.assertEqual(st.stop_cause, "none")
 
+    def test_stop_cause_ignores_the_precharge_phase(self) -> None:
+        # Firmware 0.6+: the precharge phase is the high nibble of byte 2.
+        st = decode_status(bytes([0x8F, 0, 0x30, 0x06, 0, 0, 0, 0]))
+        self.assertEqual(st.stop_cause, "none")
+        self.assertEqual(
+            decode_status(bytes([0, 0, 0x41, 0, 0, 0, 0, 0])).stop_cause, "can"
+        )
+
+    def test_idle_is_not_a_software_stop(self) -> None:
+        # Firmware 0.7+ waits for a start with the software enable off.
+        idle = decode_status(bytes([0x81, 0, 8, 0x07, 0, 0, 0, 0]))
+        self.assertEqual(idle.stop_cause, "idle")
+        self.assertFalse(idle.sw_enable)
+        self.assertFalse(idle.software_stopped)
+        stopped = decode_status(bytes([0x81, 0, 1, 0x07, 0, 0, 0, 0]))
+        self.assertTrue(stopped.software_stopped)
+        for code, name in ((6, "precharge"), (7, "precharge_cooldown")):
+            st = decode_status(bytes([0x81, 0, code, 0x07, 0, 0, 0, 0]))
+            self.assertEqual(st.stop_cause, name)
+
     def test_unknown_stop_cause_keeps_its_code(self) -> None:
         self.assertEqual(decode_status(bytes([0, 0, 9, 0, 0, 0, 0, 0])).stop_cause, "9")
 

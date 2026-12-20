@@ -1035,8 +1035,9 @@ COMMANDS: dict[str, CommandDef] = {
         "CAN, in a few seconds. It cuts power to Axol first, and power stays off "
         "until you restore it. If the new firmware doesn't start correctly, the "
         "board goes back to the old one. Without a file, it shows the running "
-        "firmware version. Needs safety board firmware 0.3 or later, installed "
-        "once over USB.",
+        "firmware version and the version that ships with axol. Jelly's safety "
+        "board gets the shipped version by itself while power is off. Needs "
+        "safety board firmware 0.3 or later, installed once over USB.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..cli.safety_update"),

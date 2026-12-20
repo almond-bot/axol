@@ -998,7 +998,7 @@ export interface SafetyBoardStatus {
   latched: boolean
   /** The contactor is closed: Axol has power. */
   outputOn: boolean
-  /** No software stop is in force. */
+  /** The software enable is on. Off during a software stop, and while the board waits for a start (stopCause "idle"). */
   softwareEnable: boolean
   remoteStartActive: boolean
   /** A firmware update is running: power stays off until it finishes. Absent on older hosts. */
@@ -1008,7 +1008,7 @@ export interface SafetyBoardStatus {
   supplyOk: boolean
   supplyVolts: number
   outputVolts: number
-  /** Why the software enable is off: "none" | "can" | "heartbeat" | "console" | "update". */
+  /** Why the software enable is off: "none" | "can" | "heartbeat" | "console" | "update" | "precharge" | "precharge_cooldown" | "idle". */
   stopCause: string
   firmware: string
   faults: {
@@ -1032,6 +1032,8 @@ export interface SafetyLinkStatus {
   paused: boolean
   /** A power cycle is running. Absent on older hosts. */
   powerCycling?: boolean
+  /** The host is installing new firmware on the board: power stays off. Absent on older hosts. */
+  firmwareUpdating?: boolean
   /** A safety board has answered since the server started. False on a Jelly without one. */
   detected: boolean
   /** The board answered within the last second. */

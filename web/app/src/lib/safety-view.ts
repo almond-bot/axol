@@ -63,11 +63,24 @@ const STOP_CAUSE_DETAIL: Record<string, string> = {
   heartbeat: "Power was cut because the robot computer stopped responding.",
   console: "Power was cut from the safety board's service console.",
   update: "Power was cut for a safety board firmware update.",
+  precharge: "Power was cut because Jelly's motor power did not come up, or dropped out.",
+  precharge_cooldown: "Jelly's power switch is cooling down. Wait 20 seconds, then restore power.",
 }
 
 /** The safety board's state, in operator terms. */
 export function safetyView(link: SafetyLinkStatus | null | undefined): SafetyView {
   if (!link || !link.detected) return HIDDEN
+  if (link.firmwareUpdating) {
+    return {
+      ...HIDDEN,
+      visible: true,
+      tone: "off",
+      label: "Updating firmware",
+      detail:
+        "The safety board is installing new firmware. Power stays off until the update finishes.",
+      startHint: "Wait for the update to finish.",
+    }
+  }
   const s = link.status
   if (!link.reachable || !s) {
     return {
@@ -164,7 +177,8 @@ export function safetyView(link: SafetyLinkStatus | null | undefined): SafetyVie
       notes,
     }
   }
-  if (!s.softwareEnable) {
+  // "idle": the board waits for a start with the software enable off.
+  if (!s.softwareEnable && s.stopCause !== "idle") {
     return {
       ...HIDDEN,
       visible: true,

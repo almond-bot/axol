@@ -21,9 +21,12 @@ from almond_axol.robot.lift_firmware import (
 )
 from almond_axol.robot.safety import decode_status, explain_start_failure
 from almond_axol.robot.safety_firmware import (
+    BUNDLED_VERSION,
     SAFETY,
     SafetyFirmwareUpdater,
+    bundled_image,
     parse_image,
+    version_tuple,
 )
 from almond_axol.serve.commands import COMMANDS
 from tests.safety_isolation import setUpModule, tearDownModule  # noqa: F401
@@ -103,6 +106,18 @@ class SafetyImageTest(unittest.TestCase):
             self.assertTrue(path.name.startswith("almond_safety-0.3-"))
 
 
+class BundledImageTest(unittest.TestCase):
+    def test_bundled_image_is_safety_firmware_of_the_stated_version(self) -> None:
+        image = bundled_image()
+        self.assertIs(image.spec, SAFETY)
+        self.assertEqual(image.version, BUNDLED_VERSION)
+
+    def test_version_tuple(self) -> None:
+        self.assertEqual(version_tuple("0.7"), (0, 7))
+        self.assertLess(version_tuple("0.10"), (1, 0))
+        self.assertGreater(version_tuple("0.10"), version_tuple("0.9"))
+
+
 class SafetyFirmwareUpdaterTest(unittest.IsolatedAsyncioTestCase):
     async def test_cuts_power_then_flashes_and_confirms(self) -> None:
         board = FakeSafetyBoard()
@@ -126,6 +141,31 @@ class SafetyFirmwareUpdaterTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsNotNone(info)
         self.assertEqual(board.sent_ops.count(0x01), 3)
+
+    async def test_without_cut_power_flashes_a_board_that_is_off(self) -> None:
+        board = FakeSafetyBoard()
+        board.output_on = False
+        image = parse_image(_safety_image())
+        with patch.object(lift_firmware.asyncio, "sleep", _no_sleep):
+            info = await SafetyFirmwareUpdater(board, cut_power=False).flash(  # type: ignore[arg-type]
+                image, log=lambda _m: None
+            )
+        self.assertIsNotNone(info)
+        self.assertEqual(bytes(board.image), image.data)
+        self.assertNotIn(0x01, board.sent_ops)
+
+    async def test_without_cut_power_gives_up_while_power_is_on(self) -> None:
+        board = FakeSafetyBoard()  # output on: UPDATE_BEGIN answers busy
+        with (
+            patch.object(lift_firmware.asyncio, "sleep", _no_sleep),
+            self.assertRaisesRegex(FirmwareUpdateError, "power is on"),
+        ):
+            await SafetyFirmwareUpdater(board, cut_power=False).flash(  # type: ignore[arg-type]
+                parse_image(_safety_image()), log=lambda _m: None
+            )
+        self.assertNotIn(0x01, board.sent_ops)
+        self.assertEqual(board.sent_ops.count(0x0A), 1)
+        self.assertTrue(board.output_on)
 
     async def test_refuses_a_lift_image_before_sending_anything(self) -> None:
         board = FakeSafetyBoard()
@@ -213,6 +253,15 @@ class SafetyUpdateCliTest(unittest.TestCase):
     def test_firmware_is_optional(self) -> None:
         self.assertIsNone(self._parse([]).firmware)
         self.assertEqual(self._parse(["--firmware", "fw.bin"]).firmware, Path("fw.bin"))
+
+    def test_bundled_or_a_file_not_both(self) -> None:
+        self.assertTrue(self._parse(["--bundled"]).bundled)
+        self.assertFalse(self._parse([]).bundled)
+        with (
+            patch("sys.stderr"),
+            self.assertRaises(SystemExit),
+        ):
+            self._parse(["--bundled", "--firmware", "fw.bin"])
 
     def test_registered_as_axol_helper(self) -> None:
         cmd = COMMANDS["safety.update"]

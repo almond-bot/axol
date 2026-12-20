@@ -55,11 +55,13 @@ Some Jelly builds include a safety board. On those, you can also cut power from 
 | Switch power back on | **Restore power** at the top right of any page | `axol safety.start` |
 | Restart the motors after a motor fault | **Motor fault** at the top right, then **Power-cycle motors** | `axol safety.power-cycle` |
 | See the state | The status at the top right | `axol safety.status` |
-| Update the safety board's firmware | **Diagnostics → Helpers → Update safety board firmware** | [`axol safety.update`](/cli/safety-update) |
+| Update the safety board's firmware | Automatic while power is off, or **Diagnostics → Helpers → Update safety board firmware** | [`axol safety.update`](/cli/safety-update) |
 
 - Power stays off after a stop until someone switches it back on.
 - The Jetson stays on through any stop, so the control panel keeps working.
 - The green on-switch always switches power back on, even after a software stop.
+- Power comes on when you let go of the green on-switch, not when you press it.
+- Hold the green on-switch for 5 seconds to switch power on and run the lift up and down between its ends, with a 5 second stop at each end. Clear the space around the lift first. The E-Stop, **Cut power** or any lift command stops it. The lift must be homed.
 - Nothing switches power on while the E-Stop is pressed. Release it first.
 - A motor fault clears only when the motor restarts. **Power-cycle motors** switches power off for a few seconds and back on. Support the arms first, because they drop. Stop any running operation before you power-cycle.
 - Guided zeroing (**Set zero position → Guided**) ends with a power cycle so the new wrist zeros take effect. Support both arms, then press **Power-cycle Axol**.

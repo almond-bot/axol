@@ -66,6 +66,27 @@ describe("safetyView", () => {
     expect(v.detail).toContain("stopped responding")
   })
 
+  it("shows an idle board as power off, not a software stop", () => {
+    const v = safetyView(link(board({ ...off, softwareEnable: false, stopCause: "idle" })))
+    expect(v).toMatchObject({ tone: "off", label: "Power off", canStart: true })
+  })
+
+  it("explains a precharge stop", () => {
+    const v = safetyView(link(board({ ...off, softwareEnable: false, stopCause: "precharge" })))
+    expect(v).toMatchObject({ label: "Power cut", canStart: true })
+    expect(v.detail).toContain("motor power did not come up")
+  })
+
+  it("shows the host's firmware update while the board is closed for it", () => {
+    const v = safetyView(link(null, { connected: false, reachable: false, firmwareUpdating: true }))
+    expect(v).toMatchObject({
+      visible: true,
+      label: "Updating firmware",
+      canStart: false,
+      canStop: false,
+    })
+  })
+
   it("blocks the restore while the board updates its firmware", () => {
     const v = safetyView(
       link(board({ ...off, softwareEnable: false, stopCause: "update", updateLocked: true }))

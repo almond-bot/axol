@@ -85,6 +85,9 @@ STOP_CAUSES: dict[int, str] = {
     2: "heartbeat",
     4: "console",
     5: "update",  # firmware update running, or a new image on trial
+    6: "precharge",  # the motor bus did not charge in time, or it dropped
+    7: "precharge_cooldown",  # start refused while the precharge circuit cools
+    8: "idle",  # power off, waiting for a start (firmware 0.7+)
 }
 
 # Status poll cadence once the board has answered, and while it has not (a
@@ -146,7 +149,7 @@ class SafetyStatus:
     k1_pole_b: bool  # output on with K1 not latched
     remote_start_failed: bool  # sticky: the last remote start did not latch
     heartbeat_lost: bool  # sticky: the heartbeat timeout tripped
-    stop_cause: str  # "none", "can", "heartbeat", "console", "update", or the raw code
+    stop_cause: str  # a STOP_CAUSES name, or the raw code
     firmware: tuple[int, int]  # (major, minor)
     supply_volts: float
     output_volts: float
@@ -164,8 +167,13 @@ class SafetyStatus:
 
     @property
     def software_stopped(self) -> bool:
-        """A software stop is in force (cleared by a start or SW_ENABLE)."""
-        return not self.sw_enable
+        """A software stop is in force (cleared by a start or SW_ENABLE).
+
+        From firmware 0.7 the board also keeps the software enable off while
+        it waits for a start (stop cause ``idle``), so it can tell how long
+        the green on-switch is held. That is not a stop.
+        """
+        return not self.sw_enable and self.stop_cause != "idle"
 
     @property
     def relay_fault(self) -> bool:
@@ -181,7 +189,10 @@ def decode_status(data: bytes) -> SafetyStatus:
     """Decode one safety-board status frame (``0x441`` payload, 8 bytes)."""
     if len(data) < 8:
         raise ValueError(f"safety status frame needs 8 bytes, got {len(data)}")
-    state, faults, cause, version = data[0], data[1], data[2], data[3]
+    state, faults, version = data[0], data[1], data[3]
+    # Low nibble: the stop cause. The high nibble is the precharge phase
+    # (firmware 0.6+, zero before).
+    cause = data[2] & 0x0F
     supply_mv, output_mv = struct.unpack_from("<HH", data, 4)
     return SafetyStatus(
         estop_ok=bool(state & 0x01),
