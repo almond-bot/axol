@@ -88,9 +88,37 @@ When the run stops early, the arms float before they turn off:
 | An error | The arms float. Lower them, then press **Turn off arms**. |
 | You press **Stop** | The arms float for 8 seconds, then turn off. Lower them to the rest pose straight away. |
 
-Nothing is saved when the run stops early.
+A run that stops before it saves Recording A keeps nothing. A run that stops later keeps what it saved, and you can continue it. See [Continue a stopped run](#continue-a-stopped-run).
 
-If the run ends after both recordings but before the result, you can check the recordings again without redoing them. The run prints the folder they're in ("Both recordings are saved in …"). On the robot, run this with that folder and the same board settings as the run:
+On the command line, run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
+
+## Continue a stopped run
+
+When a run stops after it saves Recording A, the stop message says that Recording A is saved. Continue the run within 24 hours to record only Recording B:
+
+1. Fix what stopped the run.
+2. Open **Calibrate cameras**. **Continue the last run** shows only when there is a run to continue. Its help says what the last run saved, and when.
+3. Turn on **Continue the last run**, give the same board settings as the run, and press **Run**.
+4. Lay the board on the table and lift the arms by hand, as at the start of a run. The run then records Recording B and checks both recordings.
+
+On the command line, add `--resume true`.
+
+If the run stopped after both recordings but before the result, continuing checks the two recordings. The arms don't move.
+
+The run refuses to continue, and says why, when any of these changed after Recording A:
+
+- the robot (its Axol hub)
+- a camera, or the image mode in the recording settings
+- the zeroing of either arm
+- the board settings
+
+It also refuses to record Recording B when Recording A is more than 24 hours old. To change that limit, use `--resume_within_h`. To start over, turn off **Continue the last run**. On the command line, leave out `--resume`.
+
+Each recording takes about 16 GB of disk space, so the robot keeps the recordings of one stopped run only. A run that starts over deletes them when it saves its own Recording A. Until then, you can still continue the last run.
+
+### Check saved recordings again
+
+You can also check two saved recordings by hand. The run prints the folder they're in ("Both recordings are saved in …"). On the robot, run this with that folder and the same board settings as the run:
 
 ```bash
 sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --board.size "12 x 9 squares, 30 mm"
@@ -99,8 +127,6 @@ sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --boar
 For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration the same way the run does.
 
 `--recordings` also takes a finished run's evidence package folder, for example to check a run again with a changed limit. That package keeps its recordings, and the new package shares them without using more disk space.
-
-On the command line, run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
 
 ## Read the result
 

@@ -522,10 +522,6 @@ export function ActionDialog({
     () => allFields.find((f) => f.key === "firmware" && !hidden.has("firmware")),
     [allFields, hidden]
   )
-  const fields = useMemo(
-    () => allFields.filter((f) => !hidden.has(f.key) && f.key !== "joints" && f.key !== "firmware"),
-    [allFields, hidden]
-  )
   // Server-side pick lists for this command's fields (motor.burn-in's CAN
   // interfaces, say), fetched when the dialog opens. Typing stays free-form.
   const [suggestions, setSuggestions] = useState<Record<string, FieldSuggestion[]>>({})
@@ -544,6 +540,21 @@ export function ActionDialog({
       active = false
     }
   }, [spec.id, spec.suggestedFields])
+  const fields = useMemo(
+    () =>
+      allFields
+        .filter((f) => !hidden.has(f.key) && f.key !== "joints" && f.key !== "firmware")
+        .flatMap((f) => {
+          if (!f.hideWithoutSuggestions) return [f]
+          // Shown only while the host offers something for it; its first
+          // suggestion's label says what (Calibrate cameras' saved run).
+          const first = suggestions[f.key]?.[0]
+          if (!first) return []
+          const note = first.label
+          return [note ? { ...f, help: f.help ? `${f.help} ${note}` : note } : f]
+        }),
+    [allFields, hidden, suggestions]
+  )
   const [uploading, setUploading] = useState(false)
   const hasWebPrompts = allFields.some((f) => f.key === "web_prompts")
 

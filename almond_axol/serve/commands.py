@@ -313,6 +313,18 @@ def _calibration_cameras() -> type:
     return CameraCalibrationCmdConfig
 
 
+def _calibration_resume_suggestions() -> list[dict[str, Any]]:
+    """The run Calibrate cameras can continue, as one row (none: nothing to
+    continue). The form shows **Continue the last run** only with a row."""
+    from ..camera_calibration import resume
+    from ..camera_calibration.file import REPORTS_DIR
+
+    folder = resume.resumable(resume.recordings_root(REPORTS_DIR))
+    if folder is None:
+        return []
+    return [{"value": "true", "label": resume.describe(folder)}]
+
+
 def _replay_dataset() -> type:
     from ..cli.replay_dataset import ReplayDatasetConfig
 
@@ -891,7 +903,15 @@ COMMANDS: dict[str, CommandDef] = {
         uses_cameras=True,
         hardware_profiles=("axol",),
         section="test",
+        field_suggestions={"resume": _calibration_resume_suggestions},
         form_fields={
+            # Shown only when there is a stopped run to continue.
+            "resume": {
+                "label": "Continue the last run",
+                "help": "Keep the recordings the last run saved before it stopped, "
+                "and record only the rest.",
+                "hideWithoutSuggestions": True,
+            },
             "board.id": {
                 "label": "Board ID",
                 "help": "The ID printed on the board, or one you write on it. Each "
