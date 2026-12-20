@@ -9,6 +9,7 @@ MCAP episodes recorded by Collect data then place the cameras in
     axol calibration.cameras --print_board ~/calibration_board.pdf
     axol calibration.cameras
     axol calibration.cameras --board.square_mm 39.6
+    axol calibration.cameras --board.id BOARD-1 --resume true
     axol calibration.cameras --from_report ~/.almond/camera_calibration/run-20261124T181500Z
     axol calibration.cameras --recordings ~/.almond/camera_calibration/recordings/20261201T191008 \
         --board.id BOARD-1
@@ -43,6 +44,7 @@ from typing import Any
 from ..camera_calibration.board import BoardConfig
 from ..camera_calibration.checks import ProcedureLimits
 from ..camera_calibration.file import DEFAULT_PATH, REPORTS_DIR, VALID_DAYS
+from ..camera_calibration.resume import RESUME_WITHIN_H
 from ..camera_calibration.session import CaptureRules, SessionOptions
 from ..camera_calibration.solve import Limits
 from ..constants import CAN_LEFT, CAN_RIGHT
@@ -100,6 +102,13 @@ class CameraCalibrationCmdConfig:
     web_prompts: bool = False
     """Ask for each step with a control panel button instead of Enter (the
     control panel's Calibrate cameras sets it)."""
+    resume: bool = False
+    """Continue the last run that stopped after saving Recording A: record
+    only Recording B, or only check both when both are saved. Refused when
+    the robot, its cameras, the image mode, the arms' zeroing or the board
+    changed since Recording A."""
+    resume_within_h: float = RESUME_WITHIN_H
+    """Hours after Recording A is saved that a run can continue from it."""
     kd: float = 0.5
     """Gravity compensation damping (Nm·s/rad)."""
     fps: int = 30
@@ -263,7 +272,11 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
 def _run_procedure(cfg: CameraCalibrationCmdConfig) -> None:
     from ..camera_calibration.board import Board
     from ..camera_calibration.procedure import report
-    from ..camera_calibration.robot import StopRun, run_robot_session
+    from ..camera_calibration.robot import (
+        CannotResume,
+        StopRun,
+        run_robot_session,
+    )
 
     if not cfg.board.id:
         raise SystemExit(
@@ -279,10 +292,42 @@ def _run_procedure(cfg: CameraCalibrationCmdConfig) -> None:
     )
     try:
         result = asyncio.run(run_robot_session(cfg, board))
-    except StopRun as exc:
+    except CannotResume as exc:
         raise SystemExit(str(exc)) from None
+    except StopRun as exc:
+        raise SystemExit(_stopped(cfg, str(exc))) from None
+    except KeyboardInterrupt:
+        print(_stopped(cfg, "\nStopped. Nothing was saved."))
+        return
+    except Exception:
+        note = _continue_note(cfg)
+        if note:
+            print(note)
+        raise
     for line in report(result):
         print(line)
+
+
+def _continue_note(cfg: CameraCalibrationCmdConfig) -> str:
+    """How to continue the run that stopped, when there is one to continue
+    (``""``: none)."""
+    from ..camera_calibration import resume
+    from ..camera_calibration.robot import continue_text
+
+    folder = resume.resumable(resume.recordings_root(cfg.packages), cfg.resume_within_h)
+    if folder is None:
+        return ""
+    both = "B" in resume.saved(folder)
+    return continue_text(cfg.web_prompts, cfg.resume_within_h, both)
+
+
+def _stopped(cfg: CameraCalibrationCmdConfig, message: str) -> str:
+    """A stop's last line: with a run to continue, it says how instead of
+    saying nothing was saved."""
+    note = _continue_note(cfg)
+    if not note:
+        return message
+    return f"{message.replace(' Nothing was saved.', '')} {note}"
 
 
 def _solve_recordings(cfg: CameraCalibrationCmdConfig) -> None:
@@ -350,6 +395,11 @@ def main(argv: list[str]) -> None:
         return
     if cfg.web_prompts and cfg.hand_guided:
         raise SystemExit("The quick check by hand runs in a terminal only.")
+    if cfg.resume and cfg.hand_guided:
+        raise SystemExit(
+            "--resume continues the two-recording procedure, not the quick check "
+            "by hand."
+        )
     try:
         if cfg.hand_guided:
             _run(cfg)
