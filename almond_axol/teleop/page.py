@@ -300,6 +300,7 @@ class TeleopArbiter:
         """
         from ..jog.controller import JogController
         from ..jog.servo import JogLimits
+        from ..jog.settle_log import SettleLog
 
         page = page or PagePlanConfig()
         self._link = _RobotLink(jelly, mode=mode, has_arms=has_arms, snap_deg=snap_deg)
@@ -316,6 +317,7 @@ class TeleopArbiter:
             ),
             name="Teleop",
             sim_navigation=True,
+            settle_log=SettleLog() if mode == "hardware" else None,
         )
         self._rate = float(rate)
         self._fixed_base = fixed_base

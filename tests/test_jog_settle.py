@@ -422,3 +422,37 @@ def test_a_move_to_rest_or_along_a_joint_path_does_not_settle() -> None:
     state = player.controller.state()
     assert state["lastExecution"]["status"] == "done"
     assert state["settle"] == {"active": False, "last": None}
+
+
+def test_a_settle_that_corrected_the_arm_is_logged(tmp_path) -> None:
+    from almond_axol.jog.settle_log import SettleLog, read
+
+    log = SettleLog(tmp_path / "settle.jsonl")
+    calls: list[tuple] = []
+
+    def record(target, offset, arms):
+        calls.append((target, offset, arms))
+        log(target, offset, arms)
+
+    player = _Player(_Robot(_elbow_bias(0.5)))
+    player.controller._settle_log = record  # noqa: SLF001
+    player.move("left")
+    player.tick(3.0)
+    assert len(calls) == 1
+    target, offset, arms = calls[0]
+    assert arms == ["left"]
+    assert abs(target[ELBOW] - 0.2) < 1e-6
+    assert abs(offset[ELBOW] - math.radians(0.5)) < math.radians(0.05)
+    log.flush()
+    (row,) = read(tmp_path / "settle.jsonl")
+    assert row["arms"] == ["left"] and len(row["offset"]) == 14
+
+
+def test_a_move_already_on_target_is_not_logged() -> None:
+    calls: list[tuple] = []
+    player = _Player(_Robot(np.zeros(14)))
+    player.controller._settle_log = lambda *a: calls.append(a)  # noqa: SLF001
+    player.move("left")
+    player.tick(3.0)
+    assert player.controller.state()["settle"]["last"]["status"] == SETTLED
+    assert calls == []

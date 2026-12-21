@@ -7,12 +7,30 @@ Calibrates friction ([`tune.friction`](/cli/tune-friction)) and gravity ([`tune.
 
 Each joint sweeps back and forth at several speeds. From one sweep the tool fits both the joint's friction and the center of mass of the link it moves.
 
-- **Time:** about 6 minutes per joint, about 50 minutes for both arms.
+- **Time:** about 6 minutes per joint, plus about 5 minutes of held poses at the end. Plan for about 1 hour for both arms.
 - **Order:** each arm runs from `wrist_3` to `shoulder_1`. Each joint's fit is saved before the next joint sweeps, so the shoulder fits use the corrected wrist and elbow values.
 - **Both arms:** the arms calibrate at the same time. Each arm calibrates `shoulder_3` on its own while the other arm waits at rest, because those two sweeps would collide. Each line of output starts with **Left** or **Right**.
-- **One arm at a time:** add `--one-arm-at-a-time` to calibrate the left arm, then the right arm. This takes about 1.5 hours.
+- **One arm at a time:** add `--one-arm-at-a-time` to calibrate the left arm, then the right arm. This takes about 1 hour 45 minutes.
 - **Poses:** the clearance and gravity-load poses are the same as in [`tune.friction`](/cli/tune-friction) and [`tune.gravity`](/cli/tune-gravity).
 - **Jelly:** on Axol on Jelly, the run holds Jelly's wheels in place until it ends. If the wheels don't start, the run stops before the arms move.
+
+## Held poses and the accuracy check
+
+After its last sweep, each arm holds a few poses from each sweep, one at a time. It reaches every pose once from above and once from below. The run fits the masses and centers of mass of all seven links at once from the torques the arm holds. It saves the fit only when the fit predicts poses it wasn't fitted on better than the current model. A mass you gave with `--mass` or in the panel stays as you set it.
+
+Then the run prints an accuracy check for that arm:
+
+- How far each joint would stop from its target, in degrees.
+- How far that puts the gripper from its target, in millimetres.
+- How far friction can add, either way.
+
+The check passes when the gripper error is 1&nbsp;mm or less at every held pose. If it fails, check what is mounted on the wrist and its mass, then calibrate again. Add `--no-held-poses` to skip this step.
+
+## Refitting gravity from normal use
+
+When you move an arm to a pose from the control panel or the agent, Axol corrects any error left at the end of the move and logs the correction. Run `axol tune.gravity-refit` to refit the gravity model from those logs. Nothing moves. It needs at least 20 moves per arm since the calibration last changed. Add `--save` to keep a fit that predicts better than the current model, then restart Teleop.
+
+## Slow-motion gains
 
 The default `slow` profile calibrates friction for slow, smooth motion. On `shoulder_1`, `shoulder_2` and `elbow`, a slow-profile calibration also switches the joint to stiffer [slow-motion gains](/operations/teleop-config). A joint without one keeps the standard gains. A shoulder with an RMD-X8-P20-150 motor keeps its gains and takes only the friction fit.
 

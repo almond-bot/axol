@@ -54,8 +54,16 @@ hub adapter serial — any later machine fetches it keylessly with ``axol
 calibration.pull`` (or automatically during ``axol can.setup``). Without
 the key the upload is skipped and the local calibration still happens.
 
-About 50 min for both arms on the slow profile (about 6 min per joint),
-or about 1.5 h with ``--one-arm-at-a-time``.
+Last, each arm holds a few poses from each sweep (reached from above and
+below, so friction cancels) and fits every link's mass and CoM at once from
+the torques it holds (:mod:`almond_axol.tuning.arm_gravity`), saved only
+when it predicts held-out poses better. Then it prints an accuracy check:
+how far each joint, and the gripper, would rest from a commanded pose at
+the running gains. ``--no-held-poses`` skips this step.
+
+About 1 h for both arms on the slow profile (about 6 min per joint, about
+5 min of held poses per arm), or about 1 h 45 min with
+``--one-arm-at-a-time``.
 
 Examples:
     axol tune.factory                       # both arms, slow profile
@@ -98,6 +106,8 @@ from ..can.setup import hub_serial
 from .friction import (
     _SWEEP_MARGIN,
     CAL_GAINS,
+    _send_holds,
+    rest_target,
     DEFAULT_VELOCITIES_DEG,
     SLOW_VELOCITIES_DEG,
     _compare_to_gravity_model,
@@ -117,6 +127,17 @@ from .friction import (
 )
 from .gravity import fit_com
 
+# Held poses (see _collect_held_poses): each sweep's posture, held at these
+# fractions of the joint's sweep range, reached from above and from below.
+_HOLD_FRACTIONS = (0.15, 0.5, 0.85)
+_HOLD_APPROACH = math.radians(1.5)
+_HOLD_SETTLE_S = 1.0
+_HOLD_MEASURE_S = 1.0
+_HOLD_HZ = 50.0
+# The accuracy check passes when gravity error alone moves the gripper at
+# most this far at any held pose.
+_ACCURACY_PASS_MM = 1.0
+
 # Distal -> proximal: proximal sweeps carry every distal link, so distal CoMs
 # must be corrected first for clean attribution (see tune.gravity).
 _CAL_ORDER: tuple[Joint, ...] = (
@@ -135,6 +156,10 @@ _SIDES = ("left", "right")
 # shoulder_1 on the other by 5 cm. Every other pair of sweeps (both arms in
 # any phase of any other joints) keeps 16.8 cm or more between the arms.
 _SOLO_JOINTS = frozenset({Joint.SHOULDER_3})
+# shoulder_3's posture reaches across the chest, where it can meet the
+# other arm (see _SOLO_JOINTS); the held poses leave it out so both arms
+# can hold theirs at the same time.
+_HOLD_GROUPS: tuple[Joint, ...] = tuple(j for j in _CAL_ORDER if j not in _SOLO_JOINTS)
 
 
 class _ArmTurns:
@@ -546,6 +571,13 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         "(repeatable), e.g. left.wrist_3=-0.03,0,-0.14. The gravity fit "
         "refines it; it is uploaded as-is if the fit is rejected.",
     )
+    p.add_argument(
+        "--no-held-poses",
+        dest="held_poses",
+        action="store_false",
+        help="Skip the last step: holding poses to fit the whole arm's gravity "
+        "and check how accurately it holds a pose (about 5 min per arm).",
+    )
     p.set_defaults(func=run)
 
 
@@ -895,6 +927,191 @@ async def _calibrate_joint_slow(
     return await asyncio.to_thread(fit_and_save)
 
 
+def _hold_pose_targets(joint: Joint, is_left: bool) -> list[dict[Joint, float]]:
+    """The held poses of ``joint``'s sweep posture: every other joint where
+    the sweep holds it, ``joint`` at :data:`_HOLD_FRACTIONS` of its range."""
+    from ...robot.axol import arm_limits
+
+    others, lo_cap, hi_cap, _notes = sweep_safety(joint, is_left)
+    lo, hi = arm_limits(joint, is_left)
+    lo = (lo_cap if lo_cap is not None else lo) + _SWEEP_MARGIN
+    hi = (hi_cap if hi_cap is not None else hi) - _SWEEP_MARGIN
+    base = {j: others.get(j, rest_target(j, is_left)) for j in ARM_JOINTS}
+    return [{**base, joint: lo + f * (hi - lo)} for f in _HOLD_FRACTIONS]
+
+
+def _approach(
+    pose: dict[Joint, float], sign: float, is_left: bool
+) -> dict[Joint, float]:
+    """``pose`` with every joint moved ``_HOLD_APPROACH`` toward ``sign``,
+    kept inside its limits (a joint against a limit approaches from one side)."""
+    from ...robot.axol import arm_limits
+
+    out = {}
+    for j, q in pose.items():
+        lo, hi = arm_limits(j, is_left)
+        out[j] = min(
+            max(q + sign * _HOLD_APPROACH, lo + _SWEEP_MARGIN), hi - _SWEEP_MARGIN
+        )
+    return out
+
+
+async def _hold_and_read(
+    motors: dict[Joint, JointFrameMotor], pose: dict[Joint, float]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Hold ``pose``, let the arm settle, then average every joint's
+    position and torque. The holds are re-sent at ``_HOLD_HZ``: the torque
+    comes back with each command's reply."""
+    from ...tuning import cached_torque
+
+    period = 1.0 / _HOLD_HZ
+    q_sum = np.zeros(len(ARM_JOINTS))
+    t_sum = np.zeros(len(ARM_JOINTS))
+    n = 0
+    steps_settle = int(_HOLD_SETTLE_S * _HOLD_HZ)
+    steps = steps_settle + int(_HOLD_MEASURE_S * _HOLD_HZ)
+    for i in range(steps):
+        await _send_holds(motors, pose)
+        if i >= steps_settle:
+            q_sum += [motors[j].position for j in ARM_JOINTS]
+            t_sum += [cached_torque(motors[j]) for j in ARM_JOINTS]
+            n += 1
+        await asyncio.sleep(period)
+    return q_sum / n, t_sum / n
+
+
+async def _collect_held_poses(
+    motors: dict[Joint, JointFrameMotor], is_left: bool
+) -> list[Any]:
+    """Hold each sweep posture at a few points, from both sides.
+
+    Only poses the sweeps already visited, reached the way the sweeps reach
+    them (proximal joints first) and homed between postures. Returns
+    :class:`~almond_axol.tuning.arm_gravity.HeldPose` records.
+    """
+    from ...tuning.arm_gravity import HeldPose
+
+    poses = []
+    for joint in _HOLD_GROUPS:
+        targets = _hold_pose_targets(joint, is_left)
+        others, *_ = sweep_safety(joint, is_left)
+        try:
+            for stage in ramp_stages(others):
+                await _ramp_verified(motors, stage)
+            for pose in targets:
+                reads = []
+                for sign in (1.0, -1.0):
+                    await _ramp_verified(motors, _approach(pose, sign, is_left))
+                    await _ramp_verified(motors, pose)
+                    reads.append(await _hold_and_read(motors, pose))
+                (q_hi, t_hi), (q_lo, t_lo) = reads
+                if not (np.all(np.isfinite(t_hi)) and np.all(np.isfinite(t_lo))):
+                    print(
+                        f"  ! No torque reading at a {joint.value} pose, skipping it."
+                    )
+                    continue
+                poses.append(
+                    HeldPose(
+                        q=(q_hi + q_lo) / 2,
+                        tau=(t_hi + t_lo) / 2,
+                        band=np.abs(t_hi - t_lo) / 2,
+                        group=joint.value,
+                    )
+                )
+        finally:
+            await _home_all(motors)
+        print(f"  Held {len(targets)} poses in the {joint.value} posture.")
+    return poses
+
+
+def _production_kp(side_str: str) -> np.ndarray:
+    resolved = AxolConfig().resolved()
+    arm = getattr(resolved, side_str)
+    return np.array([float(getattr(arm, j.value).kp) for j in ARM_JOINTS])
+
+
+def _report_accuracy(poses: list[Any], is_left: bool, side_str: str) -> bool:
+    """Print the accuracy check; True when it passes."""
+    from ...tuning.arm_gravity import accuracy
+
+    kp = _production_kp(side_str)
+    rows = accuracy(poses, is_left, AxolConfig(), kp)
+    worst = max(rows, key=lambda r: r.tip_gravity_mm)
+    band = max(r.tip_band_mm for r in rows)
+    per_joint = np.max(np.abs([r.gravity_deg for r in rows]), axis=0)
+    names = " ".join(f"{j.value}" for j in ARM_JOINTS)
+    print("  Accuracy check (predicted from the held torques, at the running gains):")
+    print(f"    worst joint error, degrees ({names}):")
+    print("      " + " ".join(f"{v:.2f}" for v in per_joint))
+    print(
+        f"    gripper error from the gravity model: worst {worst.tip_gravity_mm:.1f} mm, "
+        f"mean {float(np.mean([r.tip_gravity_mm for r in rows])):.1f} mm"
+    )
+    print(f"    friction can add up to {band:.1f} mm either way")
+    ok = worst.tip_gravity_mm <= _ACCURACY_PASS_MM
+    if ok:
+        print(f"  Accuracy check: PASS (within {_ACCURACY_PASS_MM:g} mm)")
+    else:
+        print(
+            f"  ! Accuracy check: FAIL ({worst.tip_gravity_mm:.1f} mm, limit "
+            f"{_ACCURACY_PASS_MM:g} mm). Check what is mounted on the wrist and "
+            "its mass, then run tune.factory again."
+        )
+    return ok
+
+
+async def _hold_phase(
+    motors: dict[Joint, JointFrameMotor],
+    is_left: bool,
+    results: dict[str, dict[str, Any]],
+    hub_serial: str,
+    args: argparse.Namespace | None,
+    overrides: dict[str, LinkOverride] | None = None,
+) -> None:
+    """Fit the whole arm's gravity from held poses, save it if it predicts
+    better, then report how accurately the arm will hold a pose. A link
+    mass the operator gave (``--mass`` or the panel settings) is kept."""
+    from ...tuning.arm_gravity import fit_arm_gravity, summarize
+
+    side_str = "left" if is_left else "right"
+    print(
+        f"\n  {side_str} arm: holding poses for the gravity fit and accuracy check ..."
+    )
+    poses = await _collect_held_poses(motors, is_left)
+    if len(poses) < 6:
+        print("  ! Too few held poses, skipping the whole-arm gravity fit.")
+        return
+
+    def fit_and_save() -> None:
+        if not _keep_gravity(args):
+            fixed = {
+                Joint(name) for name, o in (overrides or {}).items() if "mass" in o
+            }
+            fit = fit_arm_gravity(poses, is_left, fixed_mass=fixed)
+            for line in summarize(fit):
+                print(line)
+            if fit.accepted:
+                for link in fit.changed():
+                    com = tuple(round(v, 5) for v in link.com)
+                    mass = round(link.mass, 4)
+                    update_joint_calibration(
+                        side_str,
+                        link.joint.value,
+                        com=com,  # type: ignore[arg-type]
+                        mass=mass,
+                        hub_serial=hub_serial,
+                    )
+                    entry = results.setdefault(link.joint.value, {})
+                    entry["com"] = list(com)
+                    entry["mass"] = mass
+                print("  Whole-arm gravity fit saved.")
+            else:
+                print(f"  Whole-arm gravity fit not saved: {fit.reason}.")
+        _report_accuracy(poses, is_left, side_str)
+
+    await asyncio.to_thread(fit_and_save)
+
+
 async def _calibrate_arm(
     channel: str,
     is_left: bool,
@@ -940,6 +1157,8 @@ async def _calibrate_arm(
                     results[joint.value] = entry
                 if turns is not None:
                     turns.after(side_str, joint)
+            if args is None or getattr(args, "held_poses", True):
+                await _hold_phase(motors, is_left, results, hub_serial, args, overrides)
         finally:
             print("  Returning to rest and disabling ...")
             try:

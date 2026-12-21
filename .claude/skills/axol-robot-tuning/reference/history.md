@@ -139,10 +139,35 @@ All of this was with the stock gripper and camera on the wrist.
   of 1°/s friction on Stribeck joints, 11–21% where Stribeck is 0.
 - Gravity: 7/14 CoM fits rejected by the 60 mm cap — the one-link,
   fixed-mass fit can't absorb a distributed ~5% load error. Harmless with
-  `Fo` (≤ 0.3 Nm; left s1 0.74). Proper fix (not built): a joint mass + CoM
-  regression over all of an arm's sweeps.
+  `Fo` (≤ 0.3 Nm; left s1 0.74). Fix (built Dec 21, not yet run on a
+  robot): `tune.factory`'s last step holds 18 sweep poses per arm, each
+  reached from above and below, and fits all 7 links' mass and m·c at
+  once (`tuning/arm_gravity.py`), saved only when it predicts held-out
+  pose groups ≥ 10% better. In sim (wrist +0.12 kg, forearm +8% with its
+  CoM off 13 mm) it cut random-pose torque error 0.36 → 0.05 Nm on s1 and
+  predicted gripper error 3.6 → 0.4 mm. Not the rejected wrist-mass fit
+  below: that fitted one mass from motion.
 - Old vs new calibration on creeps: elbow new better (−10%), s3 new worse
   (+28%, fixed by Stribeck), others equal.
+
+## Resting accuracy on Jelly v2 (Dec 19–21, uncalibrated robot)
+
+- **Symptom:** the left arm stopped 0.3–0.75° short of jog targets at rest,
+  mostly the elbow (fingertip ~6 mm low); right within 0.2°.
+- **Cause:** never factory-calibrated (empty `factory_calibration.json`,
+  no `calibration.json`): coded gravity model and the uncalibrated gains
+  (elbow kp 130), so gravity error became sag.
+- **Settle** (`jog/settle.py`): after a plan's move it closes each joint
+  onto its target on the encoders (0.03°, 4 rounds, offset ≤ 1°). Tips
+  ended 0.3 mm apart by encoder FK; tape agreed within ~2 mm.
+- **Right shoulder_2 stick-slip in the settle:** −0.24° became +0.17°.
+  Halving the correction after a sign change was simulated with static
+  0.15–0.4° / kinetic 0.02–0.1° bands: no better, often worse (it winds
+  the offset up while stuck). The landing spread is set by the static
+  band, not the step: don't re-propose step halving; calibrated Stribeck
+  is the lever.
+- **Settle log** (`~/.almond/settle_samples.jsonl`): each corrected settle
+  logs target and offset; `axol tune.gravity-refit` fits gravity from it.
 
 ## A robot in the field (Oct 6–8)
 

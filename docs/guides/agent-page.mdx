@@ -409,7 +409,7 @@ The **Calibration** tab lists the calibrations your robot offers. Each one needs
 
 | Calibration | What it does | More |
 |---|---|---|
-| **Factory calibration (all joints)** | Measures friction and gravity for all 14 joints of both arms. Plan for about 1.5 hours. | [Calibrating Axol](/guides/axol-calibration) |
+| **Factory calibration (all joints)** | Measures friction and gravity for all 14 joints of both arms, then checks how accurately each arm holds a pose. Plan for about 1 hour. | [Calibrating Axol](/guides/axol-calibration) |
 | **Calibrate cameras** | Measures where the head and wrist cameras sit. You need the calibration board and about 30 minutes. The line under it says whether Teleop uses the result. | [Camera calibration](/operations/camera-calibration) |
 | **Set zero position** | Sets the zero of an arm's joints. **Guided** zeros each joint you select against an end stop. **One motor** sets one motor's zero to where it is. | [`motor.set-zero-pos`](/cli/motor-set-zero-pos) |
 | **Home the lift** | Drives both lift legs to their end stops. Plan for 1 to 2 minutes. Shown on Axol on Jelly. | [`lift.home`](/cli/lift-home) |

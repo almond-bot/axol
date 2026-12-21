@@ -75,6 +75,10 @@ class FactoryBothArmsTest(unittest.TestCase):
         async def joint_frame_motors(raw, is_left):
             return {j: mock.MagicMock(_is_left=is_left) for j in raw}
 
+        async def hold_phase(motors, is_left, results, serial, args, overrides):
+            side = "left" if is_left else "right"
+            events.append((time.monotonic(), "hold", side, Joint.SHOULDER_1))
+
         async def safe_torque_off(motors):
             is_left = next(iter(motors.values()))._is_left
             torque_off.append("left" if is_left else "right")
@@ -90,6 +94,7 @@ class FactoryBothArmsTest(unittest.TestCase):
             mock.patch.object(factory, "_home_all", mock.AsyncMock()),
             mock.patch.object(factory, "_safe_torque_off", safe_torque_off),
             mock.patch.object(factory, "_calibrate_joint", calibrate_joint),
+            mock.patch.object(factory, "_hold_phase", hold_phase),
             mock.patch.object(factory, "settings_link_overrides", return_value={}),
             mock.patch.object(factory, "_warn_stock_gravity"),
             mock.patch.object(factory, "supabase_credentials", return_value=None),
@@ -104,6 +109,8 @@ class FactoryBothArmsTest(unittest.TestCase):
         spans = []
         for t, kind, s, j in events:
             if s != side or (joint is not None and j != joint):
+                continue
+            if kind == "hold":
                 continue
             if kind == "start":
                 starts[j] = t
@@ -144,6 +151,23 @@ class FactoryBothArmsTest(unittest.TestCase):
         sides = [side for _, kind, side, _ in events if kind == "start"]
         self.assertEqual(sides, ["left"] * 7 + ["right"] * 7)
         self.assertNotIn("Left  | ", out)
+
+    def test_each_arm_holds_its_poses_after_its_sweeps(self) -> None:
+        events, _, _ = self._run(_args())
+        for side, other in (("left", "right"), ("right", "left")):
+            holds = [t for t, kind, s, _ in events if kind == "hold" and s == side]
+            self.assertEqual(len(holds), 1)
+            # After every sweep of its own arm ...
+            self.assertGreater(
+                holds[0], max(e for _, e, _ in self._spans(events, side))
+            )
+            # ... and never while the other arm sweeps shoulder_3.
+            (solo,) = self._spans(events, other, Joint.SHOULDER_3)
+            self.assertGreater(holds[0], solo[1])
+
+    def test_the_held_poses_can_be_skipped(self) -> None:
+        events, _, _ = self._run(_args(held_poses=False))
+        self.assertFalse([e for e in events if e[1] == "hold"])
 
     def test_a_failure_stops_both_arms(self) -> None:
         """One arm failing cancels the other; both turn off, the error is raised."""

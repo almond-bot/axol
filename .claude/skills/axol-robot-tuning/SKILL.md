@@ -246,9 +246,9 @@ Calibrate when the robot was never calibrated, the calibration doesn't match
 its hub, a motor/gearbox/end-effector changed, or friction looks wrong.
 
 ```bash
-axol tune.factory                    # both arms, ~1.5 h
+axol tune.factory                    # both arms, ~1 h
 axol tune.factory --keep-gravity     # if the panel settings hold link mass/CoM
-axol tune.factory --arms left        # one arm (~45 min)
+axol tune.factory --arms left        # one arm (~50 min)
 ```
 
 Preconditions: Phase 0 clean, nothing else on the buses, arms hanging at
@@ -272,6 +272,15 @@ Output to expect and how to read it:
 - The calibration tools have **no tracking guard** and sweep to the joint
   limits: clear space, e-stop in hand, Ctrl-C **once** (a second one aborts
   the return home and leaves the arm holding).
+
+Last, each arm holds 18 poses from its sweeps and fits all its links'
+gravity at once (`Whole-arm gravity fit saved.` or `not saved: …`), then
+prints `Accuracy check: PASS/FAIL`: the predicted resting error per joint
+(degrees) and at the gripper (mm, pass ≤ 1 mm), plus what friction can
+add. A FAIL after a saved fit usually means the wrist load is wrong: ask
+what is mounted and its weighed mass, enter it, run again.
+`axol tune.gravity-refit` (no motion) refits from the settles logged in
+normal use.
 
 Afterwards 🔍 `can_trace.py summary ~/factory.log` should be quiet apart
 from transients. Results are in `~/.almond/calibration.json` (and uploaded

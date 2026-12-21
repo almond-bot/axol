@@ -416,6 +416,7 @@ class JogController(TwoArmMoves):
         name: str = "Jog",
         sim_navigation: bool = False,
         settle: SettleConfig | None = SETTLE_DEFAULT,
+        settle_log: Callable[[np.ndarray, np.ndarray, list[str]], None] | None = None,
     ) -> None:
         """
         Args:
@@ -434,6 +435,9 @@ class JogController(TwoArmMoves):
                              drives the simulated base).
             settle:          How a finished move settles on its target
                              (jog/settle.py), or None not to.
+            settle_log:      Called with ``(target, offset, arms)`` after
+                             each settle that corrected the arms and
+                             reached the target (jog/settle_log.py).
         """
         self._robot = robot
         self._rate = float(rate)
@@ -449,6 +453,7 @@ class JogController(TwoArmMoves):
         # command the planner and the page see), the settle running, the
         # arms waiting for one, and how the last one ended.
         self._settle_config = settle
+        self._settle_log = settle_log
         self._offset = np.zeros(2 * ARM_DOF)
         self._settling: Settle | None = None
         self._settle_pending: set[str] = set()
@@ -2335,6 +2340,18 @@ class JogController(TwoArmMoves):
             }
             if ended != "settled":
                 _logger.info("jog: settle ended: %s", self._settle_last)
+            elif settle.rounds > 0 and self._settle_log is not None:
+                arms = [
+                    side
+                    for side, joints in zip(
+                        SIDES, (range(ARM_DOF), range(ARM_DOF, 2 * ARM_DOF))
+                    )
+                    if set(joints) <= set(settle.joints.tolist())
+                ]
+                try:
+                    self._settle_log(settle.target, self._offset.copy(), arms)
+                except Exception:  # noqa: BLE001 - a log must never stop a move
+                    _logger.debug("jog: settle log failed", exc_info=True)
 
     def _step_grips_locked(self, dt: float) -> None:
         """Move each gripper with a goal toward it, at most GRIP_RATE per second."""
