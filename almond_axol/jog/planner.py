@@ -158,6 +158,13 @@ _WAY_POSTURES = 2
 _WAY_APART_RAD = 0.25
 # A pose this close to clear of the scene (m) is solved again from above.
 _WAY_NEAR_MISS_M = 0.012
+# A solve from where the arm is that stalls short of the target starts again
+# from this many of the seed table's configurations, the least travel first,
+# and takes none that swings the arm over: shoulder_1 or shoulder_2 turned
+# further than this from where it is (JogPlanner._solve_from_table).
+_TABLE_REFINES = 4
+_TABLE_MAX_SWING_RAD = math.radians(100.0)
+_SWING_JOINTS = slice(0, 2)
 
 # A move turns no joint further than this (rad): so much for any move, and so
 # much more per metre the gripper goes and per radian it was asked to turn. A
@@ -302,6 +309,12 @@ class IkSolution:
         return self.position_error + 0.05 * self.orientation_error
 
 
+def _travel(turn: np.ndarray) -> np.ndarray:
+    """How far each row of joint turns (rad, ``(n, 7)``) moves the arm: the
+    largest turn, plus a little of the rest."""
+    return turn.max(axis=1) + 0.15 * turn.sum(axis=1)
+
+
 @dataclass
 class ArmMove:
     """One arm's part of a plan: its target, where it ends and its tip's path."""
@@ -420,6 +433,7 @@ class JogPlanner:
         seed: np.ndarray | None = None,
         grip: tuple[float, float] | None = None,
         obstacles: Obstacles | None = None,
+        restart: bool = False,
     ) -> IkSolution:
         """Closest reachable configuration putting ``arm``'s tip at ``target``.
 
@@ -427,6 +441,10 @@ class JogPlanner:
         showed is what gets planned) when given, else from ``q_now``. A seed
         that ends short of the target is checked against a fresh solve from
         ``q_now``, and the closer one wins. The other arm stays at ``q_now``.
+        With ``restart`` (and no ``obstacles``), a solve that still ends
+        short starts again from the kinematics' seed table
+        (:meth:`_solve_from_table`): the arm may then reach the pose in
+        another posture.
         ``lift_raised`` and ``grip`` place the lift and the fingers for the
         clearance checks (see :class:`~almond_axol.kinematics.arm_ik.ArmKinematics`).
         ``obstacles`` (from :meth:`obstacles_for`) keeps every step clear of
@@ -460,6 +478,63 @@ class JogPlanner:
             if best.reached:
                 break
         assert best is not None
+        if restart and not best.reached and obstacles is None:
+            # From where the arm is, IK can stall in a local minimum short of
+            # a pose it reaches from elsewhere (a hand turned to point down
+            # from rest). Try the stored configurations near the pose, the
+            # least travel first, refined with the clearance floors.
+            again = self._solve_from_table(q_now, arm, position, rotation)
+            if again is not None and again.score < best.score - 1e-6:
+                best = again
+        return best
+
+    def _solve_from_table(
+        self,
+        q_now: np.ndarray,
+        arm: Arm,
+        position: np.ndarray,
+        rotation: np.ndarray,
+    ) -> IkSolution | None:
+        """The configuration reaching ``(position, rotation)`` with the least
+        joint travel from ``q_now``, solved from the kinematics' seed table,
+        or None when none reaches without turning a shoulder further than
+        :data:`_TABLE_MAX_SWING_RAD` (the arm swinging over to another
+        posture is the agent's choice to make, see :meth:`plan_ways`).
+        Place the lift and the fingers first (:meth:`solve` does)."""
+        kin = self._kin
+        own = self.indices(arm)
+        seeds = kin.batch.seeds(arm, position, rotation, _WAY_SEEDS)
+        if not len(seeds):
+            return None
+        ik = kin.batch.solve(seeds, arm, position, rotation)
+        near = (ik.position_error <= REACH_POS_TOLERANCE_M) & (
+            ik.orientation_error <= REACH_ORI_TOLERANCE_RAD
+        )
+        turn = np.abs(ik.q - q_now[own])
+        swing = turn[:, _SWING_JOINTS].max(axis=1)
+        rows = np.flatnonzero(near & (swing <= _TABLE_MAX_SWING_RAD))
+        rows = rows[np.argsort(_travel(turn[rows]), kind="stable")]
+        best: IkSolution | None = None
+        best_cost = math.inf
+        for row in rows[:_TABLE_REFINES]:
+            start = q_now.copy()
+            start[own] = ik.q[row]
+            result = kin.solve(start, arm, (position, rotation))
+            solution = IkSolution(
+                q=result.q,
+                tip=result.tip,
+                position_error=result.position_error,
+                orientation_error=result.orientation_error,
+            )
+            moved = np.abs(np.asarray(solution.q, np.float64)[own] - q_now[own])
+            if (
+                not solution.reached
+                or moved[_SWING_JOINTS].max() > _TABLE_MAX_SWING_RAD
+            ):
+                continue
+            cost = float(_travel(moved[None])[0])
+            if cost < best_cost:
+                best, best_cost = solution, cost
         return best
 
     def solve_clear(
@@ -473,6 +548,7 @@ class JogPlanner:
         grip: tuple[float, float] | None = None,
         obstacles: Obstacles | None = None,
         free: IkSolution | None = None,
+        restart: bool = False,
     ) -> tuple[IkSolution, IkSolution]:
         """The closest configuration to ``target`` that keeps clear of
         ``obstacles`` (from :meth:`obstacles_for`), and the closest without
@@ -489,9 +565,12 @@ class JogPlanner:
         the surface's edge instead.
         The two are the same object when ``obstacles`` changed nothing.
         ``free``: the pose without obstacles, when it is known already.
+        ``restart``: see :meth:`solve` (for the pose without obstacles).
         """
         if free is None:
-            free = self.solve(q_now, arm, target, lift_raised, seed=seed, grip=grip)
+            free = self.solve(
+                q_now, arm, target, lift_raised, seed=seed, grip=grip, restart=restart
+            )
         if obstacles is None or self._kin.keeps_clear(q_now, free.q, obstacles):
             return free, free
         clear = self.solve(
@@ -733,6 +812,7 @@ class JogPlanner:
         grip: tuple[float, float] | None = None,
         obstacles: Obstacles | None = None,
         budget: Budget | None = None,
+        restart: bool = False,
     ) -> JogPlan:
         """IK for each arm's target, then one collision-aware trajectory
         that moves them together.
@@ -744,7 +824,9 @@ class JogPlanner:
         them too: when the straight path runs into them, the arms go up over
         them (see :meth:`_detours`), or round them (one arm only, see
         :func:`~.ways.roadmap_way`), as far as ``budget`` allows. Each arm
-        they stop short is marked ``blocked``.
+        they stop short is marked ``blocked``. ``restart``: an arm whose IK
+        stalls short of its pose from where it is starts again from the seed
+        table (see :meth:`solve`).
         """
         if not targets:
             raise ValueError("plan_arms needs at least one target")
@@ -772,6 +854,7 @@ class JogPlanner:
                 seed=seeds.get(arm),
                 grip=grip,
                 obstacles=scene,
+                restart=restart,
             )
             own = self.indices(arm)
             goal[own] = solutions[arm].q[own]

@@ -978,6 +978,10 @@ class JogController(TwoArmMoves):
                 seeds={arm: self._seed(arm, q_now) for arm in poses},
                 grip=grip,
                 obstacles=obstacles,
+                # A pose IK misses from where the arm is (a local minimum)
+                # may be reached in another posture. The agent's one-arm
+                # moves choose among postures themselves (_plan_ways).
+                restart=True,
             )
         with self._lock:
             # Only the latest plan can be executed.
