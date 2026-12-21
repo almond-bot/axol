@@ -108,6 +108,14 @@ def _model_gripper_joints(kinematics: object) -> GripperJoints | None:
 # Seconds without a hold command before a source counts as gone. The page
 # sends one every 50 ms; this rides out a dropped frame or two.
 HOLD_TIMEOUT_S = 0.25
+# The same for a source holding nothing, while nothing navigates. A browser
+# runs a hidden tab's timers about once a second, so a page left open in the
+# background sends its idle hold at 1 Hz: on the 0.25 s timeout it dropped
+# out and came back every second, and Jelly saw its command source go silent
+# and live again each time. Dropping an idle source stops nothing (it drives
+# zeros), so it may stay longer; a held control keeps the short deadman, and
+# so does an idle page watching navigation.
+IDLE_HOLD_TIMEOUT_S = 2.5
 # The most a joint's torque may be off gravity while a gripper works in contact
 # (Nm, JogController.allow_contact): past it the arms go limp.
 CONTACT_MAX_NM = 24.0
@@ -869,8 +877,12 @@ class JogController(TwoArmMoves):
             return self._effective_hold_locked(now)
 
     def _effective_hold_locked(self, now: float) -> HoldCommand | None:
+        idle_timeout = (
+            HOLD_TIMEOUT_S if self._autopilot is not None else IDLE_HOLD_TIMEOUT_S
+        )
         for name, source in list(self._sources.items()):
-            if now - source.at > HOLD_TIMEOUT_S:
+            timeout = HOLD_TIMEOUT_S if source.command.engaged else idle_timeout
+            if now - source.at > timeout:
                 del self._sources[name]
                 if source.command.engaged:
                     self._dead_until = now + HOLD_TIMEOUT_S

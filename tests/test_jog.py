@@ -21,6 +21,7 @@ from almond_axol.jog.controller import HoldCommand
 from almond_axol.jog.session import (
     _IDLE,
     HOLD_TIMEOUT_S,
+    IDLE_HOLD_TIMEOUT_S,
     NAV_LINK_GRACE_S,
     JogError,
     JogSession,
@@ -1251,6 +1252,34 @@ class JogAutopilotTest(unittest.TestCase):
             thread.join(5)
         self.assertIn("Stopped: Teleop stopped.", pilot.messages)
 
+    def test_only_an_idle_source_outside_navigation_outlives_the_deadman(
+        self,
+    ) -> None:
+        def controller() -> Any:
+            session = JogSession(
+                HardwareBackend(_FakeAxol(), _FakeJelly()), _FakePlanner, rate=200.0
+            )
+            session._backend._jelly_open = True
+            return session.controller
+
+        # An idle page that sends once a second stays a source.
+        idle = controller()
+        idle.hold(0.0, 0.0, 0.0, 0)
+        now = time.monotonic()
+        self.assertIsNotNone(idle.effective_hold(now + 1.2))
+        self.assertIsNone(idle.effective_hold(now + IDLE_HOLD_TIMEOUT_S + 0.1))
+        # A held control keeps the short deadman.
+        held = controller()
+        held.hold(0.5, 0.0, 0.0, 0)
+        self.assertIsNone(held.effective_hold(time.monotonic() + HOLD_TIMEOUT_S + 0.1))
+        # So does an idle page while navigation drives the base.
+        watching = controller()
+        watching.set_autopilot(_FakeAutopilot((0.2, 0.0, 0.0)))
+        watching.hold(0.0, 0.0, 0.0, 0)
+        self.assertIsNone(
+            watching.effective_hold(time.monotonic() + HOLD_TIMEOUT_S + 0.1)
+        )
+
     def test_a_new_goal_replaces_the_old_driver(self) -> None:
         session = JogSession(
             HardwareBackend(_FakeAxol(), _FakeJelly()), _FakePlanner, rate=200.0
@@ -1297,6 +1326,39 @@ class HardwareBackendTest(unittest.TestCase):
             stop.set()
             thread.join(5)
         self.assertTrue(axol.exited and jelly.disabled)
+
+    def test_a_page_in_a_background_tab_keeps_jelly_fed(self) -> None:
+        # A browser runs a hidden tab's timers about once a second, so a
+        # page left open behind another tab sends its idle hold at 1 Hz.
+        # Jelly must see one steady command source, not one that goes
+        # silent and comes back every second.
+        axol, jelly = _FakeAxol(), _FakeJelly()
+        session = JogSession(HardwareBackend(axol, jelly), _FakePlanner, rate=200.0)
+        thread, stop = _start(session)
+        try:
+            session.hold(0.0, 0.0, 0.0, 0)
+            self.assertTrue(_wait(lambda: len(jelly.commands) > 0))
+            gaps: list[float] = []
+            last_count, last_change = len(jelly.commands), time.monotonic()
+            next_hold = time.monotonic() + 1.0
+            end = time.monotonic() + 2.6
+            while time.monotonic() < end:
+                now = time.monotonic()
+                if now >= next_hold:
+                    session.hold(0.0, 0.0, 0.0, 0)
+                    next_hold = now + 1.0
+                count = len(jelly.commands)
+                if count != last_count:
+                    gaps.append(now - last_change)
+                    last_count, last_change = count, now
+                time.sleep(0.01)
+            gaps.append(time.monotonic() - last_change)
+            # Jelly counts its source silent after 200 ms.
+            self.assertLess(max(gaps), 0.15)
+            self.assertEqual(jelly.commands[-1], (0.0, 0.0, 0.0, 0))
+        finally:
+            stop.set()
+            thread.join(5)
 
     def test_stop_drives_the_arms_to_rest_before_disabling(self) -> None:
         axol = _FakeAxol()
