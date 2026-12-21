@@ -806,8 +806,9 @@ COMMANDS: dict[str, CommandDef] = {
         "tune.factory",
         "Factory calibration",
         "Measure friction and gravity for all 14 joints, on both arms at the same "
-        "time, starting at the wrists. Takes about 50 minutes. Run it before Joint "
-        "Tracker calibration. On "
+        "time, starting at the wrists. Then each arm holds a few poses and the "
+        "run reports how accurately it holds a pose. Takes about 1 hour. Run it "
+        "before Joint Tracker calibration. On "
         "Axol on Jelly, Jelly's wheels are held in place. The result is saved to "
         "this robot's calibration, and uploaded to the cloud when an upload key is "
         "set.",
