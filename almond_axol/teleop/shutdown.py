@@ -52,6 +52,8 @@ OUTCOME_MESSAGES: dict[str, str] = {
     "where they stopped, with the motors on.",
     "failed": "The path for the park was refused. The arms are holding where "
     "they stopped, with the motors on.",
+    "missed": "The arms did not reach the park pose. They are holding where "
+    "they stopped, with the motors on.",
 }
 
 # What the operator does next with arms left holding after a park that did
@@ -61,6 +63,12 @@ HELD_HINT = "To lower the arms, start Gravity comp and guide them down by hand."
 # How long a park that stopped early streams the measured-pose hold before
 # returning, so the command the motors keep after release is that hold.
 _HOLD_SETTLE_S = 0.2
+
+# A park counts as done only when every measured arm joint is this close to
+# where its last leg went (rad). A park whose commands never reached the
+# motors (refused by the step guard as too far from where the arms are)
+# plays out on paper only; turning the torque off then drops the arms.
+_ARRIVED_TOL_RAD = 0.2
 
 
 def park_held(outcome: str) -> bool:
@@ -185,8 +193,11 @@ async def park_arms(
     stopped instead. Tracking is blocked for the whole park; the grips and
     the headset's reset button are ignored.
 
-    Returns ``"done"``, ``"contact"``, ``"timeout"``, ``"aborted"`` or
-    ``"failed"`` (see :data:`OUTCOME_MESSAGES`). On any outcome but
+    Returns ``"done"``, ``"contact"``, ``"timeout"``, ``"aborted"``,
+    ``"failed"`` or ``"missed"`` (see :data:`OUTCOME_MESSAGES`): ``"done"``
+    only when the measured joints are at the last leg's goal
+    (:func:`arrived`), ``"missed"`` when the legs played out but the arms
+    are not there. On any outcome but
     ``"done"`` the arms are left commanded to hold their measured pose
     (:meth:`VRTeleopCore.hold_measured_pose`, streamed for
     :data:`_HOLD_SETTLE_S`), and the caller must release the robot with the
@@ -238,11 +249,51 @@ async def park_arms(
                     exc_info=True,
                 )
             raise
+        if outcome == "done" and not arrived(core, legs[-1][0], get_positions):
+            _logger.warning(
+                "The park played out but the arms are not at its %s pose.",
+                legs[-1][0],
+            )
+            outcome = "missed"
         if park_held(outcome):
             await _hold_where_they_are()
         return outcome
     finally:
         core.unblock_engage()
+
+
+def arrived(
+    core: VRTeleopCore,
+    goal: str,
+    get_positions: Callable[[], tuple[np.ndarray | None, np.ndarray | None]],
+) -> bool:
+    """Whether the measured arms are at a park leg's ``goal`` (``"rest"``:
+    where the last return to rest ended, or ``"zero"``), every joint within
+    :data:`_ARRIVED_TOL_RAD`. False when it can't tell: no reading, or no
+    rest pose known yet."""
+    try:
+        left, right = get_positions()
+    except Exception:  # noqa: BLE001 - unknown is not arrived
+        _logger.warning("Could not read the arms to check the park.", exc_info=True)
+        return False
+    if goal == "zero":
+        target = np.zeros(14, dtype=np.float64)
+    else:
+        rest = core.rest_target
+        if rest is None:
+            return False
+        target = np.asarray(rest, dtype=np.float64)
+    checked = False
+    for arm, span in ((left, slice(0, 7)), (right, slice(7, 14))):
+        if arm is None:
+            continue
+        q = np.asarray(arm, dtype=np.float64)[:7]
+        if not np.all(np.isfinite(q)):
+            return False
+        if float(np.max(np.abs(q - target[span]))) > _ARRIVED_TOL_RAD:
+            return False
+        checked = True
+    return checked
 
 
 async def _play_legs(

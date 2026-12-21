@@ -88,6 +88,9 @@ _FINE_SLEEP = 0.0015
 # How long teardown waits for the arms to report their positions before it
 # treats the bus as gone and skips the return-to-rest.
 _BUS_PROBE_TIMEOUT_S = 0.5
+# An arm measured further than this (rad, any joint) from where the last
+# return to rest ended is away from rest, whatever moved it.
+_AWAY_FROM_REST_RAD = 0.05
 
 # With the arm motors off (VRTeleopConfig.start_motors), how often the loop
 # reads where the arms hang, for the IK solver, the headset and the 3D scene,
@@ -827,8 +830,13 @@ class VRTeleop:
     async def _turn_motors_off(self) -> None:
         """Move the arms to rest, then disable the arm motors."""
         if self._arbiter is not None:
+            # Stop the page's move but keep its hold: the park's first leg
+            # takes the arms over from the pose the page holds them at (the
+            # handover), never from this core's own stale target. Letting
+            # go here would have the core command where it last was itself.
             self._arbiter.cancel()
-            self._arbiter.release_page_arms()
+            if self._arbiter.sync_needed():
+                self._core.note_arms_moved()
         if self._motors_held:
             # The park plans from where the arms hold; it needs the IK.
             self._motors_held = False
@@ -850,6 +858,8 @@ class VRTeleop:
             return
         self._motors_on = False
         self._core.pause_ik()
+        if self._arbiter is not None:
+            self._arbiter.release_page_arms()
         left, right = await self._read_arms()
         self._core.resync_to_positions(left, right)
         _logger.info("Arm motors off.")
@@ -1231,6 +1241,23 @@ class VRTeleop:
             return False
         return bool(self._core.is_resetting or not self._core.at_rest)
 
+    def _away_from_rest(
+        self, left: np.ndarray | None, right: np.ndarray | None
+    ) -> bool:
+        """Whether a measured arm is off the pose the last return to rest
+        ended at (False before any). The core's own flag follows only the
+        moves it knows of."""
+        rest = self._core.rest_target
+        if rest is None:
+            return False
+        for arm, span in ((left, slice(0, 7)), (right, slice(7, 14))):
+            if arm is None:
+                continue
+            q = np.asarray(arm, dtype=np.float64)[:7]
+            if float(np.max(np.abs(q - rest[span]))) > _AWAY_FROM_REST_RAD:
+                return True
+        return False
+
     async def _park_arms(self) -> bool:
         """Park the arms — rest, then zero — before the torque comes off.
 
@@ -1267,8 +1294,6 @@ class VRTeleop:
         if self._core.ik_paused:
             return False
         park_to_zero = bool(self._config.park_to_zero)
-        if self._core.at_rest and not self._core.is_resetting and not park_to_zero:
-            return False
         if self._ik_process is None or not self._ik_process.is_alive():
             return False
         if self._ik_thread is None or not self._ik_thread.is_alive():
@@ -1279,6 +1304,12 @@ class VRTeleop:
                 self._robot.get_positions(), timeout=_BUS_PROBE_TIMEOUT_S
             )
             if left is None and right is None:
+                return False
+            if self._away_from_rest(left, right):
+                # Measured off the rest pose (another source moved them):
+                # the park must start with the return to rest.
+                self._core.note_arms_moved()
+            if self._core.at_rest and not self._core.is_resetting and not park_to_zero:
                 return False
         except BaseException:
             # The bus no longer reports a pose: nothing to plan a park from.

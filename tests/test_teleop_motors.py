@@ -110,6 +110,7 @@ def _arbiter() -> SimpleNamespace:
     return SimpleNamespace(
         cancel=Mock(),
         release_page_arms=Mock(),
+        sync_needed=Mock(return_value=False),
         controller=SimpleNamespace(follow=Mock()),
     )
 
@@ -294,6 +295,30 @@ class TeleopMotorsTest(unittest.IsolatedAsyncioTestCase):
         assert order == ["park"]
         assert teleop._robot.calls[:2] == ["disable", "connect"]
         assert teleop._core.calls == ["pause_ik", "resync"]
+        # The page lets go of the arms only once the motors are off: the
+        # park takes them over from the pose it holds.
+        teleop._arbiter.release_page_arms.assert_called_once()
+
+    async def test_a_page_holding_the_arms_marks_them_away_from_rest(self) -> None:
+        teleop = _teleop()
+        teleop._arbiter = _arbiter()
+        teleop._arbiter.sync_needed.return_value = True
+        released: list[bool] = []
+
+        async def park() -> bool:
+            released.append(teleop._arbiter.release_page_arms.called)
+            return True  # stopped early: the motors stay on
+
+        teleop._park_arms = park  # type: ignore[method-assign]
+        moved = Mock()
+        teleop._core.note_arms_moved = moved
+
+        state = await _switch(teleop, False)
+
+        moved.assert_called_once()
+        assert released == [False]
+        assert state["on"] is True
+        teleop._arbiter.release_page_arms.assert_not_called()
 
     async def test_a_park_that_stops_early_keeps_the_motors_on(self) -> None:
         teleop = _teleop()
