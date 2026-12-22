@@ -197,6 +197,15 @@ class FactoryBothArmsTest(unittest.TestCase):
         self.assertEqual(len([e for e in events if e[1] == "hold"]), 2)
         self.assertIn("shoulder_2, shoulder_1", out)
 
+    def test_the_held_poses_can_run_alone(self) -> None:
+        events, torque_off, out = self._run(_args(held_poses_only=True))
+        self.assertFalse([e for e in events if e[1] == "start"])
+        self.assertEqual(len([e for e in events if e[1] == "hold"]), 2)
+        self.assertEqual(sorted(torque_off), ["left", "right"])
+        self.assertIn("held poses only", out)
+        with self.assertRaises(SystemExit):
+            self._run(_args(held_poses_only=True, joints=["elbow"]))
+
     def test_shoulder_3_stays_alone_when_joints_are_skipped(self) -> None:
         events, _, _ = self._run(_args(joints=["wrist_1", "shoulder_3"]))
         for side, other in (("left", "right"), ("right", "left")):

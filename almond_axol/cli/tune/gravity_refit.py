@@ -83,7 +83,9 @@ def run(args: argparse.Namespace) -> None:
                 "poses from the page or the agent, then run this again."
             )
             continue
-        fit = fit_arm_gravity(poses, side == "left", cfg)
+        # The settles carry one-sided friction, which would end up in the
+        # motors' torque offsets: keep the ones tune.factory measured.
+        fit = fit_arm_gravity(poses, side == "left", cfg, fit_offsets=False)
         for line in summarize(fit):
             print(line)
         if not fit.accepted:

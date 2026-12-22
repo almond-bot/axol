@@ -91,20 +91,41 @@ class FitTest(unittest.TestCase):
         cfg = AxolConfig()
         fit = ag.fit_arm_gravity(_poses(cfg, noise=0.05), LEFT, cfg)
         self.assertFalse(fit.accepted)
-        self.assertIn("not a clear improvement", fit.reason)
+        self.assertIn("already predict", fit.reason)
 
-    def test_an_implausible_change_is_refused(self) -> None:
+    def test_a_motor_offset_is_not_taken_for_a_link_weight(self) -> None:
+        """A sweep fitted against a wrong model leaves a false offset (1 Nm on
+        one robot's shoulder_2). The links are right, so only it may change."""
+        cfg = AxolConfig()
+        arm = cfg.left
+        friction = replace(arm.shoulder_2.friction, fo=arm.shoulder_2.friction.fo + 1.0)
+        wrong = replace(
+            cfg,
+            left=replace(arm, shoulder_2=replace(arm.shoulder_2, friction=friction)),
+        )
+        fit = ag.fit_arm_gravity(_poses(cfg), LEFT, wrong)
+        self.assertTrue(fit.accepted, fit.reason)
+        self.assertAlmostEqual(
+            fit.offsets[1], cfg.left.shoulder_2.friction.fo, delta=0.2
+        )
+        for link in fit.links:
+            self.assertLess(link.com_shift_m, 0.015, link.joint)
+        kept = ag.fit_arm_gravity(_poses(cfg), LEFT, wrong, fit_offsets=False)
+        np.testing.assert_allclose(kept.offsets, ag._offsets(wrong, LEFT), atol=1e-4)
+
+    def test_a_large_change_is_kept_and_pointed_out(self) -> None:
         cfg = AxolConfig()
         poses = _poses(cfg)
         # Something pushing on the arm: 3 Nm on the elbow in every pose.
         pushed = [replace(p, tau=p.tau + np.eye(7)[3] * 3.0) for p in poses]
         with (
-            mock.patch.object(ag, "MAX_COM_SHIFT_M", 0.005),
-            mock.patch.object(ag, "MAX_MASS_CHANGE", 0.05),
+            mock.patch.object(ag, "LARGE_COM_SHIFT_M", 0.005),
+            mock.patch.object(ag, "LARGE_OFFSET_NM", 1.0),
         ):
             fit = ag.fit_arm_gravity(pushed, LEFT, cfg)
-        self.assertFalse(fit.accepted)
-        self.assertRegex(fit.reason, "beyond")
+        self.assertTrue(fit.accepted, fit.reason)
+        self.assertTrue([n for n in fit.notes if n.startswith("elbow needs")])
+        self.assertIn("Large change: elbow", "\n".join(ag.summarize(fit)))
 
     def test_accuracy_turns_torque_error_into_degrees_and_mm(self) -> None:
         cfg = AxolConfig()
@@ -197,10 +218,14 @@ class HoldPhaseTest(unittest.TestCase):
         results, saved, out = self._run(None)
         self.assertIn("Whole-arm gravity fit saved.", out)
         self.assertTrue(saved)
-        wrist = [k for a, k in saved if a[1] == "wrist_3"]
+        wrist = [k for a, k in saved if a[1] == "wrist_3" and "mass" in k]
         self.assertTrue(wrist)
         self.assertGreater(wrist[0]["mass"], AxolConfig().left.wrist_3.mass)
         self.assertIn("mass", results["wrist_3"])
+        # The motors' offsets are saved with the links they were fitted with.
+        offsets = [k["friction"] for _, k in saved if "friction" in k]
+        self.assertEqual(len(offsets), 7)
+        self.assertIn("fo", results["elbow"]["friction"])
         self.assertIn("Accuracy check", out)
         # The two-sided holds cancel the friction: the fit isn't thrown by it,
         # and the band is reported.
@@ -213,8 +238,21 @@ class HoldPhaseTest(unittest.TestCase):
         self.assertFalse(saved)
         self.assertFalse(results)
         self.assertNotIn("Whole-arm gravity fit", out)
-        # The model isn't corrected, so the check fails and says what to do.
-        self.assertIn("Accuracy check: FAIL", out)
+        self.assertIn("Accuracy check", out)
+
+    def test_an_error_friction_cannot_explain_is_warned_about(self) -> None:
+        cfg = AxolConfig()
+        for band, warned in ((0.0, True), (2.0, False)):
+            poses = [replace(p, band=np.full(7, band)) for p in _poses(_truth(cfg))]
+            out = io.StringIO()
+            with (
+                mock.patch.object(factory, "AxolConfig", lambda: cfg),
+                redirect_stdout(out),
+            ):
+                self.assertEqual(
+                    factory._report_accuracy(poses, LEFT, "left"), not warned
+                )
+            self.assertEqual("larger than friction" in out.getvalue(), warned)
 
 
 class HoldPosesTest(unittest.TestCase):

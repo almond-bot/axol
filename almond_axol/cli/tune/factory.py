@@ -82,6 +82,7 @@ import contextvars
 import math
 import sys
 import threading
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -142,9 +143,9 @@ _HOLD_APPROACH = math.radians(1.5)
 _HOLD_SETTLE_S = 1.0
 _HOLD_MEASURE_S = 1.0
 _HOLD_HZ = 50.0
-# The accuracy check passes when gravity error alone moves the gripper at
-# most this far at any held pose.
-_ACCURACY_PASS_MM = 1.0
+# Gravity error that moves the gripper less than this is never worth a
+# warning, however little friction the arm has.
+_ACCURACY_OK_MM = 1.0
 
 # How hard each closed gripper is held shut during the run (Nm at the motor).
 _GRIPPER_HOLD_NM = 0.5
@@ -621,12 +622,33 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         help="Skip the last step: holding poses to fit the whole arm's gravity "
         "and check how accurately it holds a pose (about 5 min per arm).",
     )
+    p.add_argument(
+        "--held-poses-only",
+        action="store_true",
+        help="Skip the sweeps: only hold the poses, fit the whole arm's gravity "
+        "and check how accurately it holds a pose (about 5 min).",
+    )
     p.set_defaults(func=run)
 
 
 def run(args: argparse.Namespace) -> None:
     """Run the full factory-calibration session."""
     asyncio.run(_run(args))
+
+
+def _note_unused_sweep_fit(
+    exc: RuntimeError, args: argparse.Namespace | None = None
+) -> None:
+    """One link can't explain a load that is spread over several: the
+    whole-arm fit from the held poses sets the gravity instead."""
+    if args is None or getattr(args, "held_poses", True):
+        print(
+            "  Gravity: this joint's sweep alone can't tell which link the load "
+            "is on. The held poses at the end will set it."
+        )
+    else:
+        print(f"  ! Gravity not updated: {exc}")
+        print("    Run without --no-held-poses to fit the whole arm's gravity.")
 
 
 async def _calibrate_joint(
@@ -724,11 +746,7 @@ async def _calibrate_joint(
             except RuntimeError as exc:
                 # An implausible fit means bad sweep data — keep the CAD CoM but
                 # don't lose the friction fit over it.
-                print(f"  ! Gravity fit rejected: {exc}")
-                print(
-                    "    Keeping this joint's current gravity values. A few rejected "
-                    "joints are normal, mostly elbow and wrist_1."
-                )
+                _note_unused_sweep_fit(exc, args)
 
         com_fit = None
         if gravity_fit is not None:
@@ -901,11 +919,7 @@ async def _calibrate_joint_slow(
             try:
                 gravity_fit = fit_com(q_bins, tau_meas, joint, is_left, other_targets)
             except RuntimeError as exc:
-                print(f"  ! Gravity fit rejected: {exc}")
-                print(
-                    "    Keeping this joint's current gravity values. A few rejected "
-                    "joints are normal, mostly elbow and wrist_1."
-                )
+                _note_unused_sweep_fit(exc, args)
                 gravity_fit = None
             if gravity_fit is not None:
                 com_fit, fo, tau_before, tau_after = gravity_fit
@@ -1074,7 +1088,8 @@ def _production_kp(side_str: str) -> np.ndarray:
 
 
 def _report_accuracy(poses: list[Any], is_left: bool, side_str: str) -> bool:
-    """Print the accuracy check; True when it passes."""
+    """Print the accuracy check; True when the gravity error is no larger
+    than what friction can add."""
     from ...tuning.arm_gravity import accuracy
 
     kp = _production_kp(side_str)
@@ -1091,14 +1106,13 @@ def _report_accuracy(poses: list[Any], is_left: bool, side_str: str) -> bool:
         f"mean {float(np.mean([r.tip_gravity_mm for r in rows])):.1f} mm"
     )
     print(f"    friction can add up to {band:.1f} mm either way")
-    ok = worst.tip_gravity_mm <= _ACCURACY_PASS_MM
-    if ok:
-        print(f"  Accuracy check: PASS (within {_ACCURACY_PASS_MM:g} mm)")
-    else:
+    # Friction alone can stop the arm anywhere inside its band, so a gravity
+    # error smaller than that is as good as these poses can show.
+    ok = worst.tip_gravity_mm <= max(_ACCURACY_OK_MM, band)
+    if not ok:
         print(
-            f"  ! Accuracy check: FAIL ({worst.tip_gravity_mm:.1f} mm, limit "
-            f"{_ACCURACY_PASS_MM:g} mm). Check what is mounted on the wrist and "
-            "its mass, then run tune.factory again."
+            "  ! The gravity error is larger than friction explains. Check what is "
+            "mounted on the wrist and its mass, then run tune.factory again."
         )
     return ok
 
@@ -1147,6 +1161,7 @@ async def _hold_phase(
                     entry = results.setdefault(link.joint.value, {})
                     entry["com"] = list(com)
                     entry["mass"] = mass
+                _save_offsets(fit.offsets, is_left, results, hub_serial)
                 print("  Whole-arm gravity fit saved.")
             else:
                 print(f"  Whole-arm gravity fit not saved: {fit.reason}.")
@@ -1155,8 +1170,29 @@ async def _hold_phase(
     await asyncio.to_thread(fit_and_save)
 
 
+def _save_offsets(
+    offsets: np.ndarray,
+    is_left: bool,
+    results: dict[str, dict[str, Any]],
+    hub_serial: str,
+) -> None:
+    """Save each joint's fitted torque offset into its friction values: it
+    and the gravity model were solved together, so they go together."""
+    side_str = "left" if is_left else "right"
+    arm = getattr(AxolConfig(), side_str)
+    for joint, offset in zip(ARM_JOINTS, offsets):
+        friction = asdict(getattr(arm, joint.value).friction)
+        friction["fo"] = round(float(offset), 4)
+        update_joint_calibration(
+            side_str, joint.value, friction=friction, hub_serial=hub_serial
+        )
+        results.setdefault(joint.value, {})["friction"] = friction
+
+
 def _joint_order(args: argparse.Namespace | None) -> tuple[Joint, ...]:
     """The joints to sweep, distal to proximal whatever order they came in."""
+    if getattr(args, "held_poses_only", False):
+        return ()
     names = getattr(args, "joints", None)
     if not names:
         return _CAL_ORDER
@@ -1344,6 +1380,12 @@ async def _run(args: argparse.Namespace) -> None:
         args.velocities = (
             SLOW_VELOCITIES_DEG if args.profile == "slow" else DEFAULT_VELOCITIES_DEG
         )
+    if getattr(args, "held_poses_only", False) and (
+        getattr(args, "joints", None) or not getattr(args, "held_poses", True)
+    ):
+        raise SystemExit(
+            "ERROR: --held-poses-only can't be used with --joints or --no-held-poses."
+        )
     velocities_rad = [math.radians(v) for v in args.velocities]
     sides = {
         "both": [("left", args.left_channel), ("right", args.right_channel)],
@@ -1372,6 +1414,7 @@ async def _run(args: argparse.Namespace) -> None:
     creds = supabase_credentials()
     order = _joint_order(args)
     swept = "all joints" if order == _CAL_ORDER else ", ".join(j.value for j in order)
+    swept = swept or "held poses only"
     print(f"\nAxol factory calibration — friction + gravity, {swept}")
     together = len(sides) == 2 and not getattr(args, "one_arm_at_a_time", False)
     arms = ", ".join(s for s, _ in sides)

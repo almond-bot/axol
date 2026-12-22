@@ -18,9 +18,18 @@ the static friction, the same way the sweeps average their forward and
 backward passes. Half their difference is the friction band each joint can
 stick inside, reported as the accuracy limit friction leaves.
 
-The prior keeps what the poses can't see at its current value, and the fit
-is only kept when it predicts poses it wasn't fitted on better than the
-current model (cross-validated by pose group).
+Each joint's constant torque offset (``fo``, a property of its motor and
+gearbox) is solved for in the same step. The sweeps estimate it against a
+gravity model that isn't corrected yet, so it soaks up gravity error: one
+robot's shoulder_2 got +1.0 Nm that way, and a fit that took it as given
+had to move a link's CoM 116 mm to compensate. Solved together, the offset
+came out at -0.1 Nm and no CoM moved more than 30 mm, and the torque error
+on poses left out of the fit fell from 0.53 to 0.35 Nm.
+
+The prior keeps what the poses can't see at its current value. The fit is
+kept whenever it predicts poses it wasn't fitted on better than the current
+model (cross-validated by pose group); an unusually large change is
+reported, not refused.
 """
 
 from __future__ import annotations
@@ -36,19 +45,20 @@ from ..robot.config import AxolConfig
 from ..robot.gravity import GravityCompensator
 
 #: Per-joint torque noise (Nm) of one two-sided hold average: feedback
-#: quantization plus the friction the average leaves.
-TAU_NOISE_NM = 0.08
+#: quantization plus the friction the average leaves (held-out errors run
+#: 0.2 to 0.35 Nm). Lower chases that friction with the CoMs.
+TAU_NOISE_NM = 0.25
+#: Prior scale on a joint's constant torque offset (Nm).
+OFFSET_PRIOR_NM = 0.5
 #: Prior scale on a link's mass: a fraction of its current mass, with a floor.
 MASS_PRIOR_FRACTION = 0.15
 MASS_PRIOR_MIN_KG = 0.03
 #: Prior scale on a link's CoM (m), as a first moment ``m·c``.
 COM_PRIOR_M = 0.020
-#: Hard limits on what the fit may change: beyond them the data is suspect.
-MAX_MASS_CHANGE = 0.40
-MAX_COM_SHIFT_M = 0.060
-#: The fit is kept only when its cross-validated residual is this much
-#: lower than the current model's.
-MIN_IMPROVEMENT = 0.10
+#: Changes beyond these are pointed out to the operator (and still kept).
+LARGE_MASS_CHANGE = 0.40
+LARGE_COM_SHIFT_M = 0.060
+LARGE_OFFSET_NM = 1.5
 
 _STEP_KG = 0.01
 _STEP_KGM = 0.001
@@ -97,8 +107,14 @@ class ArmGravityFit:
     """Cross-validated RMS over all joints, current model (Nm)."""
     cv_after: float
     """... fitted model, each pose group predicted by a fit without it."""
+    offsets_before: np.ndarray
+    """Per-joint constant torque offset ``fo`` in the current model (Nm)."""
+    offsets: np.ndarray
+    """... fitted (Nm); equal to ``offsets_before`` when not fitted."""
     accepted: bool
     reason: str
+    notes: tuple[str, ...] = ()
+    """Unusually large changes, for the operator to check."""
 
     def changed(self) -> list[LinkFit]:
         return [
@@ -175,9 +191,12 @@ def _solve(
     t: np.ndarray,
     theta0: np.ndarray,
     fixed_mass: frozenset[Joint] = frozenset(),
+    fit_offsets: bool = True,
 ) -> np.ndarray:
-    """Ridge toward ``theta0``: noise ``TAU_NOISE_NM`` on every row."""
-    sigma = _prior_sigma(theta0, fixed_mass)
+    """Ridge toward ``theta0``: noise ``TAU_NOISE_NM`` on every row. The
+    last 7 entries are the joints' torque offsets."""
+    offset_sigma = np.full(7, OFFSET_PRIOR_NM if fit_offsets else 1e-6)
+    sigma = np.concatenate([_prior_sigma(theta0[:-7], fixed_mass), offset_sigma])
     a = np.vstack([y / TAU_NOISE_NM, np.diag(1.0 / sigma)])
     b = np.concatenate([t / TAU_NOISE_NM, theta0 / sigma])
     return np.linalg.lstsq(a, b, rcond=None)[0]
@@ -193,12 +212,14 @@ def fit_arm_gravity(
     is_left: bool,
     cfg: AxolConfig | None = None,
     fixed_mass: frozenset[Joint] | set[Joint] = frozenset(),
+    fit_offsets: bool = True,
 ) -> ArmGravityFit:
     """Fit one arm's link masses and CoMs to ``poses`` (see the module doc).
 
     The torque each joint holds is modelled as its gravity torque plus the
     joint's constant friction offset ``fo``, which the runtime adds the same
-    way. ``fo`` is not refitted. Links in ``fixed_mass`` keep their mass (one
+    way. Both are fitted, so save :attr:`ArmGravityFit.offsets` with the
+    links; ``fit_offsets=False`` keeps the current ``fo``. Links in ``fixed_mass`` keep their mass (one
     the operator weighed and entered); only their CoM is fitted.
     """
     fixed_mass = frozenset(fixed_mass)
@@ -208,11 +229,13 @@ def fit_arm_gravity(
         raise ValueError("need at least 4 held poses")
     qs = np.array([p.q for p in poses], np.float64)
     tau = np.array([p.tau for p in poses], np.float64)
-    target = (tau - _offsets(cfg, is_left)).reshape(-1)
-    y, theta0 = regressor(cfg, is_left, qs)
-    theta = _solve(y, target, theta0, fixed_mass)
-
+    target = tau.reshape(-1)
     n = len(poses)
+    y, links0 = regressor(cfg, is_left, qs)
+    y = np.hstack([y, np.tile(np.eye(7), (n, 1))])
+    theta0 = np.concatenate([links0, _offsets(cfg, is_left)])
+    theta = _solve(y, target, theta0, fixed_mass, fit_offsets)
+
     res_before = (target - y @ theta0).reshape(n, 7)
     res_after = (target - y @ theta).reshape(n, 7)
 
@@ -227,7 +250,7 @@ def fit_arm_gravity(
     for name in names:
         out = np.array([g == name for g in groups])
         rows = np.repeat(~out, 7)
-        theta_cv = _solve(y[rows], target[rows], theta0, fixed_mass)
+        theta_cv = _solve(y[rows], target[rows], theta0, fixed_mass, fit_offsets)
         held_out[out] = (target - y @ theta_cv).reshape(n, 7)[out]
     cv_before = float(np.sqrt(np.mean(res_before**2)))
     cv_after = float(np.sqrt(np.mean(held_out**2)))
@@ -246,41 +269,56 @@ def fit_arm_gravity(
         )
 
     reason = ""
-    for link in links:
-        if link.mass <= 0 or abs(link.mass / link.mass_before - 1) > MAX_MASS_CHANGE:
-            reason = (
-                f"{link.joint.value} mass {link.mass_before:.3f} -> "
-                f"{link.mass:.3f} kg is beyond ±{MAX_MASS_CHANGE:.0%}"
-            )
-            break
-        if link.com_shift_m > MAX_COM_SHIFT_M:
-            reason = (
-                f"{link.joint.value} CoM moves {link.com_shift_m * 1000:.0f} mm, "
-                f"beyond {MAX_COM_SHIFT_M * 1000:.0f} mm"
-            )
-            break
-    if not reason and cv_after > (1 - MIN_IMPROVEMENT) * cv_before:
+    if any(link.mass <= 0 for link in links):
+        reason = "a link's mass came out at zero or less"
+    elif cv_after >= cv_before:
         reason = (
-            f"predicts held-out poses {cv_after:.3f} Nm RMS against the current "
-            f"model's {cv_before:.3f} Nm: not a clear improvement"
+            f"the current values already predict the held poses as well "
+            f"({cv_before:.3f} Nm RMS, against {cv_after:.3f} Nm for the fit)"
         )
+    offsets = theta[-7:]
+    notes = []
+    for link in links:
+        if abs(link.mass / link.mass_before - 1) > LARGE_MASS_CHANGE:
+            notes.append(
+                f"{link.joint.value} mass changed from {link.mass_before:.2f} to "
+                f"{link.mass:.2f} kg"
+            )
+        if link.com_shift_m > LARGE_COM_SHIFT_M:
+            notes.append(
+                f"{link.joint.value} center of mass moved "
+                f"{link.com_shift_m * 1000:.0f} mm"
+            )
+    for j, offset in zip(_LINKS, offsets):
+        if fit_offsets and abs(offset) > LARGE_OFFSET_NM:
+            notes.append(f"{j.value} needs a constant {offset:+.1f} Nm")
     return ArmGravityFit(
         links=tuple(links),
         rms_before=np.sqrt(np.mean(res_before**2, axis=0)),
         rms_after=np.sqrt(np.mean(res_after**2, axis=0)),
         cv_before=cv_before,
         cv_after=cv_after,
+        offsets_before=theta0[-7:],
+        offsets=offsets,
         accepted=not reason,
         reason=reason,
+        notes=tuple(notes),
     )
 
 
 def apply_fit(cfg: AxolConfig, is_left: bool, fit: ArmGravityFit) -> AxolConfig:
-    """``cfg`` with the fitted masses and CoMs on that arm."""
+    """``cfg`` with the fitted masses, CoMs and torque offsets on that arm."""
     theta = []
     for link in fit.links:
         theta += [link.mass, *(link.mass * c for c in link.com)]
-    return _with_params(cfg, is_left, np.asarray(theta))
+    cfg = _with_params(cfg, is_left, np.asarray(theta))
+    side = "left" if is_left else "right"
+    arm = getattr(cfg, side)
+    changes = {}
+    for j, offset in zip(_LINKS, fit.offsets):
+        jc = getattr(arm, j.value)
+        changes[j.value] = replace(jc, friction=replace(jc.friction, fo=float(offset)))
+    return replace(cfg, **{side: replace(arm, **changes)})
 
 
 @dataclass(frozen=True)
@@ -355,6 +393,17 @@ def summarize(fit: ArmGravityFit) -> list[str]:
             f"    {link.joint.value:<10} mass {link.mass_before:.3f} -> "
             f"{link.mass:.3f} kg, CoM shift ({shift[0]:+.0f}, {shift[1]:+.0f}, "
             f"{shift[2]:+.0f}) mm"
+        )
+    if not np.allclose(fit.offsets, fit.offsets_before, atol=1e-4):
+        for name, values in (("before", fit.offsets_before), ("after", fit.offsets)):
+            lines.append(
+                f"    motor torque offset {name + ':':<7} "
+                + " ".join(f"{v:+.2f}" for v in values)
+                + " Nm"
+            )
+    for note in fit.notes:
+        lines.append(
+            f"  ! Large change: {note}. If something touched the arm, run it again."
         )
     return lines
 

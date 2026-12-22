@@ -18,7 +18,7 @@ Each joint sweeps back and forth at several speeds. From one sweep the tool fits
 
 ## Held poses and the accuracy check
 
-After its last sweep, each arm holds a few poses from each sweep, one at a time. It reaches every pose once from above and once from below. The run fits the masses and centers of mass of all seven links at once from the torques the arm holds. It saves the fit only when the fit predicts poses it wasn't fitted on better than the current model. A mass you gave with `--mass` or in the panel stays as you set it.
+After its last sweep, each arm holds a few poses from each sweep, one at a time. It reaches every pose once from above and once from below. The run fits the masses and centers of mass of all seven links at once from the torques the arm holds. It also fits each motor's constant torque offset. The fit is saved when it predicts poses it wasn't fitted on better than the current values. If a value changes by an unusual amount, the run saves it and points it out. A mass you gave with `--mass` or in the panel stays as you set it.
 
 Then the run prints an accuracy check for that arm:
 
@@ -26,7 +26,9 @@ Then the run prints an accuracy check for that arm:
 - How far that puts the gripper from its target, in millimetres.
 - How far friction can add, either way.
 
-The check passes when the gripper error is 1&nbsp;mm or less at every held pose. If it fails, check what is mounted on the wrist and its mass, then calibrate again. Add `--no-held-poses` to skip this step.
+If the gravity error is larger than friction can explain, the run warns you. Check what is mounted on the wrist and its mass, then calibrate again.
+
+Add `--no-held-poses` to skip this step, or `--held-poses-only` to run it without the sweeps.
 
 ## Refitting gravity from normal use
 
@@ -50,7 +52,7 @@ Without a key, the run calibrates this computer only and tells you so. Downloadi
 The upload merges with what is already stored, joint by joint:
 
 - A one-arm run keeps the other arm's values.
-- A joint whose gravity fit is rejected keeps its earlier `com` and `mass`.
+- A joint whose gravity isn't updated keeps its earlier `com` and `mass`.
 - An interrupted run keeps and uploads every joint that finished.
 
 ## Custom end-effectors
@@ -75,7 +77,7 @@ axol tune.factory --mass wrist_3=0.78                                         # 
 axol tune.factory --mass left.wrist_3=1.1 --com left.wrist_3=-0.03,0,-0.14    # one arm, seeded CoM
 ```
 
-A few rejected gravity fits are normal, mostly on `elbow` and `wrist_1`. For a step-by-step walkthrough, and when a rejected fit needs attention, see [After you change the end-effector or add cameras](/guides/axol-calibration#after-you-change-the-end-effector-or-add-cameras).
+One joint's sweep often can't tell which link a load is on. The run says so, and the held poses at the end set the gravity instead. For a step-by-step walkthrough, see [After you change the end-effector or add cameras](/guides/axol-calibration#after-you-change-the-end-effector-or-add-cameras).
 
 ### Keeping a hand-tuned gravity model
 
@@ -112,7 +114,7 @@ The saved calibration holds `friction`, `mass` (kg) and `com` for each joint:
 | `--hub-serial SERIAL` | Robot identity for the upload (default: the attached hub's USB serial) |
 | `--keep-gravity` | Keep the [hand-tuned gravity model](#keeping-a-hand-tuned-gravity-model) from the panel settings. Saves friction only. |
 | `--mass [SIDE.]JOINT=KG` | Link mass for a [custom end-effector or wrist camera](#custom-end-effectors). Overrides the mass in the panel settings. Repeatable. |
-| `--com SIDE.JOINT=X,Y,Z` | Starting link center of mass in metres, uploaded as given if the fit is rejected. Repeatable. |
+| `--com SIDE.JOINT=X,Y,Z` | Starting link center of mass in metres, uploaded as given if the fit isn't used. Repeatable. |
 
 <Note>
   The calibration tools (`tune.factory`, `tune.friction`, `tune.gravity`, `tune.breakaway`) move the arm under impedance control at fixed calibration gains, with gravity fed forward. They never use the motors' firmware position loops or the production gains. Every joint is held before anything moves.

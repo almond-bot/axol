@@ -78,18 +78,16 @@ The calibration measures where each link's weight sits, but it can't measure how
 
 If only one arm changed, set that arm's mass and run `axol tune.factory --arms left` or `--arms right`.
 
-## If a gravity fit is rejected
+## If the run warns about gravity
 
-The run prints `Gravity fit rejected` when the fit would move a joint's center of mass more than 60&nbsp;mm. The joint still gets its friction calibration and keeps its current gravity values. Axol works normally for teleop and data collection.
+One joint's sweep often can't tell which link a load is on. The run says so and moves on, and the held poses at the end set the gravity for the whole arm. This is normal.
 
-A few rejected fits are normal, even on a stock Axol. The `elbow` and `wrist_1` links are light, so their fits are often rejected. Up to half of the 14 joints can be rejected.
+Look into these warnings:
 
-Look into it only when joints that passed before are rejected after a change:
+- **A large change:** the run saves the value and names the joint. If something touched the arm or a cable pulled on it, clear it and calibrate again.
+- **A gravity error larger than friction explains:** check what is mounted on the wrist. If you added weight, [enter the new mass](#after-you-change-the-end-effector-or-add-cameras) and calibrate again.
 
-- **More joints rejected after you added weight to the wrist:** [enter the new mass](#after-you-change-the-end-effector-or-add-cameras) and calibrate again.
-- **Different joints rejected on each run:** check that nothing touches the arm during the sweeps and that no cable catches or pulls.
-
-Each run starts from the last saved values, so a second run can show larger shifts on joints that passed before.
+To repeat only the held poses, run `axol tune.factory --held-poses-only`. It takes about 5 minutes.
 
 ## Share the calibration with other computers
 

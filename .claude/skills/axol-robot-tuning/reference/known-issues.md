@@ -123,6 +123,8 @@ through zero (17% of `fc` at 1 °/s). Lever: `stribeck_gain` A/B (Phase 4).
 ## Calibration
 
 **`! Gravity fit rejected: fitted CoM shift N mm exceeds the 60 mm cap`.**
+(`tune.gravity`, and `tune.factory --no-held-poses`; otherwise the factory's
+whole-arm fit sets the gravity.)
 Benign. The data is fine (measured gravity matches the model to within ~5%
 scale); the fit can only move one link's CoM with its mass fixed, and light
 links (elbow / wrist_1, 0.25 kg) can't absorb a distributed load error. The
