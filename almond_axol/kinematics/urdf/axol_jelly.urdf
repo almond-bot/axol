@@ -18,19 +18,21 @@
      lift_stage, jelly), and the deck (deck). It freezes the base and lift
      at zero, the lift fully raised, and moves the parts the lift leaves
      behind (the deck and the lower column) up to the arms by the live lift
-     height. Each body part is a box or capsule fitted to it, against a
-     capsule fitted to each arm part (ik_collision cylinders are capsules:
-     the radius, and the straight section's length along the origin's z). IK
-     freezes the finger joints at zero and moves the fingers by the live
-     gripper opening. Physics: arm joints carry AxolConfig's measured
-     friction as <dynamics friction> (Coulomb, N·m) and damping (viscous,
-     N·m·s/rad), per arm, and the motors' impedance gains as <drive
-     stiffness> (kp, N·m/rad) and damping (kd, N·m·s/rad): a custom element
-     no importer reads, so set them as each joint's position-drive gains
-     after import. Arm masses and CoMs are AxolConfig's tuned gravity-comp
-     values (the wrist-3 body is split so the gripper, fingers and wrist
-     camera carry their share while the assembly's total mass and CoM stay
-     as tuned); every other mass is an ESTIMATE (Body.masses in the
+     height. The deck has two physics hulls, which leave room for the
+     wheels: its body, cut back at the corners, and its top over the whole
+     outline (deck_body, deck_top). Each body part is a box or capsule
+     fitted to it, against a capsule fitted to each arm part (ik_collision
+     cylinders are capsules: the radius, and the straight section's length
+     along the origin's z). IK freezes the finger joints at zero and moves
+     the fingers by the live gripper opening. Physics: arm joints carry
+     AxolConfig's measured friction as <dynamics friction> (Coulomb, N·m)
+     and damping (viscous, N·m·s/rad), per arm, and the motors' impedance
+     gains as <drive stiffness> (kp, N·m/rad) and damping (kd, N·m·s/rad): a
+     custom element no importer reads, so set them as each joint's position-
+     drive gains after import. Arm masses and CoMs are AxolConfig's tuned
+     gravity-comp values (the wrist-3 body is split so the gripper, fingers
+     and wrist camera carry their share while the assembly's total mass and
+     CoM stay as tuned); every other mass is an ESTIMATE (Body.masses in the
      generator) - replace with measured values. Inertia tensors assume
      uniform density over each part's convex hull. Effort/velocity: arm
      joints keep axol.urdf's values; the rest are estimates. The x-drive's
@@ -972,7 +974,13 @@
         <collision>
             <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
-                <mesh filename="meshes/jelly/jelly__deck_collision.stl" scale="1 1 1" />
+                <mesh filename="meshes/jelly/jelly__deck_body_collision.stl" scale="1 1 1" />
+            </geometry>
+        </collision>
+        <collision>
+            <origin xyz="0 0 0" rpy="0 0 0" />
+            <geometry>
+                <mesh filename="meshes/jelly/jelly__deck_top_collision.stl" scale="1 1 1" />
             </geometry>
         </collision>
         <ik_collision>

@@ -176,6 +176,11 @@ class FittedShapesTest(unittest.TestCase):
                     )
                     pose[:3, 3] = [float(v) for v in o.get("xyz").split()]
                 hulls.append((ref, hull.apply_transform(world @ pose)))
+        # Jelly's deck is two hulls, with room for the wheels, and one IK box
+        # fitted to both.
+        deck = [h for ref, h in hulls if "jelly__deck_" in ref]
+        if deck:
+            hulls.append(("deck", trimesh.util.concatenate(deck).convex_hull))
         for ref, hull in hulls:
             with self.subTest(
                 model=model.value, gripper=gripper, jelly=jelly, part=ref

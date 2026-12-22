@@ -67,11 +67,11 @@ the export runs it)::
     uv run python scripts/build_urdfs.py --hidden-lift \\
         almond_axol/kinematics/urdf/axol_jelly_v2*.urdf
 
-``--wheel-wells`` does the same for the room Jelly v2's deck hulls leave
+``--wheel-wells`` does the same for the room the Jellys' deck hulls leave
 around the wheels (see :func:`cut_wheel_wells`; a build runs it too)::
 
     uv run python scripts/build_urdfs.py --wheel-wells \\
-        almond_axol/kinematics/urdf/axol_jelly_v2*.urdf
+        almond_axol/kinematics/urdf/axol_jelly*.urdf
 """
 
 from __future__ import annotations
@@ -386,12 +386,18 @@ JELLY = Body(
         "sections (base, lift_stage, jelly), and the deck (deck). It freezes "
         "the base and lift at zero, the lift fully raised, and moves the "
         "parts the lift leaves behind (the deck and the lower column) up to "
-        "the arms by the live lift height."
+        "the arms by the live lift height. The deck has two physics hulls, "
+        "which leave room for the wheels: its body, cut back at the corners, "
+        "and its top over the whole outline (deck_body, deck_top)."
     ),
     planar=True,
     wheel_offset=0.2158,
     lift_spec=JELLY_LIFT_SPEC,
     base_on_floor=True,
+    # The wheels' hulls turn within 64.8 mm of their axles (up to 128.3 mm
+    # high) and reach in to |x| + |y| = 431.7 mm: 3.7 mm below the deck's top
+    # piece and 5.4 mm outside its body.
+    wheel_wells=(0.424, 0.132),
 )
 
 # Jelly v2: a smaller base (500 mm square, wheels 183.5 mm from the
@@ -2669,7 +2675,6 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
         draw_hidden_lift(variant.output)
     if body.wheel_wells:
         cut_wheel_wells(variant.output)
-        drop_whole_deck(variant)
 
 
 # -- the lift's hidden sections ---------------------------------------------------
@@ -2738,8 +2743,8 @@ def draw_hidden_lift(path: Path) -> None:
 DECK_PIECES = ("deck_body", "deck_top")
 
 
-def _deck_ref(variant: Variant, piece: str) -> str:
-    return f"{variant.mesh_subdir}/jelly__{piece}_collision.stl"
+def _deck_file(piece: str) -> str:
+    return f"jelly__{piece}_collision.stl"
 
 
 def _cut(
@@ -2772,12 +2777,14 @@ def cut_wheel_wells(path: Path) -> None:
     corner, roof = variant.body.wheel_wells
     root = _parse_generated(variant.output)
     jelly = next(ln for ln in root.findall("link") if ln.get("name") == "jelly")
-    refs = {_deck_ref(variant, piece) for piece in ("deck", *DECK_PIECES)}
+    files = {_deck_file(piece) for piece in ("deck", *DECK_PIECES)}
     old = [
         col
         for col in jelly.findall("collision")
-        if col.find("geometry/mesh").get("filename") in refs
+        if Path(col.find("geometry/mesh").get("filename")).name in files
     ]
+    # Next to the deck's hull, which may be another variant's (share_subdir).
+    folder = Path(old[0].find("geometry/mesh").get("filename")).parent
     deck = trimesh.util.concatenate(
         [
             trimesh.load(
@@ -2802,7 +2809,7 @@ def cut_wheel_wells(path: Path) -> None:
     for col in old:
         jelly.remove(col)
     for i, piece in enumerate(DECK_PIECES):
-        ref = _deck_ref(variant, piece)
+        ref = (folder / _deck_file(piece)).as_posix()
         _cut(deck, cuts[piece]).export(URDF_DIR / ref)
         col = copy.deepcopy(template)
         col.find("geometry/mesh").set("filename", ref)
@@ -2810,11 +2817,14 @@ def cut_wheel_wells(path: Path) -> None:
     _write_generated(variant, root)
 
 
-def drop_whole_deck(variant: Variant) -> None:
-    """Delete the deck's uncut hull once no URDF uses it."""
-    ref = _deck_ref(variant, "deck")
-    if not any(ref in path.read_text() for path in URDF_DIR.glob("*.urdf")):
-        (URDF_DIR / ref).unlink(missing_ok=True)
+def drop_whole_decks() -> None:
+    """Delete the decks' uncut hulls that no URDF uses. Run it after every
+    export is built: a later one may reuse an earlier one's hull."""
+    urdfs = [path.read_text() for path in URDF_DIR.glob("*.urdf")]
+    for variant in VARIANTS:
+        ref = f"{variant.mesh_subdir}/{_deck_file('deck')}"
+        if variant.body.wheel_wells and not any(ref in text for text in urdfs):
+            (URDF_DIR / ref).unlink(missing_ok=True)
 
 
 # -- refit ----------------------------------------------------------------------
@@ -3344,10 +3354,10 @@ def main() -> None:
         draw_hidden_lift(path)
     for path in args.wheel_wells:
         cut_wheel_wells(path)
-    if args.wheel_wells:
-        drop_whole_deck(PARCEL_ON_JELLY_V2)
     if args.derive:
         derive(args.nano_mount)
+    if args.export_dirs or args.wheel_wells or args.derive:
+        drop_whole_decks()
 
 
 if __name__ == "__main__":

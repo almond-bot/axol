@@ -1,4 +1,4 @@
-"""Jelly v2's wheels turn clear of its base's collision hulls.
+"""Jelly's wheels turn clear of its base's collision hulls.
 
 The wheels sit inside the deck's outline, so the deck's physics hull
 (``<collision>``) is split into two that leave them room (``cut_wheel_wells``
@@ -21,7 +21,7 @@ from scipy.spatial import ConvexHull
 from almond_axol.constants import URDF_PATH
 
 URDF_DIR = URDF_PATH.parent
-MODELS = sorted(URDF_DIR.glob("axol_jelly_v2*.urdf"))
+MODELS = sorted(URDF_DIR.glob("axol_jelly*.urdf"))
 WHEELS = [f"wheel_{k}" for k in range(1, 5)]
 MIN_CLEARANCE_M = 0.003
 
@@ -53,8 +53,11 @@ def _swept_gap(
     return float((normals @ centre + ends - rim - faces).max())
 
 
-def test_every_jelly_v2_model_is_checked() -> None:
+def test_every_jelly_model_is_checked() -> None:
     assert [p.stem for p in MODELS] == [
+        "axol_jelly",
+        "axol_jelly_nano",
+        "axol_jelly_parcel",
         "axol_jelly_v2",
         "axol_jelly_v2_nano",
         "axol_jelly_v2_parcel",
@@ -67,7 +70,9 @@ def test_the_wheels_clear_the_base_through_a_full_turn(path: Path) -> None:
         str(path), load_meshes=False, build_collision_scene_graph=False
     )
     base = _hulls(urdf, path, "jelly")
-    assert len(base) >= 4
+    assert {"jelly__deck_body_collision.stl", "jelly__deck_top_collision.stl"} <= set(
+        base
+    )
     for wheel in WHEELS:
         pose = urdf.get_transform(f"{wheel}_link", "jelly")
         axis = pose[:3, :3] @ urdf.joint_map[wheel].axis
