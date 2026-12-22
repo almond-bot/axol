@@ -164,6 +164,7 @@ class AxolVRTeleop(Teleoperator):
             broadcast_json=self._broadcast_json,
             robot_model=config.kinematics_config.robot_model,
             record_raw_tcp=config.record_raw_tcp,
+            broadcast_alert=self._broadcast_alert,
         )
         # Live session settings (box mode, re-engage, reach, speed…) from the
         # headset HUD / control panel. This teleoperator never holds the robot
@@ -927,6 +928,15 @@ class AxolVRTeleop(Teleoperator):
         return self._core.ik_paused
 
     @property
+    def tracking_lost(self) -> str | None:
+        """Why tracking ended for the rest of the session (``limp``, ``ik``), or ``None``.
+
+        See ``VRTeleopCore.stop_tracking_for_good``: the headset already
+        shows an alert, and no grip can engage again.
+        """
+        return self._core.tracking_lost
+
+    @property
     def ik_worker_alive(self) -> bool:
         """True while the IK subprocess and its dispatch thread are both up.
 
@@ -1119,6 +1129,48 @@ class AxolVRTeleop(Teleoperator):
         except RuntimeError:
             pass  # event loop already shut down
 
+    def _broadcast_alert(
+        self, alert: dict[str, str] | None, timeout: float | None = None
+    ) -> None:
+        """Store and push the headset alert (see ``VRTeleopCore.raise_alert``).
+
+        Fire-and-forget unless ``timeout`` is given: then block until it is
+        delivered (or the timeout passes), for a teardown that shuts the
+        event loop down next. Safe to call from any thread.
+        """
+        if self._vr_server is None:
+            return
+        self._vr_server.set_alert(alert)
+        if self._loop is None:
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._vr_server.broadcast_alert(), self._loop
+            )
+        except RuntimeError:
+            return  # event loop already shut down
+        if timeout is not None:
+            try:
+                future.result(timeout=timeout)
+            except Exception:
+                pass
+
+    def raise_alert(
+        self, kind: str, title: str, detail: str, *, timeout: float | None = None
+    ) -> None:
+        """Show a fault alert in the headset (see ``VRTeleopCore.raise_alert``).
+
+        With ``timeout``, also wait for it to reach the connected headsets,
+        for a teardown that disconnects right after.
+        """
+        self._core.raise_alert(kind, title, detail)
+        if timeout is not None:
+            self._broadcast_alert(self._core.alert, timeout=timeout)
+
+    def clear_alert(self, *kinds: str) -> None:
+        """Take the headset alert down (only if its kind is in ``kinds``, if given)."""
+        self._core.clear_alert(*kinds)
+
     def _broadcast_json(self, obj: dict[str, Any]) -> None:
         """Push an arbitrary JSON message to the headset (fire-and-forget).
 
@@ -1165,6 +1217,24 @@ class AxolVRTeleop(Teleoperator):
         if self._vr_server is None or self._loop is None:
             return
         text = json.dumps({"type": "state", "value": state.value})
+        asyncio.run_coroutine_threadsafe(
+            self._vr_server.broadcast_text(text), self._loop
+        )
+
+    def send_feedback_discard_saves(self, enabled: bool) -> None:
+        """Tell the headsets whether a discard saves the take as a failure.
+
+        On with collect-data's ``save_discards_as_failure`` (MCAP): the
+        headset's discard popup then reads "Save as failure?". Announced on
+        connect too, so a headset that joins mid-session gets it. Safe to
+        call from any thread.
+        """
+        if self._vr_server is None:
+            return
+        self._vr_server.set_announce("discard_saves", True if enabled else None)
+        if self._loop is None:
+            return
+        text = json.dumps({"type": "discard_saves", "value": bool(enabled)})
         asyncio.run_coroutine_threadsafe(
             self._vr_server.broadcast_text(text), self._loop
         )
@@ -1221,6 +1291,8 @@ class AxolVRTeleop(Teleoperator):
         differentiates commanded positions) turns each step's jump into a torque
         spike (jerk). Call once per control step at a steady rate.
         """
+        # A limp realtime core ends tracking for good: tell the headset.
+        self._core.check_robot_limp(self.measured_robot)
         with self._q_lock:
             out = self._core.compute_output()
             if out is not None:

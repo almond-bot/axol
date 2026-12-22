@@ -17,13 +17,24 @@ so the calibration sees exactly the images episodes get. Each recording:
    finds it with the head camera, checks the board's size with the head
    camera's two eyes, generates wrist camera poses around it and
    moves each arm through them, pausing at each (the other arm stays raised).
-   The tool finds the board in the wrist camera's image at each pose; when
-   a recording's last placement leaves a wrist camera short of 12 image
-   cells or 4 quadrants, it adds poses aimed at the cells still missing.
+   Before the operator confirms a placement, the control panel shows the
+   board in the head camera's view with a checklist (flat on the table,
+   moved from the last place, near the first place). Each arm's tour is
+   planned with spare views, so views left out for want of a clear route
+   don't leave it short. The tool finds the board in the wrist camera's
+   image at each pose and counts what the checks count (distinct poses,
+   tilted views, image cells). In a recording's last placement each arm
+   adds views aimed at what its camera still lacks, until it has the
+   checks' limits plus a margin. A camera still under the limits is guided
+   by hand: the arms float, the operator points the camera at the board and
+   lets go at each view, and the control panel shows what it still needs,
+   until it has the views. So a recording never ends short.
 
 Recording A uses two board placements, Recording B one. At the end the arms
 float again and the operator lowers them before they turn off. Then
-:mod:`.procedure` fits A, locks it, checks B and writes the package.
+:mod:`.procedure` fits A, locks it, checks B and writes the package. A run
+that stops after Recording A is saved can be continued: it records only B
+(:mod:`.resume`).
 
 Safety. Every move is a straight line in joint space, so the path checked is
 the path played. Before it starts, every point of it is checked against the
@@ -61,14 +72,19 @@ from typing import Any
 import numpy as np
 
 from .board import Board, Detection
+from .checks import ProcedureLimits
 from .clearance import Clearance
 from .optics import Lens
 from .poses import (
     GRID,
+    TILT_DEG,
     Coverage,
+    differs,
     distinct,
+    image_tilt,
     path_margin,
     route,
+    tilted_indices,
     tilted_views,
     wrist_poses,
 )
@@ -103,6 +119,10 @@ _HEAD_PLACES = {
 }
 _HEAD_CELLS = 12
 _HEAD_TILTS = 4
+# A spot counts once the board stays within this distance (m) of where it
+# stopped for this long (s), and differs from every spot kept (poses.distinct).
+_HEAD_STILL_M = 0.004
+_HEAD_HOLD_S = 0.4
 # How far the calibration's poses keep each joint from its end stops (rad).
 # Wrist 2 and wrist 3 have stops that aren't laser-aligned, and the joint
 # frame assumes the far stop is exactly 180 degrees from the one the joint was
@@ -168,23 +188,39 @@ def _plural(n: int, word: str) -> str:
     return f"{n} more {word}{'' if n == 1 else 's'}"
 
 
+def _eye_covered(cov: Coverage, cells: int = _HEAD_CELLS) -> bool:
+    return len(cov.cells) >= cells and cov.quadrants == 4
+
+
+def head_needs(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> list[str]:
+    """What the head camera step still needs, in the order the panel lists
+    it: ``spots``, ``tilts`` (tilted sides) and ``areas`` (image cells and
+    quarters, in each eye)."""
+    needs = []
+    if spots < wanted:
+        needs.append("spots")
+    if tilted < _HEAD_TILTS:
+        needs.append("tilts")
+    if not all(_eye_covered(c) for c in covs):
+        needs.append("areas")
+    return needs
+
+
 def head_enough(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> bool:
     """Whether the head camera has the views it needs, in each eye."""
-    return (
-        spots >= wanted
-        and tilted >= _HEAD_TILTS
-        and all(len(c.cells) >= _HEAD_CELLS and c.quadrants == 4 for c in covs)
-    )
+    return not head_needs(spots, wanted, tilted, covs)
 
 
-def head_targets(covs: list[Coverage]) -> list[tuple[bool, bool]]:
-    """The (at most two) quarters of the head camera's image the board still
-    needs to go to, most missing first, as ``(right half, bottom half)``.
-    Only eyes short of cells or quarters count."""
+def head_targets(
+    covs: list[Coverage], cells: int = _HEAD_CELLS
+) -> list[tuple[bool, bool]]:
+    """The (at most two) quarters of a camera's image the board still needs
+    to go to, most missing first, as ``(right half, bottom half)``. Only
+    eyes short of ``cells`` cells or of quarters count."""
     half = GRID // 2
     missing: dict[tuple[bool, bool], int] = {}
     for cov in covs:
-        if len(cov.cells) >= _HEAD_CELLS and cov.quadrants == 4:
+        if _eye_covered(cov, cells):
             continue
         for cu in range(GRID):
             for cv in range(GRID):
@@ -202,7 +238,8 @@ def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) ->
         needs.append(f"Hold the board still at {_plural(wanted - spots, 'spot')}.")
     if tilted < _HEAD_TILTS:
         needs.append(
-            f"Tilt it toward the camera from {_plural(_HEAD_TILTS - tilted, 'side')}."
+            f"Tilt it {TILT_DEG:.0f} degrees toward the camera from "
+            f"{_plural(_HEAD_TILTS - tilted, 'side')}."
         )
     worst = head_targets(covs)
     if len(worst) == 2 and worst[0][0] == worst[1][0]:
@@ -236,16 +273,40 @@ def head_guide(
     tilted: int,
     covs: list[Coverage],
     board: list[list[float]] | None,
+    *,
+    poses: list[np.ndarray] | None = None,
+    current: np.ndarray | None = None,
+    hold: str | None = None,
+    hold_progress: float = 0.0,
 ) -> dict[str, Any]:
-    """What the control panel draws for the head camera step: the image
-    grid with how many eyes saw each cell (rows top to bottom, columns left
-    to right in the image), the quarters still needed, where the board is
-    now (``board``, image fractions; ``None``: not seen), and the counts."""
+    """What the control panel draws for the head camera step.
+
+    The image grid with how many eyes saw each cell (rows top to bottom,
+    columns left to right in the image), the quarters still needed, where
+    the board is now (``board``, image fractions; ``None``: not seen), and
+    the counts. Then what explains each requirement:
+
+    * ``hold``: the spot being held, ``state`` one of ``none`` (board not
+      seen), ``moving``, ``holding`` (``progress`` 0 to 1 toward a spot),
+      ``captured`` (this spot was just kept) or ``same`` (too close to a spot
+      already kept), from ``hold`` and ``hold_progress``.
+    * ``tilt``: the board's tilt now (``angle`` degrees, ``direction`` in the
+      image as :func:`.poses.image_tilt` gives it, ``new``: it would add a
+      tilted side), from ``current`` (camera in board; ``None``: not seen).
+      ``tilt_min`` is the tilt a side needs, and ``tilt_done`` the image
+      directions of the tilted sides kept, from ``poses``.
+    * ``areas``: the image cells the eye with the fewest has, of those needed.
+    * ``needs``: the requirements still missing (see :func:`head_needs`).
+
+    The step has no time limit: it waits for every requirement, and the
+    operator can press Stop.
+    """
     width, height = covs[0].width, covs[0].height
     cells = [
         [sum((cu, cv) in cov.cells for cov in covs) for cu in range(GRID)]
         for cv in range(GRID)
     ]
+    kept = poses or []
     return {
         "kind": "head",
         "aspect": round(width / height, 4),
@@ -256,6 +317,287 @@ def head_guide(
         "board": board,
         "spots": [min(spots, wanted), wanted],
         "tilts": [min(tilted, _HEAD_TILTS), _HEAD_TILTS],
+        "areas": [min(min(len(c.cells) for c in covs), _HEAD_CELLS), _HEAD_CELLS],
+        "needs": head_needs(spots, wanted, tilted, covs),
+        "hold": {
+            "state": hold or ("none" if board is None else "moving"),
+            "progress": round(min(max(hold_progress, 0.0), 1.0), 2),
+        },
+        **_tilt_fields(kept, current, tilted),
+    }
+
+
+def _tilt_fields(
+    kept: list[np.ndarray], current: np.ndarray | None, tilted: int
+) -> dict[str, Any]:
+    """A guide's tilt dial: the tilt now (``current``, camera in board),
+    the tilt a side needs, and the tilted sides of ``kept``."""
+    now_tilt = None
+    if current is not None:
+        angle, direction = image_tilt(current)
+        now_tilt = {
+            "angle": round(angle, 1),
+            "direction": round(direction, 1),
+            "new": angle >= TILT_DEG and tilted_views([*kept, current]) > tilted,
+        }
+    return {
+        "tilt": now_tilt,
+        "tilt_min": TILT_DEG,
+        "tilt_done": [round(image_tilt(kept[i])[1], 1) for i in tilted_indices(kept)],
+    }
+
+
+# A board placement on the table. The next placement in a recording moves
+# the board at least this far or turns it at least this much, so the head
+# camera and the wrist cameras see it from new places ...
+_PLACE_MOVED_M = 0.05
+_PLACE_TURNED_DEG = 15.0
+# ... and stays this close to the run's first placement, which both arms
+# reached: a board pushed far from it leaves an arm short of views.
+_PLACE_NEAR_M = 0.15
+_PLACE_NEAR_DEG = 45.0
+# The board lies flat: tilted at most this much, and within this height of
+# the table top measured at the start.
+_FLAT_DEG = 10.0
+_ON_TABLE_M = 0.03
+
+
+def board_centre(board_in_root: np.ndarray, size_m: tuple[float, float]) -> np.ndarray:
+    """The board's centre in ``root``."""
+    w, h = size_m
+    return (board_in_root @ np.array([w / 2, h / 2, 0.0, 1.0]))[:3]
+
+
+def board_yaw(board_in_root: np.ndarray) -> float:
+    """Which way the board's x axis points across the table (deg, about
+    ``root`` z)."""
+    x = board_in_root[:3, 0]
+    return math.degrees(math.atan2(float(x[1]), float(x[0])))
+
+
+def _turn_deg(a: float, b: float) -> float:
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+@dataclass(frozen=True)
+class PlaceCheck:
+    """One thing a board placement needs: ``label`` for the panel's
+    checklist, ``fix`` for the operator when it fails."""
+
+    label: str
+    ok: bool
+    fix: str
+
+
+def placement_checks(
+    board: np.ndarray | None,
+    *,
+    size_m: tuple[float, float],
+    table_z: float | None,
+    previous: np.ndarray | None = None,
+    first: np.ndarray | None = None,
+) -> list[PlaceCheck]:
+    """What a board placement on the table needs, checked: seen by the head
+    camera, flat on the table, moved from the recording's ``previous``
+    placement, and near the run's ``first`` placement."""
+    checks = [
+        PlaceCheck(
+            "Board seen",
+            board is not None,
+            "The head camera can't see the whole board. Move the board into "
+            "view on the table.",
+        )
+    ]
+    if board is None:
+        return checks
+    tilt_deg = math.degrees(
+        math.acos(min(1.0, max(-1.0, float(-board[2, 2]))))  # board +z is down
+    )
+    flat = tilt_deg <= _FLAT_DEG and (
+        table_z is None or abs(float(board[2, 3]) - table_z) <= _ON_TABLE_M
+    )
+    checks.append(
+        PlaceCheck(
+            "Flat on the table",
+            flat,
+            "Lay the board flat on the table, printed side up.",
+        )
+    )
+    centre = board_centre(board, size_m)
+    if previous is not None:
+        moved = float(np.linalg.norm(centre - board_centre(previous, size_m)))
+        turned = _turn_deg(board_yaw(board), board_yaw(previous))
+        checks.append(
+            PlaceCheck(
+                "Moved from the last place",
+                moved >= _PLACE_MOVED_M or turned >= _PLACE_TURNED_DEG,
+                f"Move the board at least {_PLACE_MOVED_M * 100:.0f} cm, or turn "
+                f"it at least {_PLACE_TURNED_DEG:.0f} degrees, from where it "
+                "was last.",
+            )
+        )
+    if first is not None:
+        away = float(np.linalg.norm(centre - board_centre(first, size_m)))
+        turned = _turn_deg(board_yaw(board), board_yaw(first))
+        checks.append(
+            PlaceCheck(
+                "Near the first place",
+                away <= _PLACE_NEAR_M and turned <= _PLACE_NEAR_DEG,
+                f"Keep the board within {_PLACE_NEAR_M * 100:.0f} cm of its first "
+                f"place, turned less than {_PLACE_NEAR_DEG:.0f} degrees from it, "
+                "so both arms reach it.",
+            )
+        )
+    return checks
+
+
+def _image_fractions(
+    lens: Lens, camera_in_root: np.ndarray, points: np.ndarray
+) -> list[list[float]] | None:
+    """Points in ``root`` as image fractions of the camera, or ``None`` when
+    any of them falls outside the image."""
+    in_camera = (
+        np.linalg.inv(camera_in_root) @ np.c_[points, np.ones(len(points))].T
+    ).T
+    pixels = lens.project(in_camera[:, :3])
+    scale = np.array([lens.width, lens.height], dtype=np.float64)
+    out = pixels / scale
+    if not np.all(np.isfinite(out)) or np.any(np.abs(out - 0.5) > 1.0):
+        return None
+    return [[round(float(u), 3), round(float(v), 3)] for u, v in out]
+
+
+def table_guide(
+    lens: Lens,
+    head_in_root: np.ndarray,
+    *,
+    size_m: tuple[float, float],
+    board: list[list[float]] | None,
+    checks: list[PlaceCheck],
+    previous: list[np.ndarray],
+    first: np.ndarray | None,
+) -> dict[str, Any]:
+    """What the control panel draws while the operator places the board on
+    the table: the head camera's image with the board now (``board``, image
+    fractions), the recording's earlier placements (``previous``), the area
+    near the run's first placement (``zone``), and the checklist."""
+    w, h = size_m
+    corners = np.array([[0, 0, 0, 1], [w, 0, 0, 1], [w, h, 0, 1], [0, h, 0, 1.0]]).T
+    earlier = []
+    for place in previous:
+        outline = _image_fractions(lens, head_in_root, (place @ corners).T[:, :3])
+        if outline is not None:
+            earlier.append(outline)
+    zone = None
+    if first is not None:
+        centre = board_centre(first, size_m)
+        angles = np.linspace(0.0, 2 * math.pi, 24, endpoint=False)
+        ring = np.c_[
+            centre[0] + _PLACE_NEAR_M * np.cos(angles),
+            centre[1] + _PLACE_NEAR_M * np.sin(angles),
+            np.full(len(angles), centre[2]),
+        ]
+        zone = _image_fractions(lens, head_in_root, ring)
+    return {
+        "kind": "table",
+        "aspect": round(lens.width / lens.height, 4),
+        "board": board,
+        "previous": earlier,
+        "zone": zone,
+        "checks": [{"label": c.label, "ok": c.ok} for c in checks],
+        "ready": all(c.ok for c in checks),
+    }
+
+
+@dataclass(frozen=True)
+class ViewTargets:
+    """What one wrist camera needs from one recording: distinct poses,
+    tilted views and image cells (all four quadrants too)."""
+
+    views: int
+    tilted: int
+    cells: int
+
+
+def wrist_short(
+    seen: list[np.ndarray], cov: Coverage, want: ViewTargets
+) -> dict[str, tuple[int, int]]:
+    """What a wrist camera still lacks, as ``{need: (has, wants)}``."""
+    out: dict[str, tuple[int, int]] = {}
+    views = len(distinct(seen))
+    if views < want.views:
+        out["views"] = (views, want.views)
+    tilted = tilted_views(seen)
+    if tilted < want.tilted:
+        out["tilted"] = (tilted, want.tilted)
+    if want.cells and (len(cov.cells) < want.cells or cov.quadrants < 4):
+        out["cells"] = (len(cov.cells), want.cells)
+    return out
+
+
+def short_text(short: dict[str, tuple[int, int]]) -> str:
+    """``wrist_short``'s result for the operator: "9 of 12 different views,
+    10 of 12 image cells"."""
+    names = {
+        "views": "different views",
+        "tilted": "tilted views",
+        "cells": "image cells",
+    }
+    return ", ".join(
+        f"{has} of {wants} {names[k]}" for k, (has, wants) in short.items()
+    )
+
+
+# A wrist camera guided by hand: a view counts once the camera stays within
+# this distance (m) of the board pose it stopped at, and the arm's joints
+# within this angle (rad), for this long (s). The recording's reader keeps
+# views where the joints held still for a quarter second
+# (recording._STILL_S), so this waits longer.
+_HAND_STILL_M = 0.004
+_HAND_STILL_RAD = 0.005
+_HAND_HOLD_S = 0.8
+# What wrist_short calls each need, as the guide names them (head_needs).
+_GUIDE_NEEDS = {"views": "spots", "tilted": "tilts", "cells": "areas"}
+
+
+def wrist_guide(
+    side: str,
+    seen: list[np.ndarray],
+    cov: Coverage,
+    want: ViewTargets,
+    board: list[list[float]] | None,
+    *,
+    current: np.ndarray | None = None,
+    hold: str | None = None,
+    hold_progress: float = 0.0,
+) -> dict[str, Any]:
+    """What the control panel draws while the operator guides a wrist camera
+    by hand: :func:`head_guide`'s fields for one camera, with ``kind``
+    ``"wrist"`` and the arm's ``side``. ``spots`` counts its distinct views,
+    and ``seen`` holds every view kept (camera in board)."""
+    kept = [seen[i] for i in distinct(seen)]
+    tilted = tilted_views(seen)
+    short = wrist_short(seen, cov, want)
+    return {
+        "kind": "wrist",
+        "side": side,
+        "aspect": round(cov.width / cov.height, 4),
+        "grid": GRID,
+        "eyes": 1,
+        "cells": [
+            [int((cu, cv) in cov.cells) for cu in range(GRID)] for cv in range(GRID)
+        ],
+        "targets": [[int(r), int(b)] for r, b in head_targets([cov], cells=want.cells)],
+        "board": board,
+        "spots": [min(len(kept), want.views), want.views],
+        "tilts": [min(tilted, want.tilted), want.tilted],
+        "areas": [min(len(cov.cells), want.cells), want.cells],
+        "needs": [_GUIDE_NEEDS[k] for k in short],
+        "hold": {
+            "state": hold or ("none" if board is None else "moving"),
+            "progress": round(min(max(hold_progress, 0.0), 1.0), 2),
+        },
+        **_tilt_fields(kept, current, tilted),
     }
 
 
@@ -323,6 +665,30 @@ class ArmContact(StopRun):
 
 class UnsafeMove(StopRun):
     """A planned move would bring an arm too close to the table."""
+
+
+class CannotResume(StopRun):
+    """The last run can't be continued: nothing to continue, or the robot
+    changed since its Recording A."""
+
+
+def continue_text(web: bool, hours: float, both: bool = False) -> str:
+    """What the operator reads when a run stops with Recording A saved
+    (``both``: and Recording B)."""
+    how = (
+        "turn on Continue the last run"
+        if web
+        else "run `axol calibration.cameras` with `--resume true`"
+    )
+    if both:
+        return (
+            f"Both recordings are saved. Within {hours:g} hours, {how} to check "
+            "them without recording again."
+        )
+    return (
+        f"Recording A is saved. Within {hours:g} hours, {how} to record only "
+        "Recording B."
+    )
 
 
 class RecordingFailed(StopRun):
@@ -395,6 +761,20 @@ class RobotPlan:
     wrist_b: int = 16  # per arm (one placement)
     # Most poses added per arm when a recording's wrist coverage is short.
     top_up: int = 6
+    # Extra views planned per placement, as a fraction of the views wanted:
+    # a view with no clear route from the one before is left out, and the
+    # spares take its place.
+    spare: float = 0.5
+    # A recording keeps adding wrist views until each wrist camera has the
+    # checks' distinct poses, tilted views and image cells plus these
+    # margins (a view the recording's reader later finds still swaying
+    # doesn't count), in up to ``fill_rounds`` rounds per placement.
+    views_margin: int = 2
+    tilted_margin: int = 1
+    cells_margin: int = 2
+    fill_rounds: int = 3
+    # When a wrist camera is still under the checks' limits after that, the
+    # operator guides it by hand (the arms float) until it has them.
     speed: float = 0.4  # rad/s, the fastest joint
     # How long an arm holds each view (s), so it settles before the frame
     # that counts (see recording._PICK_BEFORE_END_S).
@@ -417,9 +797,6 @@ class RobotPlan:
     # After a Stop, how long the arms float before they turn off. The panel
     # allows 15 s for the whole stop.
     stop_float_s: float = 8.0
-    # Longest the head phase waits for enough views (s); the checks then say
-    # what is missing.
-    head_timeout_s: float = 300.0
 
 
 def smooth_path(
@@ -608,6 +985,17 @@ class _Camera:
         """The board corners in a fresh frame (``None``: not seen)."""
         return self._detect(400)
 
+    def view(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """The board corners in a fresh frame and the camera's pose in the
+        board (``None``: not seen)."""
+        detection = self.detection()
+        if detection is None:
+            return None
+        pose = self.lens.board_pose(self.board.points[detection.ids], detection.pixels)
+        if pose is None:
+            return None
+        return detection.pixels, np.linalg.inv(pose)
+
     def board_pixels(self) -> np.ndarray:
         """The board corners in a fresh frame (none: not seen)."""
         detection = self.detection()
@@ -698,8 +1086,23 @@ class RobotSession:
         head_right: _Camera | None = None,
         head_stereo: np.ndarray | None = None,
         web_prompts: bool = False,
+        limits: ProcedureLimits | None = None,
+        saved: set[str] | None = None,
+        on_saved: Callable[[str], None] | None = None,
     ) -> None:
         self.web_prompts = web_prompts
+        # The checks the recordings must pass: each wrist camera's views are
+        # counted as they come, against these.
+        self.limits = limits or ProcedureLimits()
+        # The recordings already saved ("A" when this run continues one that
+        # stopped): the run records only the others.
+        self.saved: set[str] = set(saved or ())
+        # Called (on a worker thread) with each recording's label once it is
+        # saved.
+        self.on_saved = on_saved
+        # How long a run can continue from a saved Recording A (hours), for
+        # the stop prompt.
+        self.resume_within_h = 24.0
         self.wrist_lens = wrist_lens
         # The head camera's right eye (``board_pixels()``), when it's
         # recorded: the head views then fill both eyes' images.
@@ -724,6 +1127,15 @@ class RobotSession:
         # isn't followed and nothing is added.
         self.wrist = wrist or {}
         self.wrist_cov: dict[str, Coverage] = {}
+        # Each wrist camera's pose in the board at every view it saw the
+        # board (this recording), and what the recording wants of it.
+        self.wrist_seen: dict[str, list[np.ndarray]] = {}
+        self.wrist_want = ViewTargets(0, 0, 0)
+        self.wrist_floor = ViewTargets(0, 0, 0)
+        # Every board placement on the table: the run's first, and this
+        # recording's (board in root).
+        self.first_place: np.ndarray | None = None
+        self.places: list[np.ndarray] = []
         self.robot = robot
         # Every pose the session solves keeps clear of the joints' end stops.
         self.kin = kept_from_stops(kin)
@@ -921,11 +1333,15 @@ class RobotSession:
         )
 
     async def run(self) -> None:
-        """Both recordings, from arms at rest to arms lowered by hand."""
+        """Both recordings, from arms at rest to arms lowered by hand. A
+        recording already saved (see ``saved``) isn't recorded again; the
+        table is measured and the arms lifted either way."""
         await self._find_table()
         await self._lift_by_hand()
-        await self.record("A", self.plan.head_a, self.plan.wrist_a, 2)
-        await self.record("B", self.plan.head_b, self.plan.wrist_b, 1)
+        if "A" not in self.saved:
+            await self.record("A", self.plan.head_a, self.plan.wrist_a, 2)
+        if "B" not in self.saved:
+            await self.record("B", self.plan.head_b, self.plan.wrist_b, 1)
         await self.float_arms(
             "Both recordings are done. The arms float now. Lower them to the rest "
             "pose by hand, then press Turn off arms.",
@@ -954,11 +1370,16 @@ class RobotSession:
     async def _lift_by_hand(self) -> None:
         """The operator lifts the arms above the table: they never cross its
         height on their own. Then they go to the raised pose."""
-        text = (
+        await self._lift_clear(
             "The arms float now. Lift both arms by hand until each gripper is at "
             "least 20 cm above the table, clear of the board and away from the "
             "robot's head. They stay where you leave them. Then press Continue."
         )
+
+    async def _lift_clear(self, text: str) -> None:
+        """Float the arms until the operator has lifted each clear of the
+        table and the head (asking again until they are), then set each
+        arm's raised pose from where it was left."""
         while True:
             await self.float_arms(text, button="Continue")
             q = self.arms.current()
@@ -1008,18 +1429,22 @@ class RobotSession:
             button="Start",
         )
         start = time.time_ns()
-        deadline = time.monotonic() + self.plan.head_timeout_s
         last_report = 0.0
         last_guide = 0.0
+        last_hold = "none"
         held: np.ndarray | None = None
         still_since = 0.0
+        # Whether a spot was kept since the board last stopped.
+        kept_here = False
         try:
             while True:
                 self._check_recording()
                 pose = await asyncio.to_thread(self.head.board_pose)
                 now = time.monotonic()
                 board = None
+                camera_in_board = None
                 added = False
+                hold, progress = "none", 0.0
                 if pose is not None:
                     lens = self.head.lens
                     board = board_outline(
@@ -1028,39 +1453,56 @@ class RobotSession:
                     camera_in_board = np.linalg.inv(pose)
                     moved = (
                         held is None
-                        or float(np.linalg.norm(held[:3, 3] - pose[:3, 3])) > 0.004
+                        or float(np.linalg.norm(held[:3, 3] - pose[:3, 3]))
+                        > _HEAD_STILL_M
                     )
                     if moved:
-                        held, still_since = pose, now
-                    elif now - still_since > 0.4:
-                        if len(distinct([*poses, camera_in_board])) > len(poses):
-                            poses.append(camera_in_board)
-                            added = True
-                            covs[0].add(self.head.last_pixels)
-                            if self.head_right is not None:
-                                covs[1].add(
-                                    await asyncio.to_thread(
-                                        self.head_right.board_pixels
-                                    )
-                                )
+                        held, still_since, kept_here = pose, now, False
+                        hold = "moving"
+                    elif now - still_since <= _HEAD_HOLD_S:
+                        hold = "holding"
+                        progress = (now - still_since) / _HEAD_HOLD_S
+                    elif len(distinct([*poses, camera_in_board])) > len(poses):
+                        poses.append(camera_in_board)
+                        added = kept_here = True
+                        hold, progress = "captured", 1.0
+                        covs[0].add(self.head.last_pixels)
+                        if self.head_right is not None:
+                            covs[1].add(
+                                await asyncio.to_thread(self.head_right.board_pixels)
+                            )
+                    else:
+                        hold = "captured" if kept_here else "same"
+                        progress = 1.0
                 tilted = tilted_views(poses)
                 if head_enough(len(poses), wanted, tilted, covs):
                     self.say("Enough head camera views.")
                     break
-                if added or now - last_guide > 0.25:
-                    last_guide = now
+                # A new hold state goes out at once; while held, often enough
+                # for the panel's hold ring to fill.
+                if (
+                    added
+                    or hold != last_hold
+                    or hold == "holding"
+                    or now - last_guide > 0.25
+                ):
+                    last_guide, last_hold = now, hold
                     self._show_guide(
-                        head_guide(len(poses), wanted, tilted, covs, board)
+                        head_guide(
+                            len(poses),
+                            wanted,
+                            tilted,
+                            covs,
+                            board,
+                            poses=poses,
+                            current=camera_in_board,
+                            hold=hold,
+                            hold_progress=progress,
+                        )
                     )
                 if now - last_report > 2.0:
                     last_report = now
                     self.say(head_progress(len(poses), wanted, tilted, covs))
-                if now > deadline:
-                    self.say(
-                        "Time is up for the head camera views. The run carries on "
-                        "with what it has, and the checks say if it isn't enough."
-                    )
-                    break
                 await asyncio.sleep(0.1)
         finally:
             self._show_guide(None)
@@ -1165,6 +1607,10 @@ class RobotSession:
                 "view on the table."
             )
 
+    def _spare(self, count: int) -> int:
+        """Views planned beyond ``count``, for views left out of the tour."""
+        return math.ceil(count * self.plan.spare) if count > 0 else 0
+
     async def _table_phase(
         self,
         number: int,
@@ -1172,29 +1618,48 @@ class RobotSession:
         phases: list[Phase],
         last: bool = True,
         first: bool = False,
+        text: str | None = None,
+        sides: list[str] | None = None,
     ) -> None:
-        moved = (
-            ""
-            if first
-            else " Put it in a different place, at another angle from before."
-        )
-        await self.ask(
-            "Lay the board flat on the table in front of the robot, with nothing "
-            f"else near it.{moved} The arms move around it next."
-        )
+        """One board placement: the operator lays the board down, each arm
+        (of ``sides``) moves its wrist camera around it. In a recording's
+        ``last`` placement each arm then adds views until its wrist camera
+        has what the recording wants (:meth:`_fill`)."""
+        if text is None:
+            moved = (
+                ""
+                if first
+                else " Put it in a different place, at another angle from before."
+            )
+            text = (
+                "Lay the board flat on the table in front of the robot, with "
+                f"nothing else near it.{moved} The arms move around it next."
+            )
+        sides = sides or self._sides()
+        previous = self.places[-1] if self.places else None
         # Both arms' tours are planned before either moves: a board where an
         # arm reaches too few views is moved first, not found out at the end.
         for attempt in range(_BOARD_MOVES + 1):
-            board = await self._locate()
+            board = await self._place_board(text, previous)
             self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
             tours: dict[str, tuple[list[list[np.ndarray]], int]] = {}
-            for side in self._sides():
+            for side in sides:
                 q_now = self.arms.side_q(self.arms.current(), side)
                 self.say(f"Planning the {side} arm's views…")
-                found = await self._plan_wrist(side, board, q_now, count=count)
-                tours[side] = await asyncio.to_thread(
+                spare = self._spare(count)
+                found = await self._plan_wrist(
+                    side,
+                    board,
+                    q_now,
+                    count=count + spare,
+                    seen=list(self.wrist_seen.get(side, [])),
+                )
+                routes, _skipped = await asyncio.to_thread(
                     self._plan_tour, side, found, self._commanded(side)
                 )
+                # The spares stand in for views left out; the rest are dropped.
+                routes = routes[: max(count, len(found) - spare)]
+                tours[side] = (routes, max(0, count - len(routes)))
             short = {
                 side: len(routes)
                 for side, (routes, _) in tours.items()
@@ -1206,20 +1671,94 @@ class RobotSession:
                 for side, n in short.items():
                     self.say(
                         f"  The {side} arm reaches only {n} of {count} views here. "
-                        f"The checks may fail for the {side} wrist camera."
+                        "It adds views around the board to make up for it."
                     )
                 break
-            await self.ask(_move_board_text(short, count))
-        for side in self._sides():
+            text = _move_board_text(short, count)
+        if self.first_place is None:
+            self.first_place = board
+        self.places.append(board)
+        for side in sides:
             routes, skipped = tours[side]
             start = time.time_ns()
             current = await self._visit(
                 side, [], self.raised[side], routes=routes, skipped=skipped
             )
             if last:
-                current = await self._top_up(side, board, current)
+                current = await self._fill(side, board, current)
             await self._go_raised(side, hold=0.2)
             phases.append(Phase("table", start, time.time_ns(), number, side))
+
+    async def _place_board(self, text: str, previous: np.ndarray | None) -> np.ndarray:
+        """Ask for the board on the table until its placement passes
+        :func:`placement_checks`. Meanwhile the control panel shows the head
+        camera's view of the board with the checklist. Returns the board in
+        ``root``."""
+        while True:
+            stop = asyncio.Event()
+            follow = (
+                asyncio.create_task(self._follow_placement(stop, previous))
+                if self.web_prompts
+                else None
+            )
+            try:
+                await self.ask(text)
+            finally:
+                stop.set()
+                if follow is not None:
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await follow
+                    self._show_guide(None)
+            board = await self._locate()
+            failed = [
+                check
+                for check in placement_checks(
+                    board,
+                    size_m=self.board.size_m,
+                    table_z=self.table_z,
+                    previous=previous,
+                    first=self.first_place,
+                )
+                if not check.ok
+            ]
+            if not failed:
+                return board
+            text = " ".join(check.fix for check in failed)
+
+    async def _follow_placement(
+        self, stop: asyncio.Event, previous: np.ndarray | None
+    ) -> None:
+        """Send the table guide (:func:`table_guide`) until ``stop``."""
+        lens = self.head.lens
+        earlier = list(self.places)
+        while not stop.is_set():
+            pose = await asyncio.to_thread(self.head.board_pose)
+            board = None if pose is None else self.head_in_root @ pose
+            outline = (
+                None
+                if pose is None
+                else board_outline(self.head.last_pixels, lens.width, lens.height)
+            )
+            checks = placement_checks(
+                board,
+                size_m=self.board.size_m,
+                table_z=self.table_z,
+                previous=previous,
+                first=self.first_place,
+            )
+            self._show_guide(
+                table_guide(
+                    lens,
+                    self.head_in_root,
+                    size_m=self.board.size_m,
+                    board=outline,
+                    checks=checks,
+                    previous=earlier,
+                    first=self.first_place,
+                )
+            )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), 0.3)
 
     async def _plan_wrist(
         self, side: str, board: np.ndarray, q_now: np.ndarray, **kw: Any
@@ -1290,44 +1829,220 @@ class RobotSession:
             await self._follow(side, steps)
             current = steps[-1]
             if camera is not None and side in self.wrist_cov:
-                pixels = await asyncio.to_thread(camera.board_pixels)
-                self.wrist_cov[side].add(pixels)
+                seen = await asyncio.to_thread(camera.view)
+                if seen is not None:
+                    pixels, camera_in_board = seen
+                    self.wrist_cov[side].add(pixels)
+                    self.wrist_seen.setdefault(side, []).append(camera_in_board)
         return current
 
-    async def _top_up(
+    async def _fill(
         self, side: str, board: np.ndarray, current: np.ndarray
     ) -> np.ndarray:
-        """When this recording's wrist views miss image cells, add poses
-        aimed at the cells still missing."""
+        """Add views until this wrist camera has what the recording wants
+        (``wrist_want``), aimed at what it still lacks, in up to
+        ``plan.fill_rounds`` rounds. Stops early when a round adds nothing:
+        the arm reaches no more views around this placement."""
         cov = self.wrist_cov.get(side)
         if cov is None or side not in self.wrist:
             return current
-        if not cov.cells:
+        seen = self.wrist_seen.setdefault(side, [])
+        for _ in range(self.plan.fill_rounds):
+            short = wrist_short(seen, cov, self.wrist_want)
+            if not short:
+                break
+            if not seen:
+                self.say(
+                    f"  The {side} wrist camera didn't see the board. Check its "
+                    "lens and cable."
+                )
+                break
             self.say(
-                f"  The {side} wrist camera didn't see the board. Check its "
-                "lens and cable; the checks will say what is missing."
+                f"  {side} wrist camera: {short_text(short)}. Planning more views…"
             )
-            return current
-        if len(cov.cells) < 12 or cov.quadrants < 4:
-            self.say(
-                f"  {side} wrist camera: {len(cov.cells)} of 12 image cells, "
-                f"{cov.quadrants} of 4 quadrants. Planning views for the rest…"
-            )
+            views = short.get("views")
+            more = 0 if views is None else views[1] - views[0]
+            tilted = short.get("tilted")
+            cells = "cells" in short
             found = await self._plan_wrist(
                 side,
                 board,
                 current,
-                count=0,
-                extra=self.plan.top_up,
-                min_cells=GRID * GRID,
-                covered=set(cov.cells),
+                count=more + self._spare(more),
+                extra=self.plan.top_up if cells else 0,
+                min_cells=GRID * GRID if cells else 0,
+                covered=set(cov.cells) if cells else (),
+                seen=list(seen),
+                tilted=0 if tilted is None else tilted[1] - tilted[0] + 1,
             )
-            current = await self._visit(side, found, current)
+            if not found:
+                break
+            routes, _skipped = await asyncio.to_thread(
+                self._plan_tour, side, found, self._commanded(side)
+            )
+            # Spares unused stay out, as in the placement's tour.
+            routes = routes[: max(more, len(found) - self._spare(more))]
+            current = await self._visit(side, [], current, routes=routes)
+            if wrist_short(seen, cov, self.wrist_want) == short:
+                break
+        short = wrist_short(seen, cov, self.wrist_want)
         self.say(
-            f"  {side} wrist camera: {len(cov.cells)} of 12 image cells, "
-            f"{cov.quadrants} of 4 quadrants"
+            f"  {side} wrist camera: "
+            + (f"{short_text(short)} here" if short else "has the views it needs")
         )
         return current
+
+    def _below_floor(self) -> dict[str, dict[str, tuple[int, int]]]:
+        """The wrist cameras still under the checks' limits, with what each
+        lacks."""
+        out = {}
+        for side in self._sides():
+            cov = self.wrist_cov.get(side)
+            if cov is None or side not in self.wrist:
+                continue
+            short = wrist_short(self.wrist_seen.get(side, []), cov, self.wrist_floor)
+            if short:
+                out[side] = short
+        return out
+
+    async def _guide_short(self, number: int, phases: list[Phase]) -> None:
+        """Before a recording ends: each wrist camera still under the checks'
+        limits is guided by hand around the board where it lies (placement
+        ``number``), so the run doesn't find out at the end."""
+        for side in self._below_floor():
+            await self._guide_by_hand(side, number, phases)
+
+    async def _guide_by_hand(self, side: str, number: int, phases: list[Phase]) -> None:
+        """The arms float, and the operator moves this arm's wrist camera
+        around the board, letting go at each view. A view counts once the
+        arm stays put (:data:`_HAND_HOLD_S`) and it differs from the views
+        kept; the control panel shows :func:`wrist_guide`. Ends when the
+        camera has what the recording wants: there is no time limit, and
+        the operator can press Stop. Then the operator lifts the arms clear
+        and they go back to their raised poses."""
+        camera = self.wrist[side]
+        cov = self.wrist_cov[side]
+        seen = self.wrist_seen.setdefault(side, [])
+        want = self.wrist_want
+        self.say(
+            f"  {side} wrist camera: {short_text(wrist_short(seen, cov, want))}. "
+            "Guide it by hand."
+        )
+        self._show_guide(wrist_guide(side, seen, cov, want, None))
+        await self.ask(
+            f"The {side} arm can't reach enough views of the board on its own, so "
+            "you guide it by hand. Leave the board where it is. Press Start and the "
+            f"arms float. Point the {side} wrist camera at the whole board from a "
+            "new angle, then let go: the arm stays put, and the view counts after "
+            "about a second.",
+            button="Start",
+        )
+        done = asyncio.Event()
+        floating = asyncio.create_task(self._gravity(done))
+        start = time.time_ns()
+        try:
+            await self._collect_by_hand(side, camera, cov, seen, floating)
+        except asyncio.CancelledError:
+            await self._countdown()
+            raise
+        finally:
+            self._show_guide(None)
+            done.set()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await floating
+        phases.append(Phase("table", start, time.time_ns(), number, side))
+        await self._lift_clear(
+            f"Lift the {side} arm by hand until its gripper is at least 20 cm above "
+            "the table, clear of the board and away from the robot's head. Then "
+            "press Continue."
+        )
+        for arm in self._sides():
+            await self._go_raised(arm, hold=0.2)
+
+    async def _collect_by_hand(
+        self,
+        side: str,
+        camera: _Camera,
+        cov: Coverage,
+        seen: list[np.ndarray],
+        floating: asyncio.Task[None],
+    ) -> None:
+        """Keep the views the operator holds this wrist camera still at,
+        while the arms float, until it has ``wrist_want``."""
+        want = self.wrist_want
+        held: np.ndarray | None = None
+        held_q: np.ndarray | None = None
+        still_since = 0.0
+        kept_here = False
+        last_guide = last_report = 0.0
+        last_hold = "none"
+        while True:
+            self._check_recording()
+            if floating.done():
+                floating.result()  # gravity comp failed: raise its error
+                return
+            view = await asyncio.to_thread(camera.view)
+            q = self.arms.side_q(self.arms.current(), side)
+            now = time.monotonic()
+            board = None
+            current = None
+            added = False
+            hold, progress = "none", 0.0
+            if view is not None:
+                pixels, current = view
+                lens = self.wrist_lens[side]
+                board = board_outline(pixels, lens.width, lens.height)
+                moved = (
+                    held is None
+                    or held_q is None
+                    or float(np.linalg.norm(held[:3, 3] - current[:3, 3]))
+                    > _HAND_STILL_M
+                    or float(np.max(np.abs(held_q - q))) > _HAND_STILL_RAD
+                )
+                if moved:
+                    held, held_q, still_since, kept_here = current, q, now, False
+                    hold = "moving"
+                elif now - still_since <= _HAND_HOLD_S:
+                    hold = "holding"
+                    progress = (now - still_since) / _HAND_HOLD_S
+                elif not kept_here and differs(
+                    current, [seen[i] for i in distinct(seen)]
+                ):
+                    seen.append(current)
+                    cov.add(pixels)
+                    added = kept_here = True
+                    hold, progress = "captured", 1.0
+                else:
+                    hold = "captured" if kept_here else "same"
+                    progress = 1.0
+            if not wrist_short(seen, cov, want):
+                self.say(f"  {side} wrist camera: has the views it needs")
+                return
+            if (
+                added
+                or hold != last_hold
+                or hold == "holding"
+                or now - last_guide > 0.25
+            ):
+                last_guide, last_hold = now, hold
+                self._show_guide(
+                    wrist_guide(
+                        side,
+                        seen,
+                        cov,
+                        want,
+                        board,
+                        current=current,
+                        hold=hold,
+                        hold_progress=progress,
+                    )
+                )
+            if now - last_report > 2.0:
+                last_report = now
+                self.say(
+                    f"  {side} wrist camera: {short_text(wrist_short(seen, cov, want))}"
+                )
+            await asyncio.sleep(0.1)
 
     def _check_recording(self) -> None:
         """Stop the run as soon as the recorder fails, not when the
@@ -1356,6 +2071,16 @@ class RobotSession:
             side: Coverage(lens.width, lens.height)
             for side, lens in self.wrist_lens.items()
         }
+        self.wrist_seen = {side: [] for side in self.wrist_lens}
+        self.places = []
+        limits, p = self.limits, self.plan
+        views = limits.distinct_a if label == "A" else limits.distinct_b
+        self.wrist_floor = ViewTargets(views, limits.tilted, limits.coverage_cells)
+        self.wrist_want = ViewTargets(
+            views + p.views_margin,
+            limits.tilted + p.tilted_margin,
+            min(GRID * GRID, limits.coverage_cells + p.cells_margin),
+        )
         self.recorder.start_episode(f"Camera calibration, recording {label}")
         self._recording = label
         self.relay.set_raw_enabled(True)
@@ -1369,6 +2094,7 @@ class RobotSession:
                     last=number == placements,
                     first=label == "A" and number == 1,
                 )
+            await self._guide_short(placements, phases)
         except BaseException:
             # Already stopping (a Stop, an error, a contact): the recorder and
             # relay may be gone too, and their errors mustn't hide why.
@@ -1391,6 +2117,9 @@ class RobotSession:
         if self.board_size is not None:
             info["board_size_check"] = json.dumps(self.board_size)
         self.recorder.save_episode(info)
+        self.saved.add(label)
+        if self.on_saved is not None:
+            await asyncio.to_thread(self.on_saved, label)
         self.say(f"Recording {label} saved ({frames} frames per camera).")
 
 
@@ -1420,6 +2149,10 @@ async def run_safely(session: RobotSession) -> None:
             if isinstance(exc, StopRun)
             else f"The run stopped on an error: {exc}."
         )
+        if "A" in session.saved:
+            prompt += " " + continue_text(
+                session.web_prompts, session.resume_within_h, "B" in session.saved
+            )
         _logger.error("calibration stopped: %s", exc)
         try:
             await session.float_until_off(prompt)
@@ -1499,7 +2232,9 @@ async def run_robot_session(
     """Record A and B on this robot and run the procedure on them.
 
     ``cfg`` is the calibration command's config (arms, kinematics, output
-    paths, limits).
+    paths, limits). With ``cfg.resume``, the last run that stopped is
+    continued (see :mod:`.resume`): only Recording B is recorded, or, with
+    both saved, they are only checked.
     """
     from ..cli.collect_data import (
         _start_mcap_recorder,
@@ -1510,10 +2245,12 @@ async def run_robot_session(
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
+    from ..robot.identity import hub_serial
     from ..settings import resolve_gripper, resolve_robot_model
     from ..synthetic.motion import ArmKinematics
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
+    from . import resume
 
     plan = plan or RobotPlan()
     # Production mode: Collect data's own cameras, resolution, rate and codec.
@@ -1522,6 +2259,26 @@ async def run_robot_session(
     collect.mcap_frames = ""
     collect.operator = "calibration"
     collect.episode_metadata = "calibration_recording=true"
+    root = resume.recordings_root(cfg.packages)
+    web = bool(getattr(cfg, "web_prompts", False))
+    hours = float(getattr(cfg, "resume_within_h", resume.RESUME_WITHIN_H))
+    ident = resume.identity(collect, board, hub_serial() or "")
+    work: Path | None = None
+    if getattr(cfg, "resume", False):
+        work = resume_folder(root, ident, hours, web)
+        if "B" in resume.saved(work):
+            say("Both recordings of the last run are saved. Checking them.")
+            return solve_recordings(cfg, board, work, say=say, collect=collect)
+        resume.drop_partials(work)
+        say(
+            f"Continuing the last run. {resume.describe(work)} This run records "
+            "only Recording B."
+        )
+    elif resume.resumable(root, hours) is not None:
+        say(
+            "Starting over. The last run's recordings are deleted when this run "
+            "saves its Recording A."
+        )
     collect.robot_config.apply_detected_stereo(stereo_serials())
     codec = collect.mcap_video_codec
     say(f"Image mode: {collect.dataset_resolution} at {collect.fps} fps, {codec}.")
@@ -1587,22 +2344,32 @@ async def run_robot_session(
     robot = Axol(
         config=cfg.axol, left_channel=cfg.left_channel, right_channel=cfg.right_channel
     )
-    work = (
-        Path(cfg.packages).expanduser() / "recordings" / time.strftime("%Y%m%dT%H%M%S")
-    )
-    work.mkdir(parents=True, exist_ok=True)
-    recorder = _start_mcap_recorder(
-        collect,
-        SimpleNamespace(axol=robot),
-        SimpleNamespace(jelly=None),
-        relay,
-        expected,
-        work,
-        250,
-        # The relay runs the policy ring beside the dataset branch, which
-        # leaves the background cores almost no time for the recorder.
-        share_ik_core=True,
-    )
+    if work is None:
+        work = root / time.strftime("%Y%m%dT%H%M%S")
+        work.mkdir(parents=True, exist_ok=True)
+        resume.start(work, ident, software_version=_software_version())
+    session_folder = work
+
+    def on_saved(label: str) -> None:
+        note_saved(root, session_folder, label)
+
+    try:
+        recorder = _start_mcap_recorder(
+            collect,
+            SimpleNamespace(axol=robot),
+            SimpleNamespace(jelly=None),
+            relay,
+            expected,
+            work,
+            250,
+            # The relay runs the policy ring beside the dataset branch, which
+            # leaves the background cores almost no time for the recorder.
+            share_ik_core=True,
+        )
+    except BaseException:
+        relay.shutdown()
+        resume.discard_if_unsaved(work)
+        raise
     solver = KinematicsSolver(cfg.kinematics)
     head = _Camera(
         relay.raw_cameras[head_src], _lens(scene.cameras[head_src].intrinsics), board
@@ -1657,8 +2424,12 @@ async def run_robot_session(
                 wrist=wrist,
                 head_right=head_right,
                 head_stereo=scene.stereo,
-                web_prompts=bool(getattr(cfg, "web_prompts", False)),
+                web_prompts=web,
+                limits=getattr(cfg, "checks", None),
+                saved=set(resume.saved(work)),
+                on_saved=on_saved,
             )
+            session.resume_within_h = hours
             # The panel's Stop is a SIGINT. asyncio's handler cancels the run;
             # note it first, so an error raised on the way out (the camera
             # and recorder processes get it too) still counts as a Stop.
@@ -1675,11 +2446,70 @@ async def run_robot_session(
             finally:
                 signal.signal(signal.SIGINT, previous)
     finally:
-        recorder.close()
-        relay.shutdown()
-        restore_cores()
+        try:
+            recorder.close()
+            relay.shutdown()
+            restore_cores()
+        finally:
+            # A run that saved nothing leaves nothing behind.
+            resume.discard_if_unsaved(work)
     say(f"Both recordings are saved in {work}.")
     return solve_recordings(cfg, board, work, say=say, tree=tree, collect=collect)
+
+
+def _software_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("almond-axol")
+    except PackageNotFoundError:
+        return ""
+
+
+def note_saved(root: Path, folder: Path, label: str) -> None:
+    """Note in the run's session file that recording ``label`` is saved.
+    Once Recording A is, every other run folder under ``root`` is deleted:
+    only the newest run can be continued."""
+    from . import resume
+
+    # The recorder numbers episodes on from the files there: the newest is
+    # the one just saved.
+    files = sorted(folder.glob("episode_*.mcap"))
+    if files:
+        resume.mark_saved(folder, label, files[-1].name)
+    if label == "A":
+        resume.prune(root, keep=folder)
+
+
+def resume_folder(root: Path, ident: dict[str, Any], hours: float, web: bool) -> Path:
+    """The last run's folder, to continue it on this robot as it is now.
+
+    Raises:
+        CannotResume: There is no run to continue, or the robot, its
+            cameras, the image mode, the arms' zeroing or the board changed
+            since its Recording A, or that recording is too old.
+    """
+    from . import resume
+
+    start_over = (
+        "turn off Continue the last run" if web else "run it without `--resume`"
+    )
+    folder = resume.newest(root)
+    if folder is None:
+        raise CannotResume(
+            "There is no stopped run to continue: no saved Recording A was "
+            f"found in {root}. Start over: {start_over}.",
+            "There is no stopped run to continue.",
+        )
+    reasons = resume.problems(resume.load(folder) or {}, ident, max_age_h=hours)
+    if reasons:
+        raise CannotResume(
+            "Can't continue the last run. "
+            + " ".join(reasons)
+            + f" Start over: {start_over}.",
+            "The last run can't be continued.",
+        )
+    return folder
 
 
 def solve_recordings(
@@ -1696,15 +2526,23 @@ def solve_recordings(
 
     ``folder`` is where a run recorded (``episode_*.mcap``) or an evidence
     package (``recording_A.mcap`` and ``recording_B.mcap``, which stay in it).
+    A run's folder whose recordings went into the package is deleted.
     """
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot.identity import hub_serial
     from ..settings import resolve_gripper, resolve_robot_model
+    from . import resume
     from .procedure import run
 
     folder = Path(folder).expanduser()
-    paths = sorted(folder.glob("episode_*.mcap"))
+    # A run's session file says which file is which recording.
+    named = resume.saved(folder)
+    paths = (
+        [named["A"], named["B"]]
+        if "A" in named and "B" in named
+        else sorted(folder.glob("episode_*.mcap"))
+    )
     stored = [folder / "recording_A.mcap", folder / "recording_B.mcap"]
     keep = len(paths) < 2 and all(p.is_file() for p in stored)
     if keep:
@@ -1721,7 +2559,7 @@ def solve_recordings(
     collect = collect or collect_config()
     codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}
-    return run(
+    result = run(
         paths[-2],
         paths[-1],
         board=board,
@@ -1738,3 +2576,7 @@ def solve_recordings(
         progress=say,
         keep_recordings=keep,
     )
+    if not keep and resume.load(folder) is not None:
+        # The recordings are in the evidence package now.
+        resume.discard(folder)
+    return result

@@ -86,10 +86,16 @@ class JointFit:
     ``tree.fk(base, tip, joints)`` gives a link's pose (the URDF). Leave out
     a joint whose offset the views can't tell from something else: the last
     joint before a camera turns it as a different camera mount would.
+
+    ``shared`` names two joints the views only tell apart from each other:
+    they are fitted as one number, the first's offset, with the second's that
+    number times ``shared_sign``.
     """
 
     tree: Any
     names: tuple[str, ...]
+    shared: tuple[str, str] | None = None
+    shared_sign: float = 1.0
 
 
 @dataclass
@@ -219,6 +225,14 @@ class _Problem:
         self.joint_keys = tuple(joints.names) if joints is not None else ()
         offsets = offsets or {}
         self.offset0 = np.array([float(offsets.get(n, 0.0)) for n in self.joint_keys])
+        # Each joint's offset from the solve's own numbers: one each, but for
+        # the two that share one.
+        self.spread = np.eye(len(self.joint_keys))
+        shared = joints.shared if joints is not None else None
+        if joints is not None and shared is not None:
+            first, second = (self.joint_keys.index(n) for n in shared)
+            self.spread[second, first] = joints.shared_sign
+            self.spread = np.delete(self.spread, second, axis=1)
         # The views whose mount moves with the fitted joints.
         self.moving = [
             i
@@ -231,7 +245,7 @@ class _Problem:
         self._mounts: dict[bytes, list[np.ndarray]] = {}
 
     def n_params(self) -> int:
-        return 6 * (len(self.cam_keys) + len(self.place_keys)) + len(self.joint_keys)
+        return 6 * (len(self.cam_keys) + len(self.place_keys)) + self.spread.shape[1]
 
     def _mount_poses(self, offsets: np.ndarray) -> list[np.ndarray]:
         """Each view's mount pose with ``offsets`` added to its readings."""
@@ -269,7 +283,7 @@ class _Problem:
             for j, key in enumerate(self.place_keys)
         }
         first = 6 * (n + len(self.place_keys))
-        offsets = self.offset0 + x[first : first + len(self.joint_keys)]
+        offsets = self.offset0 + self.spread @ x[first:]
         return _State(
             cams,
             places,
@@ -421,8 +435,24 @@ def solve(
             rms.append(float(np.sqrt(np.mean(np.sum(r * r, axis=1)))))
         for view, value in zip(used, rms, strict=True):
             view_rms[id(view)] = value
-        cutoff = max(_OUTLIER_FACTOR * float(np.median(rms)), _OUTLIER_FLOOR_PX)
-        bad = [v for v, value in zip(used, rms, strict=True) if value > cutoff]
+        # Each camera's views against its own: the head camera's fit to a pixel
+        # while an arm's play leaves a wrist camera's at ten, and one cutoff
+        # for all would throw the wrist views out.
+        cutoff = {
+            key: max(
+                _OUTLIER_FACTOR
+                * float(
+                    np.median(
+                        [r for v, r in zip(used, rms, strict=True) if v.camera == key]
+                    )
+                ),
+                _OUTLIER_FLOOR_PX,
+            )
+            for key in {v.camera for v in used}
+        }
+        bad = [
+            v for v, value in zip(used, rms, strict=True) if value > cutoff[v.camera]
+        ]
         if not bad or _round == 1:
             break
         rejected += bad

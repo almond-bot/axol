@@ -313,6 +313,18 @@ def _calibration_cameras() -> type:
     return CameraCalibrationCmdConfig
 
 
+def _calibration_resume_suggestions() -> list[dict[str, Any]]:
+    """The run Calibrate cameras can continue, as one row (none: nothing to
+    continue). The form shows **Continue the last run** only with a row."""
+    from ..camera_calibration import resume
+    from ..camera_calibration.file import REPORTS_DIR
+
+    folder = resume.resumable(resume.recordings_root(REPORTS_DIR))
+    if folder is None:
+        return []
+    return [{"value": "true", "label": resume.describe(folder)}]
+
+
 def _replay_dataset() -> type:
     from ..cli.replay_dataset import ReplayDatasetConfig
 
@@ -550,7 +562,12 @@ COMMANDS: dict[str, CommandDef] = {
         # start recording and save or discard an episode, and mirrors the
         # headset HUD (phase, episode number, saved count).
         episode_control=_collect_data_control,
-        per_run_fields=("repo_id", "task", "operator", "episode_metadata"),
+        per_run_fields=(
+            "repo_id",
+            "task",
+            "operator",
+            "episode_metadata",
+        ),
     ),
     "collect-dagger": CommandDef(
         "collect-dagger",
@@ -613,7 +630,7 @@ COMMANDS: dict[str, CommandDef] = {
         "Arm cycle",
         "Sweep every joint through its full range of motion in a loop, for 1 hour by "
         "default, and record telemetry for the dashboard. Streams every camera during "
-        "the test and reports any camera that stops.",
+        "the test and fails it if a camera stops.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..diagnostics.rom.enable"),
@@ -886,7 +903,15 @@ COMMANDS: dict[str, CommandDef] = {
         uses_cameras=True,
         hardware_profiles=("axol",),
         section="test",
+        field_suggestions={"resume": _calibration_resume_suggestions},
         form_fields={
+            # Shown only when there is a stopped run to continue.
+            "resume": {
+                "label": "Continue the last run",
+                "help": "Keep the recordings the last run saved before it stopped, "
+                "and record only the rest.",
+                "hideWithoutSuggestions": True,
+            },
             "board.id": {
                 "label": "Board ID",
                 "help": "The ID printed on the board, or one you write on it. Each "

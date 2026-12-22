@@ -309,7 +309,7 @@ describe("supervisor pure helpers", () => {
     expect(isCustomPolicyRun({ policy_type: "act" })).toBe(false)
   })
 
-  it("shows Operator and Episode metadata only for an MCAP recording", () => {
+  it("shows the MCAP-only fields only for an MCAP recording", () => {
     const field = (key: string): SchemaField => ({
       kind: "field",
       key,

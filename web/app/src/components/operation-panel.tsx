@@ -176,7 +176,7 @@ export function OperationPanel({
   // Run Policy's policy path is required for a LeRobot checkpoint but optional
   // for a custom policy server, so the rule follows the selected policy type.
   const customPolicy = isCustomPolicyRun(effectiveSettings)
-  // Operator and Episode metadata are saved only in MCAP episodes.
+  // Operator and Episode metadata apply only to MCAP episodes.
   const mcapRun = isMcapRun(effectiveSettings, liveArgs ? null : sharedValues)
   const runFields = useMemo(
     () =>
@@ -826,11 +826,12 @@ const PHASE_STYLES: Record<string, { label: string; cls: string; kind: "dot" | "
       cls: "border-orange-400/60 bg-orange-400/15 text-orange-200",
       kind: "pulse",
     },
-    // The realtime core took the session limp on a loss-of-trust fault
-    // (persistently late control ticks, a silent motor): the arms are in
-    // gravity comp for good, nothing here restarts them — the operator
-    // hand-guides them to rest, then stops and starts the operation again.
-    // No episode buttons render in this phase; Stop is the only way out.
+    // Tracking is lost for the rest of the session: the realtime core went
+    // limp (a silent motor, a runaway) and the arms are in gravity comp, or
+    // the IK process stopped and the arms hold where they are. Nothing here
+    // restarts tracking. The operator hand-guides limp arms down, then stops
+    // and starts the operation again. No episode buttons render in this
+    // phase; Stop is the only way out.
     faulted: {
       label: "Faulted",
       cls: "border-red-500/60 bg-red-500/15 text-red-200",

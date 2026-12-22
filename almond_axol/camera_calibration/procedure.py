@@ -50,7 +50,7 @@ from .checks import (
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
-from .recording import Recording, read
+from .recording import Frame, Recording, read
 from .solve import CameraSpec, JointFit, Limits, View, solve
 
 _logger = logging.getLogger(__name__)
@@ -79,11 +79,24 @@ _CAMERA_OF = {
 }
 # The arm joints whose zero offset is fitted, by their place in the arm
 # (0 is shoulder 1): shoulder 2, shoulder 3, the elbow, wrist 1 and wrist 2.
-# Shoulder 1 is left out: both arms turn it about one shared line, so turning
-# it moves the arms as turning the board and the head camera the other way
-# would. Wrist 3 is left out: it turns the wrist camera as a different camera
-# mount would.
+# Wrist 3 is left out: it turns the wrist camera as a different camera mount
+# would.
 OFFSET_JOINTS = (1, 2, 3, 4, 5)
+# Shoulder 1 is fitted only with both arms. They turn it about one shared
+# line, so turning both the same way moves the arms as turning the board and
+# the head camera the other way would: the views can't see that part. How far
+# the arms are turned from each other they do see: it is fitted as one number
+# and split between the arms (_shoulder_1_sign). Left out, it is forced into
+# every other joint and the head camera. On a robot freshly zeroed at its end
+# stops the arms were 2.5 degrees apart, and fitting it took their error on
+# Recording B from 17 and 12 mm to 6.4 mm each.
+_SHOULDER_1 = 0
+# Head camera views of each board placement the fit uses. The board lies
+# still, but one view's noise (and the body's sway as an arm reaches) moves
+# the head camera by a centimetre, since it trades sideways shift against
+# tilt: on one robot's recordings the arms' error went from 6.8 to 9.2 mm on
+# the choice of a single view. Every view would outweigh the wrists' instead.
+_HEAD_VIEWS = 5
 # Each arm joint's name, by its place in the arm.
 _JOINT_LABELS = (
     "shoulder 1",
@@ -170,13 +183,46 @@ def offset_joints(
     arm_joints: Mapping[str, Sequence[str]], sides: Sequence[str]
 ) -> tuple[str, ...]:
     """The joints of ``sides`` whose zero offset is fitted."""
+    arms = [side for side in sides if side in arm_joints]
+    joints = (_SHOULDER_1, *OFFSET_JOINTS) if len(arms) > 1 else OFFSET_JOINTS
     return tuple(
         arm_joints[side][i]
-        for side in sides
-        if side in arm_joints
-        for i in OFFSET_JOINTS
+        for side in arms
+        for i in joints
         if i < len(arm_joints[side])
     )
+
+
+def _spread_views(frames: Sequence[Frame]) -> list[Frame]:
+    """:data:`_HEAD_VIEWS` of a fixed camera's views of each placement, spread
+    over the time the board lay there."""
+    by_placement: dict[int, list[Frame]] = {}
+    for frame in frames:
+        by_placement.setdefault(frame.placement, []).append(frame)
+    out: list[Frame] = []
+    for seen in by_placement.values():
+        count = min(_HEAD_VIEWS, len(seen))
+        out += [seen[i] for i in np.linspace(0, len(seen) - 1, count).astype(int)]
+    return out
+
+
+def _shoulder_1_sign(tree: Any, pair: Sequence[str]) -> float:
+    """The second arm's shoulder 1 offset for each unit of the first's, so
+    the two turn the arms apart by as much each: 1 when the joints' axes point
+    opposite ways, -1 when they point the same way."""
+
+    def axis(name: str) -> np.ndarray:
+        child = next(j.child for j in tree.path("root", _tip(name)) if j.name == name)
+        turned = tree.fk("root", child, {name: 0.1})[:3, :3]
+        step = turned @ tree.fk("root", child, {name: 0.0})[:3, :3].T
+        return np.array(
+            [step[2, 1] - step[1, 2], step[0, 2] - step[2, 0], step[1, 0] - step[0, 1]]
+        )
+
+    def _tip(name: str) -> str:
+        return "left_w2" if name.startswith("left_") else "right_w2"
+
+    return -1.0 if float(axis(pair[0]) @ axis(pair[1])) > 0.0 else 1.0
 
 
 def fit(
@@ -195,24 +241,24 @@ def fit(
     if arm_joints:
         sides = [s for s in ("left", "right") if f"{s}_wrist" in specs]
         names = offset_joints(arm_joints, sides)
-        joints = JointFit(tree, names) if names else None
+        pair = tuple(arm_joints[s][_SHOULDER_1] for s in sides)
+        if names and len(pair) == 2 and all(n in names for n in pair):
+            joints = JointFit(
+                tree, names, shared=pair, shared_sign=_shoulder_1_sign(tree, pair)
+            )
+        else:
+            joints = JointFit(tree, names) if names else None
     views: list[View] = []
     for camera, key in _SPEC_OF.items():
         if key not in specs:
             continue
         mount = _MOUNTS[key]
-        seen: set[int] = set()
-        for frame in recording.frames.get(camera, []):
-            if frame.phase != "table":
-                continue
-            if mount == "root":
-                # The board lies still: one head view per placement is enough.
-                if frame.placement in seen:
-                    continue
-                seen.add(frame.placement)
-                pose = np.eye(4)
-                views.append(View(key, frame.placement, pose, frame.detection))
-                continue
+        table = [f for f in recording.frames.get(camera, []) if f.phase == "table"]
+        if mount == "root":
+            for frame in _spread_views(table):
+                views.append(View(key, frame.placement, np.eye(4), frame.detection))
+            continue
+        for frame in table:
             pose = tree.fk("root", mount, frame.joints)
             views.append(
                 View(key, frame.placement, pose, frame.detection, joints=frame.joints)

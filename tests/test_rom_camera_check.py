@@ -1,11 +1,13 @@
 """The ROM test's camera check: streaming every camera while the arms sweep.
 
 A GMSL cable pinched at a wrist drops the camera only at some poses, so
-``diag.arm-cycle`` streams every camera for the whole run and reports each
-stop with the sweep that was running. These tests pin the bookkeeping (stop
-detection, recovery, the restart policy, kernel errors, the report) with
-explicit clocks, the skip reasons when the check can't run, and that the ROM
-test prints the report on every way out, before the arms return home.
+``diag.arm-cycle`` streams every camera for the whole run and fails at the
+first stop, tagged with the sweep that was running. These tests pin the
+bookkeeping (stop detection, the failure, start retries and the restart
+policy, kernel errors, the report) with explicit clocks, the skip reasons when
+the check can't run, that the ROM test stops on a camera stop and prints the
+report on every way out before the arms return home, and that a failed check
+always exits with an error.
 """
 
 from __future__ import annotations
@@ -105,24 +107,64 @@ class StreamStateTest(unittest.TestCase):
         self.assertEqual(stop.order, [(A, T0 + 20)])
         self.assertEqual(stop.still_streaming, [B])
         self.assertEqual(stop.step, "cycle 3, WRIST 2 (right)")
-        # Polling again while the stop is open doesn't record a second one.
+        self.assertIs(state.failure, stop)
+        self.assertEqual(
+            sc.failure_message(state),
+            f"Camera {A} stopped streaming during cycle 3, WRIST 2 (right).",
+        )
+        # Polling again after the failure doesn't record a second stop.
         state.pipeline_started(T0 + 31)
         self.assertIsNone(state.poll(T0 + 32, exited=False))
         self.assertEqual(len(state.stops), 1)
 
-    def test_back_when_every_camera_reports_again(self) -> None:
+    def test_a_failed_start_is_back_when_every_camera_reports(self) -> None:
         state = _state()
-        _stream(state, T0 + 2, T0 + 10, A, B)
-        self.assertEqual(state.poll(T0 + 21, exited=False), "stop")
+        self.assertEqual(state.poll(T0 + 6, exited=True), "failed")
+        state.record_failed_start(T0 + 6)
         state.record_service_restart()
-        state.pipeline_started(T0 + 27)
-        state.on_report(A, 100, 60.0, T0 + 40)
+        state.pipeline_started(T0 + 12)
+        state.on_report(A, 100, 60.0, T0 + 20)
         self.assertIsNotNone(state.open_stop())
-        state.on_report(B, 100, 60.0, T0 + 41)
+        state.on_report(B, 100, 60.0, T0 + 21)
         stop = state.stops[0]
-        self.assertEqual(stop.recovered_at, T0 + 41)
+        self.assertEqual(stop.recovered_at, T0 + 21)
         self.assertEqual(stop.service_restarts, 1)
         self.assertIsNone(state.open_stop())
+        # A start that recovers isn't a failure, even at the end.
+        state.close()
+        self.assertIsNone(state.failure)
+
+    def test_cameras_that_never_all_stream_fail_at_the_deadline(self) -> None:
+        state = _state()
+        state.note_step("getting ready", T0)
+        state.on_report(A, 100, 60.0, T0 + 3)  # B never reports
+        self.assertEqual(state.poll(T0 + 13, exited=False), "failed")
+        state.record_failed_start(T0 + 13)
+        # A later retry is still within its own start timeout at the deadline.
+        state.pipeline_started(T0 + sc.START_DEADLINE_S - 10)
+        self.assertIsNone(state.poll(T0 + sc.START_DEADLINE_S - 1, exited=False))
+        self.assertEqual(state.poll(T0 + sc.START_DEADLINE_S, exited=False), "stop")
+        self.assertTrue(state.failure is not None and state.failure.failed_start)
+        self.assertEqual(len(state.stops), 1)
+        self.assertEqual(
+            sc.failure_message(state), "The cameras didn't start streaming."
+        )
+
+    def test_not_streaming_at_the_end_is_a_failure(self) -> None:
+        state = _state()
+        self.assertEqual(state.poll(T0 + 6, exited=True), "failed")
+        state.record_failed_start(T0 + 6)
+        self.assertIsNone(state.failure)
+        state.close()  # the operator stopped the test during the retry
+        self.assertIsNotNone(state.failure)
+
+    def test_a_clean_run_is_not_a_failure(self) -> None:
+        state = _state()
+        _stream(state, T0 + 2, T0 + 60, A, B)
+        self.assertIsNone(state.poll(T0 + 61, exited=False))
+        state.close()
+        self.assertIsNone(state.failure)
+        self.assertIsNone(sc.failure_message(state))
 
     def test_every_third_failed_start_restarts_the_service(self) -> None:
         state = _state()
@@ -199,9 +241,6 @@ class ReportTest(unittest.TestCase):
         _stream(state, T0 + 2, T0 + 10, A, B)
         state.on_report(B, 1000, 37.0, T0 + 12)
         self.assertEqual(state.poll(T0 + 22, exited=False), "stop")
-        state.record_service_restart()
-        state.pipeline_started(T0 + 28)
-        _stream(state, T0 + 31, T0 + 33, A, B)
         state.on_kernel(T0 + 9, "zedx 2-0010: zedx_set_gain: GAIN control error")
         text = "\n".join(sc.format_report(state, T0 + 60))
         self.assertIn("The stream stopped 1 time:", text)
@@ -209,18 +248,21 @@ class ReportTest(unittest.TestCase):
             f"Arm: cycle 1, WRIST 2 (right). {A} stopped first, then {B} 2 s later.",
             text,
         )
-        self.assertIn("Back after 21 s (1 camera service restart).", text)
+        self.assertIn("The test stopped.", text)
+        self.assertIn("Restart the camera service before you use them.", text)
         self.assertNotIn("Still streaming", text)
         self.assertIn(f"{B}: 1 window, lowest 37 fps", text)
         self.assertIn("1 x  zedx 2-0010: zedx_set_gain: GAIN control error", text)
         self.assertNotIn("No camera issues.", text)
 
-    def test_not_back_at_the_end_says_to_restart_the_service(self) -> None:
+    def test_a_failed_start_at_the_end_says_to_restart_the_service(self) -> None:
         state = _state()
-        _stream(state, T0 + 2, T0 + 10, A, B)
-        state.poll(T0 + 20, exited=False)
+        state.poll(T0 + 10, exited=True)
+        state.record_failed_start(T0 + 10)
+        state.close()
         text = "\n".join(sc.format_report(state, T0 + 50))
-        self.assertIn("Not back when the test ended (40 s later).", text)
+        self.assertIn("The cameras didn't start streaming.", text)
+        self.assertIn("Not back when the test ended (50 s later)", text)
         self.assertIn("Restart the camera service before you use them.", text)
 
 
@@ -298,7 +340,7 @@ exec sleep 60
 
 @unittest.skipIf(os.name != "posix", "needs a POSIX shell")
 class WatchdogEndToEndTest(unittest.TestCase):
-    def test_a_stall_restarts_the_service_and_the_report_lists_it(self) -> None:
+    def test_a_stall_fails_the_check_without_a_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             # Resolved: the report is saved without following directory links,
             # and macOS's temp folder sits behind one.
@@ -334,15 +376,22 @@ class WatchdogEndToEndTest(unittest.TestCase):
                 self.assertTrue(check.start())
                 check.note_step("cycle 1, WRIST 2 (left)")
                 deadline = time.time() + 10
-                while len(restarts) < 2 and time.time() < deadline:
+                while check.failure is None and time.time() < deadline:
                     time.sleep(0.05)
+                failure = check.failure
+                time.sleep(0.3)  # the failed check doesn't restart anything
                 lines = check.finish()
                 self.assertEqual(check.finish(), lines)  # idempotent
             assert lines is not None
             text = "\n".join(lines)
-            # One restart before streaming, one for the stall.
-            self.assertGreaterEqual(len(restarts), 2)
+            # The restart before streaming, and none for the stall.
+            self.assertEqual(len(restarts), 1)
+            self.assertEqual(
+                failure, f"Camera {A} stopped streaming during cycle 1, WRIST 2 (left)."
+            )
+            self.assertIn(f"Camera check failed: {failure}", out)
             self.assertIn("The stream stopped", text)
+            self.assertIn("The test stopped.", text)
             self.assertIn("Arm: cycle 1, WRIST 2 (left).", text)
             self.assertIn("zedx_set_gain: GAIN control error", text)
             saved = list(Path(tmp, "captures").glob("cameras_*.txt"))
@@ -354,10 +403,22 @@ class _FakeCheck:
     """Records the ROM test's calls in order, sharing a timeline."""
 
     timeline: list[str]
+    # Set to fail the check: before finish() (a camera stop the soak sees) or
+    # only from finish() on (cameras not streaming at the end).
+    fail_with: str | None = None
+    fail_at_finish = False
 
     def __init__(self) -> None:
         self.notes: list[str] = []
+        self.finished = False
+        self.running = True
         _FakeCheck.instance = self
+
+    @property
+    def failure(self) -> str | None:
+        if self.fail_at_finish and not self.finished:
+            return None
+        return self.fail_with
 
     def start(self) -> bool:
         self.timeline.append("camera start")
@@ -368,6 +429,7 @@ class _FakeCheck:
 
     def finish(self) -> list[str]:
         # Idempotent, like the real check: only the first call reports.
+        self.finished = True
         if "camera report" not in self.timeline:
             self.timeline.append("camera report")
         return []
@@ -399,6 +461,10 @@ class _Robot:
 
 
 class RomReportsCamerasTest(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self) -> None:
+        _FakeCheck.fail_with = None
+        _FakeCheck.fail_at_finish = False
+
     async def _run(self, cycle: Any, **kw: Any) -> list[str]:
         timeline: list[str] = []
         _FakeCheck.timeline = timeline
@@ -459,6 +525,32 @@ class RomReportsCamerasTest(unittest.IsolatedAsyncioTestCase):
 
         timeline = await self._run(cycle)
         self.assertEqual(timeline, ["camera start", "camera report"])
+
+    async def test_a_camera_stop_ends_the_soak_and_fails_the_run(self) -> None:
+        sweeps: list[str] = []
+
+        async def cycle(_robot: Any, left_q: Any, right_q: Any, **_: Any) -> Any:
+            sweeps.append("cycle")
+            _FakeCheck.fail_with = "Camera 1 stopped streaming during cycle 1."
+            await asyncio.sleep(3600)  # the camera watch cancels the sweep
+
+        with self.assertRaises(SystemExit) as raised:
+            await asyncio.wait_for(self._run(cycle), timeout=10)
+        self.assertIn("Test failed: Camera 1 stopped streaming", str(raised.exception))
+        self.assertEqual(sweeps, ["cycle"])
+        self.assertEqual(
+            _FakeCheck.timeline, ["camera start", "camera report", "return home"]
+        )
+
+    async def test_a_stopped_run_with_a_failed_check_still_fails(self) -> None:
+        async def cycle(*_: Any, **__: Any) -> Any:
+            raise asyncio.CancelledError  # the panel's Stop (SIGINT)
+
+        _FakeCheck.fail_with = "The cameras didn't start streaming."
+        _FakeCheck.fail_at_finish = True
+        with self.assertRaises(SystemExit) as raised:
+            await self._run(cycle)
+        self.assertIn("The cameras didn't start streaming.", str(raised.exception))
 
 
 class CliTest(unittest.TestCase):
