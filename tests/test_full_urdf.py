@@ -294,10 +294,11 @@ class ParcelFullUrdfTest(JellyFullUrdfTest):
 
 
 class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
-    """Jelly v2: a smaller base on the same lift, with the parcel
-    gripper and the head camera."""
+    """Jelly v2: a smaller base on the same lift, with the head camera and the
+    parcel gripper that carries a ZED X Nano."""
 
     jelly = "v2"
+    wrist_parts = ("w2", "gripper", "plate", "wrist_camera")
     # 667 mm of travel, measured on a Jelly v2 at the head camera (see
     # PARCEL_JELLY_LIFT_SPEC in scripts/build_urdfs.py); the mount plate was
     # not measured there.
@@ -321,14 +322,15 @@ class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
         self.assertAlmostEqual(float(floor), -0.4466, places=3)
 
     def test_above_the_body_it_is_the_parcel_gripper_model(self) -> None:
-        # The shoulder bar, head camera, arms and grippers are the parcel
-        # gripper's model on the standard Jelly, as they are.
+        # The shoulder bar, head camera and arms are the parcel gripper's
+        # model on the standard Jelly, as they are. The grippers are the ones
+        # that carry the Nanos (tests/test_parcel_nano.py).
         donor = ElementTree.parse(
             urdf_path(AxolModel.MOBILE, gripper="parcel")
         ).getroot()
         theirs = {ln.attrib["name"]: ln for ln in donor.findall("link")}
         ours = {ln.attrib["name"]: ln for ln in self.root.findall("link")}
-        for name in ("s1", "head", "left_w2", "right_gripper", "left_plate"):
+        for name in ("s1", "head", "left_e1", "right_w0", "left_w1"):
             with self.subTest(link=name):
                 self.assertEqual(
                     [ElementTree.tostring(el).strip() for el in ours[name]],
@@ -481,7 +483,7 @@ class CameraFramesTest(unittest.TestCase):
 
     def test_parcel_models_have_no_one_s_wrist_cameras(self) -> None:
         # The parcel gripper has no One S. Only Jelly v2 carries a
-        # ZED X Nano on each wrist (measured frames, NANO_WRIST_FRAMES).
+        # ZED X Nano on each wrist (the CAD's frames, NANO_WRIST_FRAMES).
         nanos = {"left_wrist_nano_left_optical", "right_wrist_nano_left_optical"}
         for urdf, extra in ((self.parcel, set()), (self.jelly_v2, nanos)):
             frames = {ln for ln in urdf.link_map if ln.endswith("_optical")}

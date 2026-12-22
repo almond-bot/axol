@@ -331,21 +331,21 @@ class ParcelToolTest(unittest.TestCase):
         np.testing.assert_array_equal(URDF_TOOL.foot(1.0), np.zeros(3))
 
     def test_the_feet(self) -> None:
-        # Angled: the open plate's front edge, 41.5 mm toward the box and
+        # Angled: the open plate's front edge, 41.6 mm toward the box and
         # 54 mm ahead of the mount, where the chamfer facet starts.
         for flush_deg in (0.0, 39.0):
             tool = parcel_tool(flush_deg, "flush")
-            self.assertAlmostEqual(tool.foot_fwd, 0.0542, places=9)
-            self.assertAlmostEqual(tool.foot_in, 0.0415, places=9)
-        # Straight: the fixed blade's front face, 20.5 mm across the axis
+            self.assertAlmostEqual(tool.foot_fwd, 0.0540, places=9)
+            self.assertAlmostEqual(tool.foot_in, 0.0416, places=9)
+        # Straight: the fixed blade's front face, 21.9 mm across the axis
         # from the box side, from 75 mm ahead of the mount; all four
         # contacts on it, ahead of the plate.
         tool = parcel_tool(39.0, "straight")
         self.assertEqual(tool.flush_tilt, 0.0)
         self.assertAlmostEqual(tool.foot_fwd, 0.075, places=9)
-        self.assertAlmostEqual(tool.foot_in, -0.0205, places=9)
+        self.assertAlmostEqual(tool.foot_in, -0.0219, places=9)
         for fwd, in_, _up in tool.patch:
-            self.assertAlmostEqual(in_, -0.0205, places=9)
+            self.assertAlmostEqual(in_, -0.0219, places=9)
             self.assertGreaterEqual(fwd, 0.075)
 
     def test_the_facet_and_tip_lie_on_the_box_side_at_the_chamfer_angle(self) -> None:
@@ -363,10 +363,10 @@ class ParcelToolTest(unittest.TestCase):
         # Angled: the facet and tip are proud of the body, the faces meet
         # first, so there's no floor at all.
         self.assertEqual(parcel_tool(39.0, "flush").min_width(0.01), 0.0)
-        # Straight: the open plates, behind the box, stand 62 mm past the
+        # Straight: the open plates, behind the box, stand 63.5 mm past the
         # blade faces toward each other.
         self.assertAlmostEqual(
-            parcel_tool(39.0, "straight").min_width(0.01), 0.134, places=9
+            parcel_tool(39.0, "straight").min_width(0.01), 0.137, places=9
         )
         # The stock gripper's face is on the mount axis and the 67 mm wrists
         # close with the width — a centimetre apart at 77 mm.
@@ -1180,7 +1180,7 @@ class StickControlTest(unittest.TestCase):
     def test_width_floor_follows_the_grasp(self) -> None:
         # The default floor is 0. The parcel gripper's contact faces are
         # proud of its body in the flush grasp, so they close all the way;
-        # straight, its open plates meet first (blade fronts ~124 mm apart).
+        # straight, its open plates meet first (blade fronts ~127 mm apart).
         # The stock gripper stops where its wrists would meet.
         self.assertEqual(VRTeleopConfig().box_width_min, 0.0)
         worker = _stick_worker()
@@ -1188,7 +1188,7 @@ class StickControlTest(unittest.TestCase):
         worker._config.box_flush_deg = 39.0
         frame = _stick_frame(r_stick_y=1.0)
         for tool, grasp, floor in (
-            ("parcel", "straight", 0.124),
+            ("parcel", "straight", 0.127),
             ("parcel", "flush", 0.0),
             ("parallel", "straight", 0.077),
             ("parallel", "flush", 0.077),

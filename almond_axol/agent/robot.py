@@ -288,11 +288,12 @@ class GripperShape:
 
 # The parallel gripper's fingers end 150 mm past the mount and meet on the
 # tip axis. The parcel gripper's fixed blade ends 138 mm past the mount, its
-# inner face 20 mm off the axis (+X on the left arm, -X on the right); the
-# plate swings in from the other side, ending 132 mm out against the blade.
+# inner face 22 mm off the axis where it is nearest (+X on the left arm, -X on
+# the right); the plate swings in from the other side, ending 132 mm out
+# against the blade.
 PARALLEL = GripperShape(reach_m=0.150, gap_m=0.095)
 PARCEL = GripperShape(
-    reach_m=0.138, gap_m=0.096 * math.pi, jaw_x_m={"left": 0.020, "right": -0.020}
+    reach_m=0.138, gap_m=0.096 * math.pi, jaw_x_m={"left": 0.022, "right": -0.022}
 )
 
 
@@ -3796,6 +3797,8 @@ class RobotTools:
             getattr(kin, "wrist_camera", None),
         ]
         named = "/".join("unknown" if p is None else str(p) for p in parts)
+        if str(parts[1]).startswith("parcel") and parts[2] == "v2":
+            named += "/cad-lens"  # wrist lenses moved: earlier ones don't hold
         urdf = getattr(kin, "urdf", None)
         if urdf:  # a calibrated model places the arms anew: its own corrections
             named += "/" + str(urdf).rsplit(".cal-", 1)[-1].removesuffix(".urdf")

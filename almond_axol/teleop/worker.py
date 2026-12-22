@@ -1977,7 +1977,7 @@ class IKWorker:
         would come within a clearance of each other in the current grasp
         (:meth:`ToolGeometry.min_width`). The parcel gripper's straight
         grasp closes until its open plates meet (``_PARCEL_BODY_CLEARANCE_M``,
-        ~124 mm between the blade fronts); its flush grasp's contacts are
+        ~127 mm between the blade fronts); its flush grasp's contacts are
         proud of everything else, so they may close to the operator's floor
         (``0`` by default: the faces together). The stock gripper's face is
         modelled on the mount axis and its wrists meet first, kept

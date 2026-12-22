@@ -86,6 +86,8 @@ Each version tells IK which parts of the body to keep the arms away from:
 
 **Parcel gripper.** With `axol.gripper` set to `parcel_v1` or `parcel_v2`, Axol on Jelly uses `axol_jelly_parcel.urdf` everywhere a URDF is chosen: the IK solver (`KinematicsConfig.gripper`, which teleop sets from `AxolConfig.gripper`), the sim viewer, the headset overlay and the control panel's pose viewer. Each gripper is a fixed jaw (`*_gripper`) and a plate hinged on it (`*_plate`). The hinge, `*_plate_joint`, turns through half a turn, with 0 alongside the jaw. On Jelly, the parcel gripper has no wrist cameras, so this model has only the head camera frames.
 
+On Jelly v2, each parcel gripper carries a ZED X Nano on a mount. `axol_jelly_v2_parcel.urdf` draws the camera and its mount on `left_wrist_camera` and `right_wrist_camera`, and IK keeps the arms clear of them. The left lens of each Nano is the `*_wrist_nano_left_optical` frame. The frame and the drawn camera both come from the gripper's CAD.
+
 The parcel gripper model exists for Jelly only. The other versions keep the parallel gripper whichever gripper is fitted.
 
 **Jelly v2.** With `jelly.design` set to `v2` (**Jelly type** in the control panel), Axol on Jelly uses Jelly v2's models: `axol_jelly_v2.urdf`, or `axol_jelly_v2_parcel.urdf` with a parcel gripper. The solver reads the setting from `KinematicsConfig.jelly_design`, and teleop fills it in from `JellyConfig.design`. IK keeps the arms clear of Jelly v2's deck, lift column, rear housing and lidar dome.

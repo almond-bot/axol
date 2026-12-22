@@ -141,9 +141,10 @@ def test_camera_links_by_slot() -> None:
 
 
 def test_the_parcel_jelly_wrist_nanos_look_down_past_their_jaws() -> None:
-    # Measured frames (scripts/build_urdfs.py NANO_WRIST_FRAMES): at joint
-    # zero the arms hang down, so each Nano looks down at the deck, and the
-    # two mounts are mirror images across the robot's midplane.
+    # The CAD's frames (scripts/build_urdfs.py NANO_WRIST_FRAMES): at joint
+    # zero the arms hang down, so each Nano looks down at the deck. The two
+    # mounts are mirror images across the robot's midplane, but the camera is
+    # the same part on both, so its left lens is 18 mm off its mirror image.
     poser = RobotPoser.from_urdf(
         urdf_path(AxolModel.MOBILE, gripper="parcel", jelly="v2")
     )
@@ -155,8 +156,8 @@ def test_the_parcel_jelly_wrist_nanos_look_down_past_their_jaws() -> None:
     gripper = poser.base_from("left_gripper", zero, zero, 1.0)
     assert np.linalg.norm(left[:3, 3] - gripper[:3, 3]) < 0.08
     mirror = np.diag([1.0, -1.0, 1.0])
-    assert np.allclose(mirror @ left[:3, 3], right[:3, 3], atol=0.03)
-    assert np.allclose(mirror @ left[:3, 2], right[:3, 2], atol=0.05)
+    assert np.allclose(mirror @ left[:3, 3], right[:3, 3], atol=0.02)
+    assert np.allclose(mirror @ left[:3, 2], right[:3, 2], atol=0.005)
 
 
 # -- RobotHistory ----------------------------------------------------------------------

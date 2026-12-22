@@ -163,7 +163,7 @@ _URDF_FILES: dict[AxolModel, str] = {
 _PARCEL_URDF = "axol_jelly_parcel.urdf"
 # Axol on Jelly v2 (JellyConfig.design = "v2"): a smaller base on the same
 # lift. With a parcel gripper, its model has a ZED X Nano on each wrist
-# (measured: there is no CAD of that mount).
+# (the camera and its lens frames are where the gripper's CAD has them).
 _JELLY_V2_URDF = "axol_jelly_v2.urdf"
 _JELLY_V2_PARCEL_URDF = "axol_jelly_v2_parcel.urdf"
 

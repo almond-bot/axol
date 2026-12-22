@@ -272,8 +272,9 @@ class ParcelUrdfContractTest(MobileUrdfContractTest):
         for side in ("left", "right"):
             self.assertIn(f"{side}_plate", links)
             self.assertNotIn(f"{side}_finger_1", links)
-            # No wrist camera on the parcel gripper.
-            self.assertNotIn(f"{side}_wrist_camera", links)
+            # A wrist camera only on Jelly v2's, a ZED X Nano whose lens is
+            # *_wrist_nano_left_optical.
+            self.assertEqual(f"{side}_wrist_camera" in links, self.jelly == "v2")
             self.assertNotIn(f"{side}_wrist_camera_optical", links)
 
     def test_plate_sweep_is_one_capsule(self) -> None:
@@ -294,8 +295,8 @@ class ParcelUrdfContractTest(MobileUrdfContractTest):
 
 
 class ParcelJellyUrdfContractTest(ParcelUrdfContractTest):
-    """Axol on Jelly v2: the same arms and parcel gripper on its own
-    base."""
+    """Axol on Jelly v2: the same arms on its own base, with the parcel
+    gripper that carries a ZED X Nano."""
 
     jelly = "v2"
 
@@ -352,6 +353,7 @@ _GENERATED_DIRS = tuple(
         "jelly_parcel",
         "parcel_jelly",
         "nano",
+        "parcel_nano",
         "standalone",
         "owl",
         "ox_cart",
