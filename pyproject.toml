@@ -110,6 +110,12 @@ sam3 = [
 # Vive tracker bridge (axol tracker.bridge). websockets is the bridge's WSS
 # client; libsurvive is installed by `axol provision`.
 tracker = ["websockets>=12,<16"]
+# Joint Tracker (reforge-core) compensates arm targets once a model folder is set
+# (ArmConfig.joint_tracker_model_dir). Python 3.12 only, and it needs a Reforge
+# license. The import is lazy, so the base install never needs it. reforge-core
+# has no wheels past 3.12, so a 3.13 environment (the hosted installer, Update
+# and the offline bundle) skips it: install it into a 3.12 environment by hand.
+joint-tracker = ["reforge-core>=3.1.2,<4; python_version < '3.13'"]
 # Real to sim (almond_axol/realsim): TSDF fusion, UV atlas and registration
 # (Open3D, MIT), convex decomposition for collision (CoACD, MIT) and the
 # photometric check's SSIM (scikit-image, BSD-3). Imported lazily: only

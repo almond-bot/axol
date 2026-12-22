@@ -1857,7 +1857,7 @@ class SettingsStore:
         self._strict = strict
         self._lock = threading.Lock()
         # Identity of the file last read or written. Another process (a CLI
-        # save, a calibration, a hand edit) may rewrite the
+        # save, the Joint Tracker calibration, a hand edit) may rewrite the
         # file while serve runs; a changed stamp re-reads it so serve neither
         # serves stale values nor overwrites that change on its next save.
         self._stamp = self._file_stamp()

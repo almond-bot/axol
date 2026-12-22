@@ -2,11 +2,13 @@
 
 With no Jelly driver the wheel motors are off, so the base can roll while
 the arms swing. That spoils any measurement taken against the base: camera
-calibration's board views, and the arm dynamics Factory calibration fits. Started with no command, the wheel core
+calibration's board views, and the arm dynamics Factory calibration and
+Joint Tracker calibration fit. Started with no command, the wheel core
 anchors the wheels into its park hold on its first tick and keeps them
 there. The lift isn't touched.
 
-Used by ``camera_calibration.robot`` and ``cli.tune.factory``. The caller must own the CAN bus (the serve layer releases
+Used by ``camera_calibration.robot``, ``cli.tune.factory`` and
+``cli.reforge``. The caller must own the CAN bus (the serve layer releases
 its Jelly link for a ``uses_can_bus`` command).
 """
 

@@ -132,6 +132,7 @@
         "group": "Advanced",
         "pages": [
           "advanced/development-install",
+          "advanced/joint-tracker",
           {
             "group": "CLI Reference",
             "pages": [

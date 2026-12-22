@@ -458,6 +458,8 @@ config = AxolConfig(                                           # per-joint, left
 
 Both arms share the `ArmConfig` defaults for gains and masses. The right arm's centres of mass are mirrored across X by `ArmConfig.mirror_to_right()`. Friction is measured separately for each arm, because the left and right motors differ (see `_LEFT_FRICTION` and `_RIGHT_FRICTION` in `almond_axol/robot/config.py`). Pass an explicit `left=` or `right=` to override either side.
 
+The right arm does not inherit the left arm's Joint Tracker model folder, so set `right.joint_tracker_model_dir` too. It also does not inherit the left arm's Joint Tracker batch size, so set `right.joint_tracker_batch_size` too.
+
 `shoulder_1` sets `kd_host_q=3` on both arms. This keeps its damper on the impedance mode and off a separate 12.5 to 13.6 Hz mode of the mast and forearm. Other joints leave `kd_host_q` at `None`, which uses 0.8.
 
 A `shoulder_1` or `shoulder_2` with an RMD-X8-P20-150 motor has different defaults: `kd_host=10`, `kd_host_q=3` and a separate fallback friction. `enable()` reads each motor's model, and the next `AxolConfig()` on this computer uses the matching defaults. If `enable()` logs that the session started with the settings for a different shoulder motor, create the config and the robot again.
