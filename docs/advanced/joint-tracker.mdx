@@ -1,0 +1,71 @@
+---
+title: "Joint Tracker"
+description: "Turn on Joint Tracker for each arm with its model folder, then check the arm's motion."
+---
+
+Joint Tracker changes the positions you command for each arm before they reach the motors. Each change comes from a model of that arm, so every arm needs its own model.
+
+## Install
+
+Joint Tracker comes with the [one-command install](/installation) and with each **Update** from the control panel. It also needs a Reforge license (see [Calibrate](#calibrate)).
+
+If Axol was installed before Joint Tracker was included, press **Update** in the control panel, or run the one-command install again.
+
+On a [development install](/advanced/development-install), add the `joint-tracker` extra on Python 3.12: `uv sync --extra joint-tracker`. Joint Tracker doesn't install on Python 3.13 or later.
+
+## Models
+
+Each arm needs its own model folder. Calibrate both arms from the control panel to create them. See [Calibrate](#calibrate).
+
+## Calibrate
+
+Calibration needs a Reforge API key. Contact Almond to get it. If Joint Tracker isn't installed, the calibration stops before the arms move (see [Install](#install)). Run **Factory calibration** before it, because Joint Tracker measures the arm as Factory calibration leaves it (see [Calibrating Axol](/guides/axol-calibration)).
+
+1. Add the key to the control panel's service on the Host Computer. Run `sudo systemctl edit axol` and add these lines:
+
+   ```ini
+   [Service]
+   Environment=REFORGE_API_KEY=<your key>
+   ```
+
+   Then run `sudo systemctl restart axol`.
+2. In the [control panel](/guides/diagnostics-dashboard#calibration), open **Diagnostics**, then **Calibration**. Click **Joint Tracker license** and press **Run**. The arms don't move. The first run downloads Reforge's tools.
+3. Clear the space around both arms. Click **Joint Tracker calibration** and press **Run**. Both arms move while Reforge measures them. On Axol on Jelly, the run holds Jelly's wheels in place until it ends. If the wheels don't start, the run stops before the arms move.
+4. When the run finishes, it saves two things in the settings for each arm:
+   - The model folder. This turns Joint Tracker on for that arm.
+   - The PD gains Reforge tuned for each joint, if Reforge accepted them. The arm's stiffness is set to 1.0 so the gains apply as tuned.
+
+   Restart any running operation, such as teleop, to use them.
+
+Reforge's tools and the models are stored in `~/reforge-interface` of the account you installed Axol from. To use another account, add `Environment=AXOL_RUN_USER=<account>` to the service in the same way.
+
+To calibrate from a terminal, put `REFORGE_API_KEY=<your key>` in a `.env` file in the folder you run `axol` from. Then run:
+
+```bash
+axol reforge.setup
+axol reforge.calibrate
+```
+
+Calibration works on any install. The arms use the models only when Joint Tracker is installed. See [Install](#install).
+
+## Turn it on
+
+Joint Tracker is off for an arm until it has a model folder. Calibration saves one for each arm. To turn Joint Tracker off, clear `joint_tracker_model_dir` for each arm under **General settings → Advanced** in the control panel.
+
+To use another model folder for one run, pass it on the command line. On `teleop`, pass the folder for each arm:
+
+```bash
+axol teleop --axol.left.joint_tracker_model_dir ~/joint-tracker/left --axol.right.joint_tracker_model_dir ~/joint-tracker/right
+```
+
+Other commands, such as `collect-data`, use the same setting under `robot_config.axol_config`, for example `--robot_config.axol_config.left.joint_tracker_model_dir`. See [Command configuration](/cli/configuration).
+
+## What to expect
+
+- Joint Tracker sends one command to each arm at a steady rate, 120 Hz by default.
+- If your command source is faster, Joint Tracker uses the newest command at each step and skips the others.
+- If your command source is slower or stops, Joint Tracker repeats the last command, so the arm holds its position. This continues until you disable or disconnect the arm, or another command takes control of it, such as gravity compensation.
+- The arm follows each command with a short delay.
+- Joint limits still apply to the compensated positions.
+
+Check the arm's motion on the robot before you run a task with it.

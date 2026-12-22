@@ -12,7 +12,7 @@ Until you calibrate, Axol uses default values that work on any unit. Slow, preci
 - Clear the space around both arms.
 - Keep the E-Stop within reach.
 - Stop any other operation that is using Axol.
-- Plan for about 1.5 hours. Each joint takes about 6 minutes.
+- Plan for about 50 minutes. Each joint takes about 6 minutes, and both arms calibrate at the same time.
 
 ## Run the calibration
 
@@ -22,9 +22,9 @@ In a terminal on the Host Computer, run:
 axol tune.factory
 ```
 
-You can also press **Factory calibration (all joints)** in the [diagnostics dashboard](/guides/diagnostics-dashboard).
+You can also run it from the [diagnostics dashboard](/guides/diagnostics-dashboard#calibration). Open **Diagnostics**, then **Calibration**, and click **Factory calibration**.
 
-Axol moves each joint of both arms back and forth at slow and moderate speeds, starting at the wrists. From these sweeps it measures each joint's friction and the weight of the links it carries. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
+Axol moves each joint back and forth at slow and moderate speeds, starting at the wrists. Both arms move at the same time, except for `shoulder_3`, which each arm calibrates while the other waits at rest. From these sweeps it measures each joint's friction and the weight of the links it carries. On Axol on Jelly, the run holds Jelly's wheels in place until it ends. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
 
 The new calibration takes effect on this computer as soon as the run finishes. It is saved to `~/.almond/calibration.json`.
 

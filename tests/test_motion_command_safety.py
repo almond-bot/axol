@@ -468,8 +468,12 @@ class MotionCommandSafetyTest(unittest.IsolatedAsyncioTestCase):
 
         robot = object.__new__(AxolHardware)
         robot._shutdown_pending = False
-        robot.left = SimpleNamespace(stop_telemetry=fail_stop)
-        robot.right = SimpleNamespace(stop_telemetry=blocked_stop)
+        robot.left = SimpleNamespace(
+            stop_telemetry=fail_stop, close_joint_tracker=AsyncMock()
+        )
+        robot.right = SimpleNamespace(
+            stop_telemetry=blocked_stop, close_joint_tracker=AsyncMock()
+        )
         robot._left_bus = SimpleNamespace(close=AsyncMock(), stalled=False)
         robot._right_bus = SimpleNamespace(close=AsyncMock(), stalled=False)
 

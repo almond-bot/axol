@@ -793,6 +793,28 @@ class ArmConfig:
     gripper: PositionForceConfig = field(
         default_factory=lambda: PositionForceConfig(torque_limit=0.5, max_speed=10.0)
     )
+    # Folder with this arm's Joint Tracker models. Unset turns Joint Tracker off.
+    joint_tracker_model_dir: str | None = None
+    # Rate [Hz] that Joint Tracker assumes between commands, so its time step is
+    # 1 / joint_tracker_hz seconds. It is also how often Joint Tracker solves and
+    # sends a command, whatever rate commands come in at. Each solve takes about
+    # 2 ms of CPU per arm, so a lower rate uses less CPU.
+    joint_tracker_hz: float = 120.0
+
+    def __post_init__(self) -> None:
+        if (
+            self.joint_tracker_model_dir is not None
+            and not self.joint_tracker_model_dir.strip()
+        ):
+            raise ValueError(
+                "joint_tracker_model_dir is empty. Give the model folder, or leave it "
+                "unset to turn Joint Tracker off."
+            )
+        if not (math.isfinite(self.joint_tracker_hz) and self.joint_tracker_hz > 0.0):
+            raise ValueError(
+                "joint_tracker_hz must be a finite number above zero, got "
+                f"{self.joint_tracker_hz:g}. This sets the control rate in Hz."
+            )
 
     def mirror_to_right(self) -> "ArmConfig":
         """Return a copy with link CoMs mirrored across the X axis.
@@ -804,6 +826,8 @@ class ArmConfig:
         """
         out = replace(
             self,
+            # Each arm has its own Joint Tracker models, so the copy has none.
+            joint_tracker_model_dir=None,
             shoulder_1=replace(self.shoulder_1, com=_flip_x(self.shoulder_1.com)),
             shoulder_2=replace(self.shoulder_2, com=_flip_x(self.shoulder_2.com)),
             shoulder_3=replace(self.shoulder_3, com=_flip_x(self.shoulder_3.com)),
