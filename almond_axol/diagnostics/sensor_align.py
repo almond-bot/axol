@@ -83,11 +83,52 @@ async def capture_clouds(
     return got
 
 
-async def capture_lidar(
-    host: str, port: int, seconds: float
+def capture_scene_frame(host: str, port: int) -> str | None:
+    """The frame the 3D scene places its clouds in: ``"map"`` (it follows the
+    lidar map's pose of the base) or ``"base"`` (the base stands at its
+    origin). None when the server doesn't say."""
+    import urllib.request
+
+    url = f"https://{host}:{port}/api/scene/status"
+    try:
+        with urllib.request.urlopen(url, context=_ssl(), timeout=10) as reply:
+            frame = json.load(reply).get("frame")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return frame if frame in ("map", "base") else None
+
+
+def place_scans(
+    scans: dict[int, np.ndarray], poses: dict[int, np.ndarray], frame: str | None
 ) -> tuple[np.ndarray | None, str | None]:
-    """The lidar's points over ``seconds``, in the scene frame (each scan
-    placed by the map's pose of the base when it was taken), or (None, why)."""
+    """``scans`` (base frame, by sequence number) in the scene's ``frame``, or
+    (None, why).
+
+    The lidar map keeps its own pose of the base, and the scene only uses it
+    in the ``"map"`` frame. In the ``"base"`` frame the scans are already where
+    the scene has them; moving them by the map's pose would put them metres
+    from what the cameras see."""
+    if not scans:
+        return None, "no lidar scans"
+    if frame == "base":
+        return np.concatenate(list(scans.values())), None
+    if not poses:
+        return None, "the lidar map has no pose for the robot yet"
+    placed = [
+        xyz @ poses[seq][:3, :3].T + poses[seq][:3, 3]
+        for seq, xyz in scans.items()
+        if seq in poses
+    ]
+    if not placed:
+        return None, "no lidar scan has a pose"
+    return np.concatenate(placed), None
+
+
+async def capture_lidar(
+    host: str, port: int, seconds: float, frame: str | None = "map"
+) -> tuple[np.ndarray | None, str | None]:
+    """The lidar's points over ``seconds``, in the scene's ``frame``
+    (:func:`place_scans`), or (None, why)."""
     import websockets
 
     from ..serve.lidar_link import decode_frame
@@ -123,26 +164,14 @@ async def capture_lidar(
                     break
     except OSError as exc:
         return None, f"the lidar socket failed: {exc}"
-    if not scans:
-        return None, "no lidar scans"
-    if not poses:
-        return None, "the lidar map has no pose for the robot yet"
-    placed = []
-    for seq, xyz in scans.items():
-        T = poses.get(seq)
-        if T is None:
-            continue
-        placed.append(xyz @ T[:3, :3].T + T[:3, 3])
-    if not placed:
-        return None, "no lidar scan has a pose"
-    moved = _base_travel(list(poses.values()))
+    moved = _base_travel(list(poses.values())) if poses else 0.0
     if moved > 0.02:
         _logger.warning(
             "The base moved %.0f mm during the lidar capture; the lidar fit "
             "is less exact.",
             moved * 1000,
         )
-    return np.concatenate(placed), None
+    return place_scans(scans, poses, frame)
 
 
 def _base_travel(poses: list[np.ndarray]) -> float:
@@ -179,7 +208,9 @@ def run(
     lidar, note = (None, "skipped")
     if lidar_s > 0:
         print(f"Reading {lidar_s:g} s of lidar scans ...", flush=True)
-        lidar, note = asyncio.run(capture_lidar(host, port, lidar_s))
+        lidar, note = asyncio.run(
+            capture_lidar(host, port, lidar_s, capture_scene_frame(host, port) or "map")
+        )
     if save_clouds:
         import pickle
 

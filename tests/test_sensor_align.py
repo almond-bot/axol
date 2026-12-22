@@ -6,6 +6,7 @@ import unittest
 
 import numpy as np
 
+from almond_axol.diagnostics.sensor_align import place_scans
 from almond_axol.scene import align
 from almond_axol.scene.clouds import CloudFrame, decode_cloud, encode_cloud
 
@@ -162,6 +163,31 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(out["right wrist camera to head camera"], "no frames")
         lines = align.report_lines(out)
         self.assertTrue(any("left wrist camera" in line for line in lines))
+
+
+class PlaceScansTest(unittest.TestCase):
+    """The lidar's scans go where the 3D scene puts the robot."""
+
+    def setUp(self) -> None:
+        self.scans = {4: np.array([[1.0, 0.0, 0.2]]), 5: np.array([[2.0, 0.0, 0.2]])}
+        T = np.eye(4)
+        T[:3, :3] = _turn((0.0, 0.0, 90.0))
+        T[:3, 3] = [1.06, 1.13, 0.0]
+        self.poses = {4: T}
+
+    def test_a_scene_at_the_base_leaves_the_scans_alone(self) -> None:
+        pts, why = place_scans(self.scans, self.poses, "base")
+        self.assertIsNone(why)
+        np.testing.assert_allclose(pts, [[1.0, 0.0, 0.2], [2.0, 0.0, 0.2]])
+
+    def test_a_scene_on_the_map_moves_each_scan_by_its_pose(self) -> None:
+        pts, why = place_scans(self.scans, self.poses, "map")
+        self.assertIsNone(why)
+        np.testing.assert_allclose(pts, [[1.06, 2.13, 0.2]], atol=1e-9)
+
+    def test_a_scene_on_the_map_needs_a_pose(self) -> None:
+        self.assertIsNone(place_scans(self.scans, {}, "map")[0])
+        self.assertIsNone(place_scans({}, self.poses, "base")[0])
 
 
 if __name__ == "__main__":
