@@ -66,6 +66,12 @@ the export runs it)::
 
     uv run python scripts/build_urdfs.py --hidden-lift \\
         almond_axol/kinematics/urdf/axol_jelly_v2*.urdf
+
+``--wheel-wells`` does the same for the room Jelly v2's deck hulls leave
+around the wheels (see :func:`cut_wheel_wells`; a build runs it too)::
+
+    uv run python scripts/build_urdfs.py --wheel-wells \\
+        almond_axol/kinematics/urdf/axol_jelly_v2*.urdf
 """
 
 from __future__ import annotations
@@ -242,6 +248,10 @@ class Body:
     # A planar base whose export root is not on the floor: build() drops the
     # base's frame (and the lift's) to the floor under its wheels.
     base_on_floor: bool = False
+    # Room for the wheels in the deck's physics hull, in the jelly frame (m):
+    # below height ``roof`` the deck stops at |x| + |y| = ``corner`` (see
+    # cut_wheel_wells). None: the deck is one hull, wheels inside it.
+    wheel_wells: tuple[float, float] | None = None  # (corner, roof)
 
     @property
     def links(self) -> frozenset[str]:
@@ -443,7 +453,9 @@ JELLY_V2 = replace(
         "the arms by the live lift height. The *_hidden.stl visuals are the "
         "ends of the lift's sections that stay inside the section below, "
         "which the export leaves out: they are only drawn, and no collision "
-        "shape or mass counts them."
+        "shape or mass counts them. The deck has two physics hulls, which "
+        "leave room for the wheels: its body, cut back at the corners, and "
+        "its top over the whole outline (deck_body, deck_top)."
     ),
     wheel_offset=0.1835,
     # The export leaves the stages unbounded; they are Jelly's.
@@ -454,6 +466,10 @@ JELLY_V2 = replace(
     # Its export root is the jelly link, 10 mm below the floor under the
     # wheels; the lidar's pose is in that frame.
     base_on_floor=False,
+    # The wheels' hulls turn within 64.8 mm of their axles (up to 138.3 mm
+    # high) and reach in to |x| + |y| = 367 mm: 3.7 mm below the deck's top
+    # piece and 4.9 mm outside its body.
+    wheel_wells=(0.36, 0.142),
     # The Mid-360 at the front of the deck, centred, its dome through the
     # deck plate, which tilts it 8 degrees front down. It sits turned 90
     # degrees right on that plate (its +x to the right, +y forward): about
@@ -2651,6 +2667,9 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
     )
     if body.lift_sections:
         draw_hidden_lift(variant.output)
+    if body.wheel_wells:
+        cut_wheel_wells(variant.output)
+        drop_whole_deck(variant)
 
 
 # -- the lift's hidden sections ---------------------------------------------------
@@ -2713,6 +2732,91 @@ def draw_hidden_lift(path: Path) -> None:
     _write_generated(variant, root)
 
 
+# -- the deck's wheel wells -------------------------------------------------------
+
+# The deck's physics hulls once cut_wheel_wells has split it.
+DECK_PIECES = ("deck_body", "deck_top")
+
+
+def _deck_ref(variant: Variant, piece: str) -> str:
+    return f"{variant.mesh_subdir}/jelly__{piece}_collision.stl"
+
+
+def _cut(
+    hull: trimesh.Trimesh, planes: list[tuple[tuple[float, ...], tuple[float, ...]]]
+) -> trimesh.Trimesh:
+    """The part of a convex ``hull`` on the normal's side of every
+    ``(normal, point)`` plane."""
+    for normal, point in planes:
+        hull = hull.slice_plane(point, normal).convex_hull
+    # In a fixed order, so the same shape always writes the same file.
+    corners = np.unique(np.round(hull.vertices, 6), axis=0)
+    return trimesh.PointCloud(corners).convex_hull
+
+
+def cut_wheel_wells(path: Path) -> None:
+    """Split the deck's hull (``<collision>``) in a generated URDF so the
+    wheels turn clear of it (``Body.wheel_wells``).
+
+    The wheels sit inside the deck's outline, so one hull over the deck
+    swallows them, and a simulator that lets a link touch its parent jams
+    them. ``deck_top`` keeps the whole outline above the wheels, and
+    ``deck_body`` is the deck below it with its corners cut back behind them.
+    Masses and IK shapes stay those of the whole deck. Running it again
+    changes nothing."""
+    variant = next(
+        (v for v in (*VARIANTS, *DERIVED) if v.output == path.resolve()), None
+    )
+    if variant is None or variant.body.wheel_wells is None:
+        raise SystemExit(f"{path}: not a generated URDF with wheel wells")
+    corner, roof = variant.body.wheel_wells
+    root = _parse_generated(variant.output)
+    jelly = next(ln for ln in root.findall("link") if ln.get("name") == "jelly")
+    refs = {_deck_ref(variant, piece) for piece in ("deck", *DECK_PIECES)}
+    old = [
+        col
+        for col in jelly.findall("collision")
+        if col.find("geometry/mesh").get("filename") in refs
+    ]
+    deck = trimesh.util.concatenate(
+        [
+            trimesh.load(
+                URDF_DIR / col.find("geometry/mesh").get("filename"), force="mesh"
+            )
+            for col in old
+        ]
+    ).convex_hull
+    cuts = {
+        "deck_body": [
+            ((0.0, 0.0, -1.0), (0.0, 0.0, roof)),
+            *(
+                ((-x, -y, 0.0), (x * corner, 0.0, 0.0))
+                for x in (1, -1)
+                for y in (1, -1)
+            ),
+        ],
+        "deck_top": [((0.0, 0.0, 1.0), (0.0, 0.0, roof))],
+    }
+    at = list(jelly).index(old[0])
+    template = copy.deepcopy(old[0])
+    for col in old:
+        jelly.remove(col)
+    for i, piece in enumerate(DECK_PIECES):
+        ref = _deck_ref(variant, piece)
+        _cut(deck, cuts[piece]).export(URDF_DIR / ref)
+        col = copy.deepcopy(template)
+        col.find("geometry/mesh").set("filename", ref)
+        jelly.insert(at + i, col)
+    _write_generated(variant, root)
+
+
+def drop_whole_deck(variant: Variant) -> None:
+    """Delete the deck's uncut hull once no URDF uses it."""
+    ref = _deck_ref(variant, "deck")
+    if not any(ref in path.read_text() for path in URDF_DIR.glob("*.urdf")):
+        (URDF_DIR / ref).unlink(missing_ok=True)
+
+
 # -- refit ----------------------------------------------------------------------
 
 
@@ -2770,6 +2874,12 @@ def refit_ik(path: Path) -> None:
                 name,
                 hull.apply_transform(_origin_pose(col.find("origin"))),
             )
+
+    if variant.body.wheel_wells and "deck" not in hulls:
+        # IK's box goes around the whole deck (see cut_wheel_wells).
+        cut = [hulls[piece] for piece in DECK_PIECES]
+        whole = trimesh.util.concatenate([hull for _, hull in cut]).convex_hull
+        hulls["deck"] = (cut[0][0], whole)
 
     # The links the plan adds and drops.
     dropped = set(_LEGACY_IK_LINKS)
@@ -3193,6 +3303,15 @@ def main() -> None:
         "building from exports (see draw_hidden_lift)",
     )
     ap.add_argument(
+        "--wheel-wells",
+        type=Path,
+        nargs="+",
+        default=[],
+        metavar="URDF",
+        help="cut room for the wheels into these URDFs' deck hulls instead of "
+        "building from exports (see cut_wheel_wells)",
+    )
+    ap.add_argument(
         "--derive",
         action="store_true",
         help="make the models in DERIVED from the generated ones: the parallel "
@@ -3206,14 +3325,27 @@ def main() -> None:
         f"refs/), to refresh {NANO_SUBDIR} from",
     )
     args = ap.parse_args()
-    if not (args.export_dirs or args.refit_ik or args.hidden_lift or args.derive):
-        ap.error("give Onshape exports, --refit-ik or --hidden-lift URDFs, or --derive")
+    if not (
+        args.export_dirs
+        or args.refit_ik
+        or args.hidden_lift
+        or args.wheel_wells
+        or args.derive
+    ):
+        ap.error(
+            "give Onshape exports, --refit-ik, --hidden-lift or --wheel-wells "
+            "URDFs, or --derive"
+        )
     for export_dir in args.export_dirs:
         build(args, export_dir)
     for path in args.refit_ik:
         refit_ik(path)
     for path in args.hidden_lift:
         draw_hidden_lift(path)
+    for path in args.wheel_wells:
+        cut_wheel_wells(path)
+    if args.wheel_wells:
+        drop_whole_deck(PARCEL_ON_JELLY_V2)
     if args.derive:
         derive(args.nano_mount)
 
