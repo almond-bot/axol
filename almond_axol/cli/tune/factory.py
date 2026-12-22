@@ -31,7 +31,8 @@ operator to keep by hand, kept automatically here.
 
 With ``--arms both`` the two arms sweep at the same time, except where their
 sweeps could meet: each arm sweeps shoulder_3 alone while the other holds at
-rest. Each output line starts with its arm. ``--one-arm-at-a-time`` runs the
+rest. Each arm closes its gripper first and holds it shut until the end.
+Each output line starts with its arm. ``--one-arm-at-a-time`` runs the
 left arm, then the right.
 
 Custom end-effectors: the gravity fit only identifies each link's first
@@ -87,14 +88,20 @@ from typing import Any, TypedDict
 import numpy as np
 
 from ...constants import ARM_JOINTS, CAN_LEFT, CAN_RIGHT
-from ...motor import CanBus, Joint, Motor
+from ...motor import CanBus, ControlMode, Joint, Motor
 from ...robot.calibration import CALIBRATION_PATH, update_joint_calibration
 from ...robot.calibration_cloud import (
     fetch_calibration,
     push_calibration,
     supabase_credentials,
 )
-from ...robot.config import AxolConfig
+from ...robot.axol import (
+    _GRIPPER_CALIB_KD,
+    _GRIPPER_CALIB_KP,
+    _gripper_nominal_stroke,
+    seek_gripper_stop,
+)
+from ...robot.config import AxolConfig, gripper_close_direction
 from ...robot.jelly_hold import WheelsNotStarted, held_wheels, wheels_config
 from ...robot.motor_models import note_motor_models
 from ...tuning import (
@@ -138,6 +145,9 @@ _HOLD_HZ = 50.0
 # The accuracy check passes when gravity error alone moves the gripper at
 # most this far at any held pose.
 _ACCURACY_PASS_MM = 1.0
+
+# How hard each closed gripper is held shut during the run (Nm at the motor).
+_GRIPPER_HOLD_NM = 0.5
 
 # Distal -> proximal: proximal sweeps carry every distal link, so distal CoMs
 # must be corrected first for clean attribution (see tune.gravity).
@@ -1153,6 +1163,62 @@ def _joint_order(args: argparse.Namespace | None) -> tuple[Joint, ...]:
     return tuple(j for j in _CAL_ORDER if j.value in names)
 
 
+def _fitted_gripper() -> str | None:
+    """The gripper type in the robot's settings, ``None`` without grippers."""
+    from ...settings import shared_axol_config
+
+    try:
+        cfg = shared_axol_config()
+    except Exception as exc:  # noqa: BLE001 - calibration works without it
+        print(f"  ! Could not read the gripper setting, leaving it off: {exc}")
+        return None
+    return cfg.gripper if cfg.has_gripper else None
+
+
+async def _close_gripper(gripper: Motor, kind: str, is_left: bool) -> None:
+    """Close the jaw and leave it held shut, so it can't swing or catch on
+    anything during the sweeps.
+
+    The motor keeps its last command, as the wrists do through a sweep. The
+    grip is light (``_GRIPPER_HOLD_NM``): it is held for the whole run. A
+    gripper that won't close is reported and left off, because the
+    calibration doesn't depend on it.
+    """
+    side_str = "left" if is_left else "right"
+    try:
+        print(f"  Closing the {side_str} gripper ...")
+        direction = gripper_close_direction(kind, is_left)
+        await gripper.enable()
+        await gripper.set_control_mode(ControlMode.IMPEDANCE)
+        stop = await seek_gripper_stop(
+            gripper,
+            direction,
+            side=side_str,
+            nominal_stroke=_gripper_nominal_stroke(kind),
+        )
+        await gripper.set_impedance(
+            stop + direction * _GRIPPER_HOLD_NM / _GRIPPER_CALIB_KP,
+            0.0,
+            _GRIPPER_CALIB_KP,
+            _GRIPPER_CALIB_KD,
+            0.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, the arm still calibrates
+        print(
+            f"  ! The {side_str} gripper did not close: {exc}. Calibration "
+            "continues with that gripper off."
+        )
+        await _gripper_off(gripper, is_left)
+
+
+async def _gripper_off(gripper: Motor, is_left: bool) -> None:
+    try:
+        await gripper.disable()
+    except Exception as exc:  # noqa: BLE001 - must not mask the run's own error
+        side_str = "left" if is_left else "right"
+        print(f"  ! The {side_str} gripper motor did not turn off: {exc}")
+
+
 async def _calibrate_arm(
     channel: str,
     is_left: bool,
@@ -1179,7 +1245,11 @@ async def _calibrate_arm(
         motors = await joint_frame_motors(raw_motors, is_left)
         # Every joint on impedance and held where it is before anything moves.
         await _enter_impedance_hold(motors)
+        kind = _fitted_gripper()
+        gripper = Motor(bus, Joint.GRIPPER) if kind is not None else None
         try:
+            if gripper is not None and kind is not None:
+                await _close_gripper(gripper, kind, is_left)
             print("  Homing all joints to rest (distal to proximal) ...")
             await _home_all(motors)
             for joint in _joint_order(args):
@@ -1210,6 +1280,8 @@ async def _calibrate_arm(
                 print(f"  ! return to rest did not complete: {exc}")
             # Disables only at rest: a joint off rest would fall.
             await _safe_torque_off(motors)
+            if gripper is not None:
+                await _gripper_off(gripper, is_left)
 
 
 async def _calibrate_both_arms(

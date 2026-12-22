@@ -13,6 +13,7 @@ Each joint sweeps back and forth at several speeds. From one sweep the tool fits
 - **One arm at a time:** add `--one-arm-at-a-time` to calibrate the left arm, then the right arm. This takes about 1 hour 45 minutes.
 - **Finish a run that stopped:** name the joints that are left, for example `--joints shoulder_2 shoulder_1`. The other joints keep their saved calibration, and the held poses still run at the end.
 - **Poses:** the clearance and gravity-load poses are the same as in [`tune.friction`](/cli/tune-friction) and [`tune.gravity`](/cli/tune-gravity).
+- **Grippers:** each gripper closes before its arm moves and stays closed until the end. Empty the grippers and keep your fingers clear before you start.
 - **Jelly:** on Axol on Jelly, the run holds Jelly's wheels in place until it ends. If the wheels don't start, the run stops before the arms move.
 
 ## Held poses and the accuracy check
