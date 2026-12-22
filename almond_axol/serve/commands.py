@@ -821,6 +821,11 @@ COMMANDS: dict[str, CommandDef] = {
         section="calibration",
         form_fields={
             "arms": {"label": "Arms"},
+            "joints": {
+                "label": "Joints",
+                "help": "Calibrate only these joints, for example to finish a run "
+                "that stopped: shoulder_2 shoulder_1. Leave empty for all seven.",
+            },
             "velocities": {
                 "label": "Velocities (°/s)",
                 "help": "Fewer velocities make the run faster and the friction "

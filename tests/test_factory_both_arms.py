@@ -13,6 +13,8 @@ from unittest import mock
 
 from almond_axol.cli.tune import factory, friction
 from almond_axol.motor import Joint
+from almond_axol.motor.errors import MotorError
+from almond_axol.tuning.joint_frame import JointFrameMotor
 
 
 def _args(**overrides: object) -> argparse.Namespace:
@@ -169,6 +171,23 @@ class FactoryBothArmsTest(unittest.TestCase):
         events, _, _ = self._run(_args(held_poses=False))
         self.assertFalse([e for e in events if e[1] == "hold"])
 
+    def test_only_the_named_joints_are_swept_then_the_poses_held(self) -> None:
+        events, _, out = self._run(_args(joints=["shoulder_1", "shoulder_2"]))
+        for side in ("left", "right"):
+            swept = [j for _, _, j in self._spans(events, side)]
+            self.assertEqual(swept, [Joint.SHOULDER_2, Joint.SHOULDER_1])
+        self.assertEqual(len([e for e in events if e[1] == "hold"]), 2)
+        self.assertIn("shoulder_2, shoulder_1", out)
+
+    def test_shoulder_3_stays_alone_when_joints_are_skipped(self) -> None:
+        events, _, _ = self._run(_args(joints=["wrist_1", "shoulder_3"]))
+        for side, other in (("left", "right"), ("right", "left")):
+            (solo,) = self._spans(events, side, Joint.SHOULDER_3)
+            for start, end, joint in self._spans(events, other):
+                self.assertFalse(start < solo[1] and solo[0] < end, joint)
+            (hold,) = [t for t, k, s, _ in events if k == "hold" and s == other]
+            self.assertGreater(hold, solo[1])
+
     def test_a_failure_stops_both_arms(self) -> None:
         """One arm failing cancels the other; both turn off, the error is raised."""
         stdout = sys.stdout
@@ -176,6 +195,24 @@ class FactoryBothArmsTest(unittest.TestCase):
             self._run(_args(), fail=("right", Joint.WRIST_1))
         self.assertEqual(sorted(self.torque_off), ["left", "right"])
         self.assertIs(sys.stdout, stdout)
+
+
+class PositionReadRetryTest(unittest.TestCase):
+    def _read(self, replies: list[object]) -> tuple[float, mock.AsyncMock]:
+        motor = mock.MagicMock(joint=Joint.WRIST_3)
+        motor.get_position = mock.AsyncMock(side_effect=replies)
+        jm = JointFrameMotor(motor, 0.5, True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return asyncio.run(jm.get_position()), motor.get_position
+
+    def test_a_missed_reply_is_read_again(self) -> None:
+        pos, read = self._read([MotorError("no reply"), MotorError("no reply"), 1.0])
+        self.assertAlmostEqual(pos, 1.5)
+        self.assertEqual(read.await_count, 3)
+
+    def test_a_silent_motor_still_fails_and_is_named(self) -> None:
+        with self.assertRaisesRegex(MotorError, "left wrist_3 motor did not answer"):
+            self._read([MotorError("no reply")] * 10)
 
 
 class ArmTurnsTest(unittest.TestCase):

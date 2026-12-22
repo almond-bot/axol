@@ -69,6 +69,7 @@ Examples:
     axol tune.factory                       # both arms, slow profile
     axol tune.factory --arms left           # one arm only
     axol tune.factory --one-arm-at-a-time   # left arm, then right arm
+    axol tune.factory --joints shoulder_2 shoulder_1   # finish a stopped run
     axol tune.factory --profile standard --velocities 18 36   # the old, quick sweep
     axol tune.factory --mass wrist_3=1.1    # custom gripper on both arms
     axol tune.factory --mass left.wrist_3=1.1 --com left.wrist_3=-0.03,0,-0.14
@@ -169,33 +170,44 @@ class _ArmTurns:
     first. An arm starts a solo joint only once the other arm has finished
     every joint before it, and starts the joint after it only once the other
     arm has finished the solo joint too. Every joint ends with the arm homed,
-    so an arm waiting here holds at rest.
+    so an arm waiting here holds at rest. ``order`` is the joints this run
+    sweeps, in :data:`_CAL_ORDER` order.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, order: tuple[Joint, ...] = _CAL_ORDER) -> None:
+        self._order = order
         self._done: dict[tuple[str, Joint], asyncio.Event] = {
-            (side, joint): asyncio.Event() for side in _SIDES for joint in _CAL_ORDER
+            (side, joint): asyncio.Event() for side in _SIDES for joint in order
         }
 
     def waits(self, side: str, joint: Joint) -> list[tuple[str, Joint]]:
         """The (arm, joint) finishes ``side`` must wait for before ``joint``."""
         other = "right" if side == "left" else "left"
-        i = _CAL_ORDER.index(joint)
+        i = self._order.index(joint)
         out: list[tuple[str, Joint]] = []
         if joint in _SOLO_JOINTS:
             if i > 0:  # the other arm is done with the shared joints, at rest
-                out.append((other, _CAL_ORDER[i - 1]))
+                out.append((other, self._order[i - 1]))
             if side == "right":  # left goes first
                 out.append((other, joint))
-        if i > 0 and _CAL_ORDER[i - 1] in _SOLO_JOINTS:
-            out.append((other, _CAL_ORDER[i - 1]))  # its solo turn is over
+        if i > 0 and self._order[i - 1] in _SOLO_JOINTS:
+            out.append((other, self._order[i - 1]))  # its solo turn is over
         return out
 
     async def before(self, side: str, joint: Joint) -> None:
         """Wait until ``side`` may start sweeping ``joint``."""
-        pending = [
-            self._done[w] for w in self.waits(side, joint) if not self._done[w].is_set()
-        ]
+        await self._wait_for(side, self.waits(side, joint))
+
+    async def before_holds(self, side: str) -> None:
+        """Wait until the other arm's solo sweeps are over: the held poses
+        may not share the space with them."""
+        other = "right" if side == "left" else "left"
+        await self._wait_for(
+            side, [(other, j) for j in self._order if j in _SOLO_JOINTS]
+        )
+
+    async def _wait_for(self, side: str, waits: list[tuple[str, Joint]]) -> None:
+        pending = [self._done[w] for w in waits if not self._done[w].is_set()]
         if pending:
             other = "right" if side == "left" else "left"
             print(f"  Holding at rest until the {other} arm is clear ...")
@@ -468,6 +480,17 @@ def merge_settings_overrides(
     return shadowed
 
 
+def _joint_name(text: str) -> str:
+    names = [j.value for j in _CAL_ORDER]
+    if text not in names:
+        # Not argparse ``choices``: the dashboard draws those as a dropdown,
+        # which can only pick one joint.
+        raise argparse.ArgumentTypeError(
+            f"unknown joint {text!r}. Use one or more of: {', '.join(names)}"
+        )
+    return text
+
+
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """Register the ``tune.factory`` subcommand."""
     p = subparsers.add_parser(
@@ -482,6 +505,16 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         choices=["both", "left", "right"],
         default="both",
         help="Which arm(s) to calibrate (default: both)",
+    )
+    p.add_argument(
+        "--joints",
+        nargs="+",
+        type=_joint_name,
+        default=None,
+        metavar="JOINT",
+        help="Sweep only these joints (default: all seven), always from the wrist "
+        "to the shoulder. Use it to finish a run that stopped: the other joints "
+        "keep their saved calibration. The held poses still run at the end.",
     )
     p.add_argument(
         "--one-arm-at-a-time",
@@ -1112,6 +1145,14 @@ async def _hold_phase(
     await asyncio.to_thread(fit_and_save)
 
 
+def _joint_order(args: argparse.Namespace | None) -> tuple[Joint, ...]:
+    """The joints to sweep, distal to proximal whatever order they came in."""
+    names = getattr(args, "joints", None)
+    if not names:
+        return _CAL_ORDER
+    return tuple(j for j in _CAL_ORDER if j.value in names)
+
+
 async def _calibrate_arm(
     channel: str,
     is_left: bool,
@@ -1122,7 +1163,7 @@ async def _calibrate_arm(
     overrides: dict[str, LinkOverride] | None = None,
     turns: _ArmTurns | None = None,
 ) -> None:
-    """Home the arm, calibrate all 7 joints distal->proximal, park, disable.
+    """Home the arm, calibrate its joints distal->proximal, park, disable.
 
     Populates ``results`` in place per completed joint so an interrupt
     mid-arm still leaves everything finished so far in the document (and
@@ -1141,7 +1182,7 @@ async def _calibrate_arm(
         try:
             print("  Homing all joints to rest (distal to proximal) ...")
             await _home_all(motors)
-            for joint in _CAL_ORDER:
+            for joint in _joint_order(args):
                 if turns is not None:
                     await turns.before(side_str, joint)
                 entry = await _calibrate_joint(
@@ -1158,6 +1199,8 @@ async def _calibrate_arm(
                 if turns is not None:
                     turns.after(side_str, joint)
             if args is None or getattr(args, "held_poses", True):
+                if turns is not None:
+                    await turns.before_holds(side_str)
                 await _hold_phase(motors, is_left, results, hub_serial, args, overrides)
         finally:
             print("  Returning to rest and disabling ...")
@@ -1183,7 +1226,7 @@ async def _calibrate_both_arms(
     cancelled, both return to rest and turn off (each arm's own cleanup),
     and the first error is raised.
     """
-    turns = _ArmTurns()
+    turns = _ArmTurns(_joint_order(args))
 
     async def one_arm(side_str: str, channel: str) -> None:
         _ARM_LABEL.set(f"{side_str.capitalize():<5} | ")
@@ -1255,11 +1298,15 @@ async def _run(args: argparse.Namespace) -> None:
     )
 
     creds = supabase_credentials()
-    print("\nAxol factory calibration — friction + gravity, all joints")
+    order = _joint_order(args)
+    swept = "all joints" if order == _CAL_ORDER else ", ".join(j.value for j in order)
+    print(f"\nAxol factory calibration — friction + gravity, {swept}")
     together = len(sides) == 2 and not getattr(args, "one_arm_at_a_time", False)
     arms = ", ".join(s for s, _ in sides)
     if together:
-        arms += " together (shoulder_3 one arm at a time)"
+        arms += " together"
+        if _SOLO_JOINTS & set(order):
+            arms += " (shoulder_3 one arm at a time)"
     print(f"  Arms: {arms}")
     print(
         f"  Profile: {args.profile} — velocities "
