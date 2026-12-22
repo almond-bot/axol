@@ -14,6 +14,7 @@ import { Text } from "@react-three/drei"
 import { createXRStore, XR, XRLayer, useXR, useXRSessionFeatureEnabled } from "@react-three/xr"
 import * as THREE from "three"
 import {
+  type AxolAlert,
   AxolConnectionStatus,
   type AxolJointSample,
   type AxolMode,
@@ -46,6 +47,7 @@ import { RobotModel } from "@/components/robot-model"
 import { SiteNav } from "@/components/site-nav"
 import { SuggestInput } from "@/components/suggest-input"
 import { authorizeCert } from "@/lib/cert-accept"
+import { confirmDisplayFor } from "@/lib/confirm-display"
 import { VR_HOST_HISTORY_STORAGE, loadHostHistory, recordHost } from "@/lib/host-history"
 import { hostCertAuthorizeVisible, usbCertOrigin } from "@/lib/usb-transport"
 import { cn } from "@/lib/utils"
@@ -1526,24 +1528,17 @@ function CountdownDisplay({ recordingPendingAt }: { recordingPendingAt: number |
   )
 }
 
-const CONFIRM_DISPLAY: Record<
-  ConfirmAction,
-  { title: string; confirm: string; cancel: string; color: string }
-> = {
-  save: { title: "Save episode?", confirm: "[A] Save", cancel: "[X] Cancel", color: "#4ade80" },
-  discard: {
-    title: "Discard episode?",
-    confirm: "[X] Discard",
-    cancel: "[A] Cancel",
-    color: "#f87171",
-  },
-}
-
 // Popup shown when a recording stop is awaiting confirmation. Pressing the same
 // physical button that armed it commits; the other cancels (see AxolVRClient).
-function ConfirmDisplay({ action }: { action: ConfirmAction | null }) {
+function ConfirmDisplay({
+  action,
+  discardSaves,
+}: {
+  action: ConfirmAction | null
+  discardSaves: boolean
+}) {
   if (action === null) return null
-  const { title, confirm, cancel, color } = CONFIRM_DISPLAY[action]
+  const { title, confirm, cancel, color } = confirmDisplayFor(action, discardSaves)
   const W = 0.32
   const H = 0.14
 
@@ -1583,6 +1578,64 @@ function ConfirmDisplay({ action }: { action: ConfirmAction | null }) {
         lineHeight={1.6}
       >
         {`${confirm}\n${cancel}`}
+      </HudText>
+    </group>
+  )
+}
+
+// Fault alert from the server: something other than the operator stopped the
+// arms following the controllers. It stays up, centred in view, until the
+// server clears it (the operator recovers or re-engages), so limp or holding
+// arms are never mistaken for tracked ones.
+function AlertDisplay({ alert }: { alert: AxolAlert | null }) {
+  if (alert === null) return null
+  const W = 0.36
+  const H = 0.13
+
+  return (
+    <group position={[0, 0.01, -0.5]}>
+      {/* Panel background with a red border */}
+      <mesh position={[0, 0, -0.002]} renderOrder={997}>
+        <planeGeometry args={[W + 0.006, H + 0.006]} />
+        <meshBasicMaterial color="#f87171" depthTest={false} side={THREE.DoubleSide} />
+      </mesh>
+      <mesh position={[0, 0, -0.001]} renderOrder={998}>
+        <planeGeometry args={[W, H]} />
+        <meshBasicMaterial
+          color="black"
+          transparent
+          opacity={0.94}
+          depthTest={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+      <HudText
+        position={[0, H / 2 - 0.024, 0]}
+        fontSize={0.02}
+        fontWeight="bold"
+        color="#f87171"
+        anchorX="center"
+        anchorY="middle"
+        maxWidth={W - 0.03}
+        textAlign="center"
+        renderOrder={1000}
+        material-depthTest={false}
+      >
+        {alert.title}
+      </HudText>
+      <HudText
+        position={[0, -0.014, 0]}
+        fontSize={0.014}
+        color="white"
+        anchorX="center"
+        anchorY="middle"
+        maxWidth={W - 0.03}
+        textAlign="center"
+        lineHeight={1.4}
+        renderOrder={1000}
+        material-depthTest={false}
+      >
+        {alert.detail}
       </HudText>
     </group>
   )
@@ -1667,6 +1720,10 @@ export default function App() {
   // Current 1-based episode number during data collection (null until the
   // server announces one; stays null in plain teleop).
   const [episode, setEpisode] = useState<number | null>(null)
+  // Whether the headset's discard saves the take as a failure (server-announced).
+  const [discardSaves, setDiscardSaves] = useState(false)
+  // Fault alert from the server (null when there is none).
+  const [faultAlert, setFaultAlert] = useState<AxolAlert | null>(null)
   // In-headset live-settings panel.
   const [settingsOpen, setSettingsOpen] = useState(false)
   const { status, connect, disconnect, wsRef } = useAxolVRClient(hostname)
@@ -2002,6 +2059,8 @@ export default function App() {
               onPoseMode={setPoseMode}
               onPoseSourceKind={setPoseSourceKind}
               onEpisode={setEpisode}
+              onDiscardSaves={setDiscardSaves}
+              onAlert={setFaultAlert}
               onBothStickClick={handleBothStickClick}
               onExit={() => store.getState().session?.end()}
             />
@@ -2024,7 +2083,8 @@ export default function App() {
               />
               <EpisodeDisplay episode={episode} />
               <CountdownDisplay recordingPendingAt={recordingPendingAt} />
-              <ConfirmDisplay action={pendingConfirm} />
+              <ConfirmDisplay action={pendingConfirm} discardSaves={discardSaves} />
+              <AlertDisplay alert={faultAlert} />
               <HudTools
                 settings={settings}
                 onSet={setSetting}

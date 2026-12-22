@@ -90,7 +90,7 @@ For cloud development: `uv sync --extra sim --extra lerobot` (the `lerobot` extr
 
 ### Gotchas
 
-- Python 3.12 is the project's interpreter (`.python-version` pins `3.12`; the installer, **Update** and the offline bundle use it too) because Joint Tracker's `reforge-core` ships wheels only up to 3.12. The package itself still allows `>=3.12`, and the `joint-tracker` extra is skipped on 3.13+. Python 3.12's asyncio hangs at `asyncio.run` exit if it cancels a subprocess that is still starting (fixed in 3.13): tests that leave a `SelfUpdater.status()` background `git ls-remote` pending must stub `_schedule_remote_refresh`.
+- Python 3.12 is the project's interpreter (`.python-version` pins `3.12`; the installer, **Update** and the offline bundle use it too). It is the version we run Joint Tracker's `reforge-core` on. The package itself still allows `>=3.12`, and the `joint-tracker` extra is skipped on 3.13+. Python 3.12's asyncio hangs at `asyncio.run` exit if it cancels a subprocess that is still starting (fixed in 3.13): tests that leave a `SelfUpdater.status()` background `git ls-remote` pending must stub `_schedule_remote_refresh`.
 - The `uv` package manager must be on PATH (`$HOME/.local/bin`).
 - Hardware-dependent commands (`can.setup`, `motor.*`, `gravity-comp`, `tune.*`, `zed.*`, `collect-data`, `collect-dagger`, `run-policy`) will fail without physical robot/CAN bus — this is expected.
 

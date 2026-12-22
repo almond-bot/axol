@@ -428,16 +428,25 @@ class LiftTest(unittest.TestCase):
             )
 
 
-class _HeadEye:
-    """A head camera that sees the board, moving it a little each frame."""
+class _Stopped(Exception):
+    """The operator pressed Stop: the head step has no time limit, so a
+    test ends it this way."""
 
-    def __init__(self) -> None:
+
+class _HeadEye:
+    """A head camera that sees the board, moving it a little each frame,
+    for ``frames_left`` frames; then the operator presses Stop."""
+
+    def __init__(self, frames_left: int = 6) -> None:
+        self.frames_left = frames_left
         self.lens = SimpleNamespace(width=1920, height=1200)
         u, v = np.meshgrid(np.linspace(480, 960, 9), np.linspace(300, 600, 6))
         self.last_pixels = np.stack([u.ravel(), v.ravel()], axis=1)
         self.frames = 0
 
     def board_pose(self) -> np.ndarray:
+        if self.frames >= self.frames_left:
+            raise _Stopped
         self.frames += 1
         pose = np.eye(4)
         pose[:3, 3] = [0.01 * self.frames, 0.0, 0.6]
@@ -453,14 +462,13 @@ class HeadGuideTest(unittest.TestCase):
         session, _ = _session(_Robot())
         session.web_prompts = web_prompts
         session.head = _HeadEye()
-        session.plan.head_timeout_s = 0.6
 
         async def ask(text: str, button: str = "Continue") -> None:
             pass
 
         session.ask = ask
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), self.assertRaises(_Stopped):
             asyncio.run(session._head_phase(14, []))
         return [
             json.loads(line[len("@@live ") :])["guide"]
@@ -483,6 +491,68 @@ class HeadGuideTest(unittest.TestCase):
 
     def test_a_terminal_run_gets_no_guide(self) -> None:
         self.assertEqual(self._run(web_prompts=False), [])
+
+    def test_the_guide_says_how_the_hold_goes(self) -> None:
+        import contextlib
+        import io
+        import json
+
+        session, _ = _session(_Robot())
+        session.web_prompts = True
+        eye = _HeadEye()
+        # Moves twice, then stays still: a spot is kept, then the board stays
+        # there. Then it goes back to the first place, then stays there.
+        spots = [0.0, 0.02, 0.04, *[0.04] * 12, 0.3, *[0.3] * 10, 0.04, *[0.04] * 12]
+
+        def board_pose() -> np.ndarray:
+            if eye.frames >= len(spots):
+                raise _Stopped
+            pose = np.eye(4)
+            pose[:3, 3] = [spots[eye.frames], 0.0, 0.6]
+            eye.frames += 1
+            return pose
+
+        eye.board_pose = board_pose
+        session.head = eye
+
+        async def ask(text: str, button: str = "Continue") -> None:
+            pass
+
+        session.ask = ask
+        clock = [0.0]
+
+        async def sleep(_s: float) -> None:
+            clock[0] += 0.1
+
+        out = io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            mock.patch.object(robot_mod.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(robot_mod.asyncio, "sleep", sleep),
+            self.assertRaises(_Stopped),
+        ):
+            asyncio.run(session._head_phase(14, []))
+        guides = [
+            json.loads(line[len("@@live ") :])["guide"]
+            for line in out.getvalue().splitlines()
+            if line.startswith("@@live ")
+        ]
+        states = [g["hold"]["state"] for g in guides if g]
+        # The order the states come in, each run of one state shown once.
+        order = [s for i, s in enumerate(states) if i == 0 or states[i - 1] != s]
+        self.assertEqual(
+            order[:7],
+            ["none", "moving", "holding", "captured", "moving", "holding", "captured"],
+        )
+        self.assertIn("same", order[7:])
+        holding = [
+            g["hold"]["progress"]
+            for g in guides
+            if g and g["hold"]["state"] == "holding"
+        ]
+        self.assertTrue(all(0.0 < p <= 1.0 for p in holding), holding)
+        self.assertEqual(max(g["spots"][0] for g in guides if g), 2)
+        self.assertTrue(all("time_left" not in g for g in guides if g))
 
 
 class FindTableTest(unittest.TestCase):
@@ -749,7 +819,7 @@ class BoardPlacementTest(unittest.TestCase):
             asked.append(text)
 
         async def locate():
-            return np.eye(4)
+            return np.diag([1.0, -1.0, -1.0, 1.0])  # flat, printed side up
 
         async def plan_wrist(side, board, q_now, **kw):
             return [None] * reach[side].pop(0)
@@ -777,6 +847,13 @@ class BoardPlacementTest(unittest.TestCase):
         session._visit = visit
         session._go_raised = go_raised
         session.raised = {"left": np.zeros(7), "right": np.zeros(7)}
+        session.plan = robot_mod.RobotPlan()
+        session.board = Board()
+        session.web_prompts = False
+        session.table_z = None
+        session.first_place = None
+        session.places = []
+        session.wrist_seen = {}
         phases: list = []
         asyncio.run(session._table_phase(1, count, phases, last=False))
         return asked, said, visited, phases
@@ -795,5 +872,5 @@ class BoardPlacementTest(unittest.TestCase):
         self.assertIn("and the right arm only 2", asked[1])
         self.assertIn("The left arm can reach only 3 of the 8", asked[2])
         self.assertEqual(visited, {"left": 1, "right": 2})
-        self.assertTrue(any("checks may fail for the left wrist" in m for m in said))
-        self.assertTrue(any("checks may fail for the right wrist" in m for m in said))
+        self.assertTrue(any("The left arm reaches only 1 of 8" in m for m in said))
+        self.assertTrue(any("The right arm reaches only 2 of 8" in m for m in said))

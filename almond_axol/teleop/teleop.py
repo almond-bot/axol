@@ -250,6 +250,7 @@ class VRTeleop:
             broadcast_mode=lambda key, value: self._live.on_changed(key, value),
             broadcast_json=self._broadcast_json,
             robot_model=kinematics_config.robot_model,
+            broadcast_alert=self._broadcast_alert,
         )
         # Live session settings (box mode, re-engage, grip force, …): applied
         # from `set` messages off any client, published back as `settings`.
@@ -376,6 +377,30 @@ class VRTeleop:
             )
         except RuntimeError:
             pass  # VR loop already shut down
+
+    def _broadcast_alert(
+        self, alert: dict[str, str] | None, timeout: float | None = None
+    ) -> None:
+        """Store and push the headset alert (see ``VRTeleopCore.raise_alert``).
+
+        Stored even with nobody connected, so a headset that joins later
+        sees it. Fire-and-forget unless ``timeout`` is given: then block
+        until it is delivered (or the timeout passes). Safe from any thread.
+        """
+        self._vr_server.set_alert(alert)
+        if self._vr_loop is None:
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._vr_server.broadcast_alert(), self._vr_loop
+            )
+        except RuntimeError:
+            return  # VR loop already shut down
+        if timeout is not None:
+            try:
+                future.result(timeout=timeout)
+            except Exception:
+                pass
 
     def _publish_settings(self, snapshot: dict) -> None:
         """Push the live-settings snapshot to every client and store it for
@@ -756,7 +781,22 @@ class VRTeleop:
             raise
         return self
 
-    async def __aexit__(self, *_: object) -> None:
+    async def __aexit__(
+        self, exc_type: object, exc: BaseException | None, _tb: object
+    ) -> None:
+        if isinstance(exc, Exception):
+            # An error ended teleop (Ctrl+C and Stop are not errors). Say so
+            # in the headset before the park and the VR server go away.
+            try:
+                self._core.raise_alert(
+                    "session",
+                    "Teleop stopped on an error",
+                    "Tracking is off and the arms park before the motors turn "
+                    "off. Stand clear.",
+                )
+                self._broadcast_alert(self._core.alert, timeout=2.0)
+            except Exception:  # noqa: BLE001 - never mask the session error
+                _logger.exception("headset alert failed")
         await self.disable()
 
     def set_video_expected(self, expected: bool) -> None:
@@ -1203,6 +1243,8 @@ class VRTeleop:
             of joint positions in radians (Joint enum order), or ``None``
             if not yet ready.
         """
+        # A limp realtime core ends tracking for good: tell the headset.
+        self._core.check_robot_limp(self._robot)
         out = self._core.compute_output()
         if out is None:
             return None, None

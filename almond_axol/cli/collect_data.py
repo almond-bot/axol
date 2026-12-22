@@ -34,6 +34,13 @@ so they can be hand-guided clear (the episode saves in the background
 meanwhile). Pressing reset (X) then replans the collision-aware
 return-to-rest from wherever the arms were left.
 
+A fault never sends the arms home on its own. When a capture fault ends a
+take (a camera with no frame for a second, a control loop that stopped
+publishing state, a capture that failed to close), the take is discarded and
+the arms go straight into that same limp hold until the operator presses
+reset. An error that ends the whole session during a take leaves the motors
+holding where the arms are instead of parking them.
+
 Recording continues until Ctrl+C.
 
 When run from the web control panel (``axol serve``), an injected
@@ -1058,6 +1065,16 @@ class CollectDataConfig:
     format: RecordingFormat = "lerobot"
     operator: str = ""
     """Who is recording. Saved in each MCAP episode."""
+    # MCAP only, off by default: an operator's discard (panel Discard,
+    # headset reset+record) saves the take as an episode with
+    # ``outcome: failure`` instead of deleting it, so failed attempts are
+    # recorded too. The take is not trimmed: it keeps the frames up to the
+    # discard. Automatic rejections (empty take, capture failure, contact, a
+    # stop mid-take) still leave nothing behind. LeRobot datasets have no
+    # outcome field and always delete discards. Set robot-wide by the
+    # panel's Recording setting (recording.save_discards_as_failure).
+    save_discards_as_failure: bool = False
+    """Save each take you discard as an MCAP episode marked as a failure."""
     episode_metadata: str = ""
     """Extra key=value pairs saved in each MCAP episode, separated by commas."""
     mcap_topics: str = ""
@@ -1222,6 +1239,89 @@ def _tracking_capture_reason(
     return None
 
 
+def _take_ended_on_fault(
+    *, recording: bool, capture_failure: str | None, mantis_mode: bool
+) -> bool:
+    """Whether a capture fault, not the operator, ended this take on Axol's arms.
+
+    A camera with no frame for ``_CAMERA_LOSS_FATAL_S``, a control loop that
+    stopped publishing state, or a capture that failed to close all set
+    ``capture_failure``, mid-take or at the operator's Save. The arms then go
+    limp in gravity comp and wait for a reset press instead of returning to
+    rest on their own: the operator may be mid-task, with an object in the
+    gripper. Mantis has no arms to send anywhere.
+    """
+    return recording and capture_failure is not None and not mantis_mode
+
+
+def _hold_after_session_error(
+    *, session_error: BaseException | None, take_active: bool, mantis_mode: bool
+) -> bool:
+    """Whether teardown leaves the arms holding instead of parking them.
+
+    ``take_active`` is set from the moment a take starts recording until its
+    arms are back at rest (or limp in a hold) and the next episode begins. An
+    error that ends the session inside that window, such as a failed dataset
+    write, must not send the arms home on its own: the motors keep holding
+    where the arms are, as the panel's Hold position choice does, and a
+    limp hold stays limp. Ctrl+C and the panel's Stop are operator choices
+    and keep their park; an error between takes, with the arms at rest, parks
+    as before.
+    """
+    return session_error is not None and take_active and not mantis_mode
+
+
+def _session_error_alert(*, hold: bool, mantis_mode: bool) -> tuple[str, str]:
+    """Headset alert (title, detail) for a session that an error ended."""
+    if mantis_mode:
+        return (
+            "Collection stopped on an error",
+            "Tracking is off. Check the control panel for what went wrong.",
+        )
+    if hold:
+        return (
+            "Collection stopped: arms holding",
+            "An error stopped data collection. Tracking is off and the motors "
+            "hold the arms where they are. Start Gravity compensation from the "
+            "control panel to lower them.",
+        )
+    return (
+        "Collection stopped: arms parking",
+        "An error stopped data collection. Tracking is off and the arms park "
+        "before the motors turn off. Stand clear.",
+    )
+
+
+# Panel/log reason for a take that ended because tracking was lost for good
+# (see VRTeleopCore.stop_tracking_for_good), by alert kind.
+_TRACKING_LOST_REASONS = {
+    "limp": "the motors went limp and the arms stopped following the controllers",
+    "ik": "the IK process stopped and the arms stopped following the controllers",
+}
+
+
+# Panel message while tracking is lost for good, by alert kind.
+_TRACKING_LOST_PANEL = {
+    "limp": (
+        "The motors went limp and the arms no longer follow the controllers. "
+        "Guide the arms down by hand, then press Stop."
+    ),
+    "ik": (
+        "The IK process stopped. The arms are holding where they are and no "
+        "longer follow the controllers. Press Stop, then start the session again."
+    ),
+}
+
+
+def _tracking_lost(teleop: Any) -> str | None:
+    """Why tracking ended for the rest of the session, or ``None``.
+
+    ``getattr``: a downstream package may hand in its own teleoperator.
+    """
+    lost = getattr(teleop, "tracking_lost", None)
+    return lost if isinstance(lost, str) else None
+
+
 def _row_observation(
     robot: Any, live: dict[str, Any], pose_ts: float | None
 ) -> dict[str, Any]:
@@ -1323,7 +1423,8 @@ _TICK_STALL_S = 0.05
 # the headset's double-press save/discard confirmation. ``contact`` is the
 # guarded return's limp hold, whose button stands in for the VR reset press
 # that ends it (same label as the equivalent gate in run-policy, which reaches
-# the same state through its continue gate).
+# the same state through its continue gate). ``limp`` is the same hold after a
+# fault ended a take (see _take_ended_on_fault).
 _COLLECT_PHASE_CONTROLS: dict[str, tuple[dict[str, Any], ...]] = {
     "ready": ({"command": "start", "label": "Start recording"},),
     "countdown": ({"command": "start", "label": "Cancel countdown"},),
@@ -1332,7 +1433,12 @@ _COLLECT_PHASE_CONTROLS: dict[str, tuple[dict[str, Any], ...]] = {
         {"command": "r", "label": "Discard episode", "confirm": True},
     ),
     "contact": ({"command": "continue", "label": "Return to rest"},),
+    "limp": ({"command": "continue", "label": "Return to rest"},),
 }
+# The Discard button's label when Save discarded takes keeps the take as an
+# ``outcome: failure`` episode (CollectDataConfig.save_discards_as_failure).
+# The headset's discard popup uses the same words (web/app/src/App.tsx).
+_SAVE_FAILURE_LABEL = "Save as failure"
 
 
 class _NullCollectControl:
@@ -1356,7 +1462,16 @@ class _NullCollectControl:
     def note_saved(self) -> None:
         pass
 
+    def note_saved_failure(self) -> None:
+        pass
+
     def note_contact(self) -> None:
+        pass
+
+    def note_fault_hold(self) -> None:
+        pass
+
+    def note_faulted(self, message: str) -> None:
         pass
 
     def note_returning(self) -> None:
@@ -1375,6 +1490,9 @@ class _NullCollectControl:
         pass
 
     def enable_episode_metadata(self) -> None:
+        pass
+
+    def enable_discard_saves(self) -> None:
         pass
 
     def episode_metadata(self) -> dict[str, str]:
@@ -1427,6 +1545,15 @@ class _QueueCollectControl:
         # and the text the episode being recorded gets when it is saved.
         self._episode_meta_enabled = False
         self._episode_meta = ""
+        # Save discarded takes (MCAP): the Discard button saves the take as a
+        # failure, so it is labeled that way. _failure_saved is the episode
+        # just saved as a failure, announced in the next ready message.
+        self._discard_saves = False
+        self._failure_saved: int | None = None
+        # Set once tracking is lost for the rest of the session (note_faulted):
+        # the panel then stays on the "faulted" phase, with no episode
+        # buttons, until Stop.
+        self._faulted: str | None = None
 
     # -- serve API surface --------------------------------------------------
 
@@ -1445,6 +1572,8 @@ class _QueueCollectControl:
         with self._lock:
             phase = self._phase
             message = self._message
+            if self._faulted is not None:
+                phase, message = "faulted", self._faulted
             if phase == "countdown" and self._countdown_deadline is not None:
                 remaining = max(0.0, self._countdown_deadline - time.perf_counter())
                 message = f"Recording starts in {math.ceil(remaining)} s…"
@@ -1454,6 +1583,10 @@ class _QueueCollectControl:
                 "message": message,
                 "controls": [dict(c) for c in _COLLECT_PHASE_CONTROLS.get(phase, ())],
             }
+            if self._discard_saves:
+                for button in snap["controls"]:
+                    if button["command"] == "r":
+                        button["label"] = _SAVE_FAILURE_LABEL
             if self._episode_meta_enabled and phase in _EPISODE_META_PHASES:
                 episode = f"Episode {self._episode}" if self._episode else "Episode"
                 snap["controls"].append(
@@ -1506,6 +1639,11 @@ class _QueueCollectControl:
         with self._lock:
             self._episode_meta_enabled = True
 
+    def enable_discard_saves(self) -> None:
+        """Label the Discard button for Save discarded takes (MCAP sessions)."""
+        with self._lock:
+            self._discard_saves = True
+
     def episode_metadata(self) -> dict[str, str]:
         """The metadata the panel gave the episode being saved."""
         from ..recording.mcap.custom_metadata import episode_notes
@@ -1546,12 +1684,15 @@ class _QueueCollectControl:
     def note_ready(self, episode: int, message: str | None = None) -> None:
         with self._lock:
             self._episode = episode
-        self._set(
-            "ready",
+            failure, self._failure_saved = self._failure_saved, None
+        message = (
             message
             or f"Episode {episode}: press record on the VR controller, or "
-            "start recording here.",
+            "start recording here."
         )
+        if failure is not None:
+            message = f"Episode {failure} saved as a failure. {message}"
+        self._set("ready", message)
 
     def note_countdown(self, deadline: float) -> None:
         with self._lock:
@@ -1562,7 +1703,12 @@ class _QueueCollectControl:
         with self._lock:
             self._rejection = None
             self._last_episode_fault = None
-        self._set("recording", "Recording. Save or discard the episode to end it.")
+        self._set(
+            "recording",
+            "Recording. Save the episode, or save it as a failure."
+            if self._discard_saves
+            else "Recording. Save or discard the episode to end it.",
+        )
 
     def note_saving(self) -> None:
         self._set("saving", "Saving episode…")
@@ -1574,11 +1720,32 @@ class _QueueCollectControl:
             # Each episode gets its own: the next one starts empty.
             self._episode_meta = ""
 
+    def note_saved_failure(self) -> None:
+        """A discarded take was saved as a failure episode (Save discarded
+        takes). The episode notes stay for the retake, as they do when a
+        discard deletes the take."""
+        with self._lock:
+            self._episodes_recorded += 1
+            self._rejection = None
+            self._failure_saved = self._episode
+
     def note_contact(self) -> None:
         self._set(
             "contact",
             "The arms hit something and are now limp. Move them clear by hand, "
             "then press reset on the controller or Return to rest here.",
+        )
+
+    def note_faulted(self, message: str) -> None:
+        """Tracking is lost for the rest of the session: only Stop is left."""
+        with self._lock:
+            self._faulted = message
+
+    def note_fault_hold(self) -> None:
+        self._set(
+            "limp",
+            "Recording stopped on a fault and the arms are limp. Move them clear "
+            "by hand, then press reset on the controller or Return to rest here.",
         )
 
     def note_returning(self) -> None:
@@ -1907,6 +2074,16 @@ def _run_session(
     mcap_mode = getattr(cfg, "format", "lerobot") == "mcap"
     from ..recording.mcap.rings import pack_tick
 
+    # Discards kept as ``outcome: failure`` episodes need MCAP's outcome
+    # field (see CollectDataConfig.save_discards_as_failure). The switch is a
+    # robot-wide setting, so a LeRobot run can have it on: say it does nothing.
+    keep_discards = mcap_mode and bool(getattr(cfg, "save_discards_as_failure", False))
+    if getattr(cfg, "save_discards_as_failure", False) and not mcap_mode:
+        _logger.warning(
+            "Save discarded takes works only with MCAP episodes. Discarded takes "
+            "are deleted."
+        )
+
     if mcap_mode:
         problem = mcap_setup_problem(
             cfg, dataset_root=dataset_root, dataset_resolution=cfg.dataset_resolution
@@ -1923,6 +2100,11 @@ def _run_session(
         rerun_ip = None
         # getattr: a downstream package may hand in its own control.
         if (enable := getattr(control, "enable_episode_metadata", None)) is not None:
+            enable()
+        if (
+            keep_discards
+            and (enable := getattr(control, "enable_discard_saves", None)) is not None
+        ):
             enable()
     # Name the dataset for the panel's preview (LeRobot datasets only).
     # getattr: a downstream package may hand in its own control without it.
@@ -2366,6 +2548,9 @@ def _run_session(
 
         pos_l, pos_r = robot.positions
         teleop.connect(q_start_left=pos_l, q_start_right=pos_r)
+        if keep_discards:
+            # The headset's discard popup reads "Save as failure?" instead.
+            teleop.send_feedback_discard_saves(True)
         # The headset's live settings act on the hardware too (grip force):
         # hand the teleoperator the arms now that the robot is up.
         teleop.live_settings.set_robot(robot.axol)
@@ -2699,6 +2884,10 @@ def _run_session(
     # The outer failure/Stop paths need the active take's evidence even when
     # the episode coroutine cannot return its normal QA result.
     tracking_attempt: list[EpisodeTrackingQuality] = []
+    # Set when a take starts recording, cleared once the next episode begins
+    # (its arms back at rest). A session error inside that window holds the
+    # arms instead of parking them (see _hold_after_session_error).
+    take_active = threading.Event()
     # MCAP: arm commands sent this session; the latest is its command_id.
     mcap_commands_sent = [0]
     # Jelly stamps wheel samples and commands on time.monotonic(); the tick
@@ -2935,10 +3124,24 @@ def _run_session(
             # start_episode resets the subprocess's dedicated error pipe on a
             # worker thread. Do not inspect that pipe from this event-loop
             # heartbeat until the start transaction has completed.
+            lost = _tracking_lost(teleop)
+            if lost is not None:
+                note_faulted = getattr(control, "note_faulted", None)
+                if note_faulted is not None:
+                    note_faulted(
+                        _TRACKING_LOST_PANEL.get(lost, _TRACKING_LOST_PANEL["ik"])
+                    )
             if recording and capture_ready:
                 capture_error = recorder.poll_capture_error()
                 if capture_error is not None:
                     capture_failure = str(capture_error)
+                    return
+                if lost is not None:
+                    # The arms can't follow the operator any more: the rest
+                    # of this take would record still (or limp) arms.
+                    capture_failure = _TRACKING_LOST_REASONS.get(
+                        lost, "tracking stopped"
+                    )
                     return
 
             if watchdog is not None:
@@ -3084,6 +3287,17 @@ def _run_session(
             """
             nonlocal recording, capture_ready, stats, recording_started_at
             nonlocal capture_checked, was_engaged
+            lost = _tracking_lost(teleop)
+            if lost is not None:
+                # The headset shows the alert. Say it on the panel too: a
+                # take now would record arms that can't follow the operator.
+                reason = _TRACKING_LOST_REASONS.get(lost, "tracking stopped")
+                _reject_take(
+                    f"Cannot start recording: {reason}. Stop the session and "
+                    "start it again."
+                )
+                teleop.send_feedback_state(VRState.DATA_COLLECTION)
+                return False
             if quality_monitor.required and not quality_ready(live_quality()):
                 quality = quality_monitor.update(live_quality(), recording=False)
                 control.note_tracking_quality(quality)
@@ -3184,6 +3398,7 @@ def _run_session(
                     return False
                 quality_monitor.begin(current_quality)
             recording = True
+            take_active.set()
             # From here until the take is over every tick must publish
             # state on time: hold cyclic GC (the previous take's garbage
             # was swept between episodes, so no up-front sweep) and arm the
@@ -3337,8 +3552,13 @@ def _run_session(
             # — the states the equivalent A→A / X→X presses leave it in.
             if recording and panel_cmd in ("s", "r"):
                 rerecord = panel_cmd == "r"
+                # A discard that may be kept as a failure episode blocks the
+                # headset like a save; the main loop sends it back to ready if
+                # there turns out to be nothing to keep.
                 teleop.send_feedback_state(
-                    VRState.DATA_COLLECTION if rerecord else VRState.SAVING
+                    VRState.DATA_COLLECTION
+                    if rerecord and not keep_discards
+                    else VRState.SAVING
                 )
                 break
             if events[TeleopEvents.TERMINATE_EPISODE]:
@@ -3354,6 +3574,10 @@ def _run_session(
                 break
             if events[TeleopEvents.RERECORD_EPISODE]:
                 rerecord = True
+                if keep_discards:
+                    # The headset went back to ready on its own; block it
+                    # until the take is saved, as for the panel's Discard.
+                    teleop.send_feedback_state(VRState.SAVING)
                 break
 
             await asyncio.sleep(max(0.0, deadline - time.perf_counter()))
@@ -3367,7 +3591,21 @@ def _run_session(
         # Boundary ticks only publish that frozen command; subsequent tracker
         # loss while the operator sets the rigs down is outside the take.
         _check_tracking_quality()
-        if contact:
+        # A capture fault ended the take under the operator: go limp now, as
+        # for contact, rather than hold the last tracked target while the
+        # capture closes (see _take_ended_on_fault).
+        # Not when tracking is lost for good: a limp core is limp whatever is
+        # sent, and with the IK worker gone the arms keep holding, since
+        # nothing could re-sync the stale target to hand-guided arms.
+        go_limp = contact or (
+            _take_ended_on_fault(
+                recording=recording,
+                capture_failure=capture_failure,
+                mantis_mode=mantis_mode,
+            )
+            and _tracking_lost(teleop) is None
+        )
+        if go_limp:
             # The limp hold that follows ticks through the gravity step, which
             # carries no heartbeat: stop judging the tick now.
             tick_watchdog.suspend()
@@ -3381,14 +3619,15 @@ def _run_session(
         )
         try:
             if recording:
-                # A contact abort must never resume the last tracked target
-                # while the bounded capture close drains. Keep the arm limp
-                # instead; normal episode ends refresh the frozen command pose.
+                # A contact or fault abort must never resume the last tracked
+                # target while the bounded capture close drains. Keep the arm
+                # limp instead; normal episode ends refresh the frozen command
+                # pose.
                 if mantis_mode:
                     boundary_tick = _idle_tick
                     drain_tick = _idle_tick
                 else:
-                    boundary_tick = _guard_gravity_step if contact else _hold_tick
+                    boundary_tick = _guard_gravity_step if go_limp else _hold_tick
                     drain_tick = _guard_gravity_step
                 (
                     captured_rows,
@@ -3501,12 +3740,21 @@ def _run_session(
             abort=abort.is_set,
         )
 
-    async def _contact_hold_loop() -> None:
-        """Tracking contact: hold limp until reset, then return to rest guarded.
+    def _fault_on_hold() -> None:
+        # As _guard_on_contact, for a take a capture fault ended: unblock the
+        # headset's reset button and put the panel on the limp phase.
+        teleop.send_feedback_state(VRState.DATA_COLLECTION)
+        control.note_fault_hold()
 
-        The hold leaves the operator's reset press latched, so the guarded
-        return that follows plans from wherever the arms were hand-guided; on
-        a stopped hold nothing is latched and the return is skipped.
+    async def _contact_hold_loop(reason: str = "contact") -> None:
+        """Hold limp until reset, then return to rest guarded.
+
+        ``reason`` is ``"contact"`` (the tracking contact watchdog tripped) or
+        ``"fault"`` (a capture fault ended the take, see
+        :func:`_take_ended_on_fault`); it picks the prompts. The hold leaves
+        the operator's reset press latched, so the guarded return that
+        follows plans from wherever the arms were hand-guided; on a stopped
+        hold nothing is latched and the return is skipped.
         """
         robot.set_control_trace_active(True)
         try:
@@ -3516,8 +3764,9 @@ def _run_session(
                 get_positions=lambda: robot.positions,
                 stopped=_stopped,
                 announce=_logger.info,
-                on_contact=_guard_on_contact,
+                on_contact=_fault_on_hold if reason == "fault" else _guard_on_contact,
                 hold_tick=_guard_hold_tick,
+                reason=reason,
             )
             if teleop.is_resetting:
                 await _guarded_return()
@@ -3585,15 +3834,62 @@ def _run_session(
         _logger.warning(reason)
         control.note_rejected(reason)
 
+    def _save_take(*, failure: bool = False) -> bool:
+        """Write the just-ended take as an episode; False if it was refused.
+
+        ``failure`` marks an operator discard kept as an ``outcome: failure``
+        episode (MCAP only): the operator's episode notes stay in the panel
+        for the retake, as they do for a deleted discard.
+        """
+        nonlocal episodes_recorded
+        # The panel's per-episode metadata (MCAP episodes only).
+        give = getattr(recorder, "set_episode_metadata", None)
+        take = getattr(control, "episode_metadata", None)
+        if give is not None and take is not None:
+            give(take())
+        try:
+            recorder.save_episode()
+        except RecorderDatasetSaveError:
+            # The commit phase began and the writer state is uncertain:
+            # nothing per-episode can recover this, unwind the session.
+            raise
+        except RuntimeError as exc:
+            # A per-episode refusal (capture fault, encoder frame drops,
+            # a video segment that would not mux): the recorder has
+            # discarded the take and is still usable, so keep the session
+            # up like collect-dagger does instead of tearing everything
+            # down over one lost episode. Durability failures are a
+            # different type (EpisodeDurabilityError) and still unwind.
+            _reject_take(f"Episode {episode_idx + 1} was NOT saved: {exc}")
+            return False
+        # The serve unit records as root into the operator's home; hand the
+        # tree back after every save so a crash never leaves a root-owned
+        # dataset behind (no-op off the root service).
+        restore_dataset_ownership(dataset_root)
+        episodes_recorded += 1
+        if failure:
+            # getattr: a downstream package may hand in its own control.
+            (getattr(control, "note_saved_failure", None) or control.note_saved)()
+        else:
+            control.note_saved()
+        return True
+
     def _wrap_up_episode(
         recording: bool,
         rerecord: bool,
         captured_rows: int,
         capture_failure: str | None,
         tracking_reason: str | None = None,
+        *,
+        save_as_failure: bool = False,
     ) -> None:
-        """Save or discard the just-ended episode and announce the result."""
-        nonlocal episodes_recorded
+        """Save or discard the just-ended episode and announce the result.
+
+        ``save_as_failure``: the operator discarded this take and it is kept
+        as an ``outcome: failure`` episode instead (see
+        ``CollectDataConfig.save_discards_as_failure``). The caller decides
+        it, since the panel's saving state depends on it too.
+        """
         if capture_failure is not None and tracking_reason is not None:
             _reject_take(
                 f"Episode {episode_idx + 1} was not saved: {tracking_reason}; "
@@ -3611,6 +3907,16 @@ def _run_session(
             # covers a future recorder implementation that reports the live
             # poll before its finish reply carries the same rejection.
             _discard_episode()
+        elif rerecord and save_as_failure:
+            # Reached only with a clean capture (the branches above) and
+            # recorded rows (the caller's condition).
+            _logger.info("Saving the discarded episode as a failure…")
+            recorder.set_outcome("failure")
+            if _save_take(failure=True):
+                _logger.info(
+                    f"Saved discarded episode {recorder.episode_count()} as a "
+                    f"failure ({episodes_recorded} this session)."
+                )
         elif rerecord:
             _logger.info("Re-recording episode.")
             if recording:
@@ -3624,36 +3930,11 @@ def _run_session(
             _discard_episode()
         elif recording:
             _logger.info("Saving episode…")
-            # The panel's per-episode metadata (MCAP episodes only).
-            give = getattr(recorder, "set_episode_metadata", None)
-            take = getattr(control, "episode_metadata", None)
-            if give is not None and take is not None:
-                give(take())
-            try:
-                recorder.save_episode()
-            except RecorderDatasetSaveError:
-                # The commit phase began and the writer state is uncertain:
-                # nothing per-episode can recover this, unwind the session.
-                raise
-            except RuntimeError as exc:
-                # A per-episode refusal (capture fault, encoder frame drops,
-                # a video segment that would not mux): the recorder has
-                # discarded the take and is still usable, so keep the session
-                # up like collect-dagger does instead of tearing everything
-                # down over one lost episode. Durability failures are a
-                # different type (EpisodeDurabilityError) and still unwind.
-                _reject_take(f"Episode {episode_idx + 1} was NOT saved: {exc}")
-                return
-            # The serve unit records as root into the operator's home; hand the
-            # tree back after every save so a crash never leaves a root-owned
-            # dataset behind (no-op off the root service).
-            restore_dataset_ownership(dataset_root)
-            episodes_recorded += 1
-            control.note_saved()
-            _logger.info(
-                f"Saved episode {recorder.episode_count()} "
-                f"({episodes_recorded} this session)."
-            )
+            if _save_take():
+                _logger.info(
+                    f"Saved episode {recorder.episode_count()} "
+                    f"({episodes_recorded} this session)."
+                )
         else:
             _logger.info("Episode ended before recording started, skipping.")
 
@@ -3671,6 +3952,9 @@ def _run_session(
             register_arms_probe(lambda: bool(teleop.is_resetting or not teleop.at_rest))
 
         while not _stopped():
+            # The previous take is wrapped up and its arms are back at rest:
+            # an error from here on parks them as usual.
+            take_active.clear()
             # Arms at rest, nothing recording: sweep the garbage the previous
             # take deferred (a no-op before the first take). This is the one
             # place a multi-hundred-ms stop-the-world pass costs nothing.
@@ -3746,6 +4030,32 @@ def _run_session(
                 teleop.get_teleop_events()
                 teleop.send_feedback_state(VRState.DATA_COLLECTION)
                 continue
+
+            if _take_ended_on_fault(
+                recording=recording,
+                capture_failure=capture_failure,
+                mantis_mode=mantis_mode,
+            ):
+                # A capture fault (camera lost, control loop stalled, capture
+                # close failed) ended the take. The episode loop already let
+                # the arms go limp; never send them home on their own. Discard
+                # the take with its reason, then hold limp until the operator
+                # presses reset, and return to rest from there.
+                _wrap_up_episode(recording, rerecord, captured_rows, capture_failure)
+                if _tracking_lost(teleop) is None:
+                    _run_on_robot_loop(_contact_hold_loop("fault"))
+                # else: tracking is gone for good (limp core, dead IK). No
+                # hold or return can move the arms; the headset and the
+                # panel say so, and no new take starts.
+                teleop.get_teleop_events()
+                teleop.send_feedback_state(VRState.DATA_COLLECTION)
+                continue
+
+            # Only the operator's own discard sets rerecord in the episode
+            # loop (Stop and contact are handled above). The checks below
+            # also set it for automatic rejections (empty take, quality
+            # gate), which are never kept, so record the discard first.
+            operator_discard = recording and rerecord
 
             # LeRobot refuses ``save_episode`` when the capture thread did not
             # manage to append even one row. This can happen when an episode is
@@ -3848,7 +4158,22 @@ def _run_session(
                             "; ".join(qa_reasons),
                         )
 
-            if recording and not rerecord and capture_failure is None:
+            # An operator discard is kept as an ``outcome: failure`` episode
+            # when there is something to keep (MCAP only: LeRobot datasets
+            # have no outcome field).
+            save_as_failure = (
+                operator_discard
+                and keep_discards
+                and captured_rows > 0
+                and capture_failure is None
+            )
+            if operator_discard and keep_discards and not save_as_failure:
+                # The discard put the headset in SAVING, but there is nothing
+                # to keep: let it go back to ready, as a deleted discard does.
+                teleop.send_feedback_state(VRState.DATA_COLLECTION)
+            if (
+                recording and not rerecord and capture_failure is None
+            ) or save_as_failure:
                 # Mirror the headset's SAVING state in the panel for the whole
                 # rest-pose + save stretch (recording controls are blocked).
                 control.note_saving()
@@ -3880,6 +4205,7 @@ def _run_session(
                     _tracking_capture_reason(qa, capture_failure)
                     if recording and mantis_mode
                     else None,
+                    save_as_failure=save_as_failure,
                 )
                 home_future.result()
             except BaseException:
@@ -3927,9 +4253,29 @@ def _run_session(
         # What the operator chose for the arms at Stop: the control panel asks
         # when they are away from rest. "hold" leaves every motor holding its
         # last command (the panel's Gravity comp choice starts gravity comp
-        # once this run exits). Ctrl+C, the CLI and a run that ends on an
-        # error always park.
+        # once this run exits). Ctrl+C and the CLI always park. A run that
+        # ends on an error parks too, unless the error landed during a take:
+        # then the arms hold instead (see _hold_after_session_error).
         hold_on_stop = not mantis_mode and take_stop_choice() == "hold"
+        hold_after_error = not hold_on_stop and _hold_after_session_error(
+            session_error=session_error,
+            take_active=take_active.is_set(),
+            mantis_mode=mantis_mode,
+        )
+        if hold_after_error:
+            hold_on_stop = True
+        if session_error is not None:
+            # Tell the headset what the arms are doing before the park (or
+            # the hold) and the disconnect: tracking is over for good.
+            title, detail = _session_error_alert(
+                hold=hold_on_stop, mantis_mode=mantis_mode
+            )
+            raise_alert = getattr(teleop, "raise_alert", None)
+            if raise_alert is not None:
+                try:
+                    raise_alert("session", title, detail, timeout=2.0)
+                except Exception:  # noqa: BLE001 - never mask the session error
+                    _logger.exception("headset alert failed")
 
         cleanup_failures: list[tuple[str, BaseException]] = []
 
@@ -3977,7 +4323,13 @@ def _run_session(
         # the motors on: turning them off would drop raised arms.
         park_started = False
         park_left_held = hold_on_stop
-        if hold_on_stop:
+        if hold_after_error:
+            _logger.warning(
+                "Collection stopped on an error during a take. The arms are "
+                "holding where they are, with the motors on. %s",
+                HELD_HINT,
+            )
+        elif hold_on_stop:
             _logger.info("Leaving the arms holding where they are; the motors stay on.")
         try:
             if (

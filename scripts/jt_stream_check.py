@@ -2,9 +2,10 @@
 
 Each CSV row is resampled to ``--input-hz`` (120 Hz by default) and delivered one
 point at a time, the way a teleop link delivers targets, to Joint Tracker at
-``--jt-hz`` (30 Hz by default). The link can add a half-normal delay per point
-(``--jitter-ms``), drop points at random (``--drop-rate``) and go silent for
-``--stall-ms`` every ``--stall-every-s`` seconds. All three are off by default.
+``--jt-hz`` (by default ``ArmConfig.joint_tracker_hz``, 120 Hz, the rate Axol runs).
+The link can add a half-normal delay per point (``--jitter-ms``), drop points at
+random (``--drop-rate``) and go silent for ``--stall-ms`` every
+``--stall-every-s`` seconds. All three are off by default.
 Delays never reorder points.
 
 Without ``--skip-motion`` the run is:
@@ -693,6 +694,9 @@ async def run_motion(
 
 def build_parser() -> argparse.ArgumentParser:
     """Command-line flags."""
+    # The robot's own default, so a run without --jt-hz measures what Axol runs.
+    from almond_axol.robot.config import ArmConfig
+
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -702,7 +706,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--left-model-dir", help="left arm Joint Tracker model folder")
     p.add_argument("--right-model-dir", help="right arm Joint Tracker model folder")
-    p.add_argument("--jt-hz", type=float, default=30.0, help="Joint Tracker rate")
+    p.add_argument(
+        "--jt-hz",
+        type=float,
+        default=ArmConfig.joint_tracker_hz,
+        help="Joint Tracker rate [Hz] (default: ArmConfig.joint_tracker_hz)",
+    )
     p.add_argument("--input-hz", type=float, default=120.0, help="nominal link rate")
     p.add_argument("--jitter-ms", type=float, default=0.0, help="delay std per point")
     p.add_argument("--drop-rate", type=float, default=0.0, help="fraction dropped")

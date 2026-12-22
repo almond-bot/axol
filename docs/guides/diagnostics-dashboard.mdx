@@ -124,7 +124,7 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 
 | Test | What it does |
 |---|---|
-| **Arm cycle** ([`diag.arm-cycle`](/cli/diag-arm-cycle)) | Moves every joint through its full range of motion in a loop. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. It also streams every camera and reports any that stop. |
+| **Arm cycle** ([`diag.arm-cycle`](/cli/diag-arm-cycle)) | Moves every joint through its full range of motion in a loop. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. It also streams every camera and fails the test if a camera stops. |
 | **Lift cycle** ([`diag.lift-cycle`](/cli/diag-lift-cycle)) | Runs the lift up and down on a mounted Axol. Axol only. |
 | **Base cycle** ([`diag.base-cycle`](/cli/diag-base-cycle)) | Drives Jelly up to 0.5 m in each direction, turns it both ways and runs the lift up and down. Jelly only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
@@ -179,7 +179,7 @@ The **Calibration** page has the calibration cards at the top and the [tuning](#
 | Card | What it does |
 |---|---|
 | **Factory calibration** ([`tune.factory`](/cli/tune-factory)) | Measures friction and gravity for all 14 joints, on both arms at the same time. It takes about 50 minutes. Leave **Velocities** empty to use the default slow speeds (1, 2, 3, 5, 8, 15 and 30 °/s). On Axol on Jelly, it holds Jelly's wheels in place. See [Calibrating Axol](/guides/axol-calibration). |
-| **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID and pick the board. Each step you take shows a button on the run panel. You lift the arms at the start and lower them at the end. In between they move on their own. |
+| **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID and pick the board. Each step you take shows a button on the run panel. You lift the arms at the start and lower them at the end. In between they move on their own. After a run stops, **Continue the last run** keeps its saved recordings. |
 | **Joint Tracker license** ([`reforge.setup`](/advanced/joint-tracker#calibrate)) | Installs Reforge's tools and registers both arms for a Joint Tracker license. The arms don't move. |
 | **Joint Tracker calibration** ([`reforge.calibrate`](/advanced/joint-tracker#calibrate)) | Moves both arms to measure them, then saves a Joint Tracker model and tuned PD gains for each arm and turns Joint Tracker on. On Axol on Jelly, it holds Jelly's wheels in place. |
 
