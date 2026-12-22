@@ -56,3 +56,19 @@ With `--hand_guided true`, while it runs:
 | Enter | Starts taking views at a board place, or pauses them so you can move the board. |
 | `done`, then Enter | Solves, prints the result and saves the calibration when every camera passes. |
 | `quit`, then Enter | Stops without solving. |
+
+## calibration.head-depth
+
+A camera calibration also measures how the head camera's two lenses sit against each other. The 3D scene uses this to read distances correctly. The correction is saved to `~/.almond/zed_stereo` when the calibration passes, and Teleop uses it from its next start.
+
+Run `axol calibration.head-depth` to make the correction from a calibration you already have. Nothing moves.
+
+```bash
+axol calibration.head-depth
+axol calibration.head-depth --remove
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--package DIR` | The calibration in use | The calibration's folder. |
+| `--remove` | | Go back to the camera's factory calibration. |

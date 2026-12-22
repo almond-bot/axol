@@ -1246,6 +1246,21 @@ class _GstPipelineBase:
             + f"depth-shm={self._sdk_depth.name} depth-fps={self.sdk_depth_fps} "
         )
 
+    def _stereo_props(self) -> str:
+        """``zedsrc`` properties for a head camera whose lenses the camera
+        calibration measured (:mod:`almond_axol.zed.stereo_fit`): depth from
+        that instead of the factory's calibration. The SDK's own adjustment at
+        every open stays off, so the depth is the same each time."""
+        if self._sdk_depth is None:
+            return ""
+        from ..zed.stereo_fit import calibration_file
+
+        path = calibration_file(self.serial, self.resolution)
+        if path is None:
+            return ""
+        _logger.info("%r: depth uses the measured lens calibration %s", self, path)
+        return f'opencv-calibration-file="{path}" camera-disable-self-calib=true '
+
     def _check_sdk_depth(self, timeout: float = _SDK_DEPTH_READY_TIMEOUT_S) -> None:
         """Ask for depth until the first map arrives (``depth_ready``).
 
@@ -2800,6 +2815,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
             # The robot models assume the image as the sensor sees it.
             "camera-image-flip=0 "
             + self._sdk_depth_props()
+            + self._stereo_props()
             + "do-timestamp=false "
             + (f"imu-socket={self._imu_socket} " if self._imu_socket else "")
             + "! video/x-raw(memory:NVMM),format=NV12 ! tee name=split"

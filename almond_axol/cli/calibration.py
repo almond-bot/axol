@@ -35,6 +35,7 @@ Examples:
 """
 
 import argparse
+from pathlib import Path
 from typing import Any
 
 from ..constants import ARM_JOINTS
@@ -87,6 +88,70 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         help="Show what would be uploaded without uploading",
     )
     u.set_defaults(func=run_push)
+
+    d = subparsers.add_parser(
+        "calibration.head-depth",
+        help="Correct the head camera's depth from the last camera calibration, "
+        "without the robot moving.",
+    )
+    d.add_argument(
+        "--package",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="The calibration's folder (default: the calibration in use)",
+    )
+    d.add_argument(
+        "--remove",
+        action="store_true",
+        help="Go back to the camera's factory calibration",
+    )
+    d.set_defaults(func=run_head_depth)
+
+
+def run_head_depth(args: argparse.Namespace) -> None:
+    """Measure and save the head camera's depth correction, or remove it."""
+    import json
+
+    from ..camera_calibration.file import DEFAULT_PATH
+    from ..zed import stereo_fit
+
+    folder = args.package
+    try:
+        saved = json.loads(DEFAULT_PATH.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    if args.remove:
+        serials = [
+            t.get("camera_serial")
+            for t in saved.get("transforms", [])
+            if t.get("child") == "head_camera_left_optical"
+        ]
+        if not serials or serials[0] is None:
+            raise SystemExit("No camera calibration names this robot's head camera.")
+        had = stereo_fit.remove(int(serials[0]))
+        print(
+            "Correction removed. Restart Teleop to use the factory calibration."
+            if had
+            else "The head camera already uses its factory calibration."
+        )
+        return
+    if folder is None:
+        if not saved.get("package"):
+            raise SystemExit(
+                "No camera calibration found. Run `axol calibration.cameras` first."
+            )
+        folder = Path(saved["package"])
+    try:
+        pair, result = stereo_fit.measure_package(folder)
+    except stereo_fit.StereoFitError as exc:
+        raise SystemExit(str(exc)) from exc
+    path = stereo_fit.save(pair, result, source=folder.name)
+    print(
+        f"Distance error at the board: {100 * result.before.distance_error:+.2f}% "
+        f"with the factory calibration, {100 * result.after.distance_error:+.2f}% "
+        f"corrected.\nSaved {path}. Restart Teleop to use it."
+    )
 
 
 def merge_documents(

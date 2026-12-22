@@ -35,6 +35,7 @@ import numpy as np
 
 from ..constants import GRIPPER_TIP_OFFSET, is_parcel_gripper
 from .board import Board
+from ..zed import stereo_fit
 from .checks import (
     Outcome,
     ProcedureLimits,
@@ -660,6 +661,7 @@ def run(
                 notes.append(
                     f"{_LABELS[key]}: {mm:.2f} mm and {deg:.3f} degrees from the sim's true mount"
                 )
+    head_depth = _measure_head_depth(rec_a, rec_b, board, stereo, head_pair, progress)
     size_check = board_size_check(rec_a)
     if size_check and size_check.get("kept"):
         notes.append(
@@ -798,6 +800,8 @@ def run(
             "head_pair_A": cross_a,
             "head_pair_B": cross_b,
             "head_stereo": _stereo_metrics(stereo_fits),
+            # The correction the 3D scene's depth uses (zed/stereo_fit.py).
+            "head_depth": None if head_depth is None else head_depth[1].as_dict(),
             "repeatability": {
                 key: dict(
                     zip(
@@ -852,6 +856,12 @@ def run(
     if entries and calibration_path is not None:
         replaced = None if passed else _saved_pass(calibration_path, robot_serial)
         written = write(doc, calibration_path)
+        if passed and head_depth is not None:
+            stereo_fit.save(
+                *head_depth,
+                source=calibration_id,
+                directory=calibration_path.parent / stereo_fit.DEFAULT_DIR.name,
+            )
     return SessionResult(
         passed,
         calibration_id,
@@ -865,6 +875,43 @@ def run(
         accuracy,
         replaced,
     )
+
+
+def _measure_head_depth(
+    rec_a: Recording,
+    rec_b: Recording,
+    board: Board,
+    stereo: np.ndarray,
+    head_pair: bool,
+    progress: Callable[[str], None],
+) -> tuple[stereo_fit.Pair, stereo_fit.Result] | None:
+    """The head camera's depth correction from both recordings, or None when
+    it can't be measured (its factory calibration then stays in use)."""
+    serial = _serial(rec_a, "head")
+    lenses = [rec_a.lenses.get(k) for k in ("head_left", "head_right")]
+    if not head_pair or serial is None or None in lenses:
+        return None
+    if any((e.width, e.height) != stereo_fit.SIZE or e.fisheye for e in lenses):
+        return None
+    pair = stereo_fit.Pair(
+        int(serial), *(stereo_fit.Eye(e.k, e.d) for e in lenses), stereo
+    )
+    try:
+        result = stereo_fit.measure_corners(
+            pair,
+            rec_a.corners,
+            rec_b.corners,
+            board.config.squares_x,
+            board.config.square_mm / 1000.0,
+        )
+    except stereo_fit.StereoFitError as exc:
+        progress(f"Head camera depth not corrected: {exc}")
+        return None
+    progress(
+        f"Head camera depth: {100 * result.before.distance_error:+.2f}% off with the "
+        f"factory calibration, {100 * result.after.distance_error:+.2f}% corrected"
+    )
+    return pair, result
 
 
 def _rotvec(rotation: np.ndarray) -> np.ndarray:
