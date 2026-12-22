@@ -67,28 +67,11 @@ axol teleop --axol.left.joint_tracker_model_dir ~/joint-tracker/left --axol.righ
 
 Other commands, such as `collect-data`, use the same setting under `robot_config.axol_config`, for example `--robot_config.axol_config.left.joint_tracker_model_dir`. See [Command configuration](/cli/configuration).
 
-## Batch size
-
-The batch size sets how many commands Joint Tracker solves and sends together. The default is `1`. To set it, pass the flag for each arm:
-
-```bash
-axol teleop --axol.left.joint_tracker_batch_size 2 --axol.right.joint_tracker_batch_size 2
-```
-
-With a batch size of 2 or more, Joint Tracker waits until it has that many commands. It solves them together, then sends the points at a steady rate (30 Hz by default). Joint Tracker solves less often, which helps a slower Host Computer keep up.
-
-A larger batch size has two costs:
-
-- The arm follows each command later, because each batch waits to fill.
-- If commands stop partway through a batch, that batch is not sent. The arm holds the last point it received.
-
-Set the batch size when you start Axol. To change it, restart Axol. The batch size cannot be larger than the arm's model allows. If it is, Axol stops at startup and names the largest batch size that arm allows.
-
 ## What to expect
 
-- With the default batch size of 1, Joint Tracker solves your newest command up to `joint_tracker_hz` times a second (30 by default) and sends it. If your source sends faster, Joint Tracker skips to the newest command. After a pause, it solves the first new command at once. With a larger batch size, it sends a group of commands each time a solve finishes. See [Batch size](#batch-size).
-- Between commands, the arm holds its last command.
-- The arm holds its last command, even if the command source stops. This ends when you disable or disconnect the arm, or when another command takes control of it, such as gravity compensation.
+- Joint Tracker sends one command to each arm at a steady rate, 120 Hz by default.
+- If your command source is faster, Joint Tracker uses the newest command at each step and skips the others.
+- If your command source is slower or stops, Joint Tracker repeats the last command, so the arm holds its position. This continues until you disable or disconnect the arm, or another command takes control of it, such as gravity compensation.
 - The arm follows each command with a short delay.
 - Joint limits still apply to the compensated positions.
 

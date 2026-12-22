@@ -189,7 +189,7 @@ wheels = [
 
 [[package]]
 name = "almond-axol"
-version = "0.2.57"
+version = "0.2.58"
 source = { editable = "." }
 dependencies = [
     { name = "aiortc" },
@@ -293,7 +293,7 @@ requires-dist = [
     { name = "pygame", marker = "extra == 'gamepad'", specifier = ">=2.6,<3" },
     { name = "python-can", specifier = ">=4.6.1,<5" },
     { name = "qpsolvers", specifier = "==4.13.0" },
-    { name = "reforge-core", marker = "python_full_version < '3.13' and extra == 'joint-tracker'", specifier = ">=3.1.2,<4" },
+    { name = "reforge-core", marker = "python_full_version < '3.13' and extra == 'joint-tracker'", specifier = ">=3.1.6,<4" },
     { name = "scikit-image", marker = "extra == 'realsim'", specifier = ">=0.26,<0.27" },
     { name = "scipy", specifier = ">=1.17.1,<2" },
     { name = "small-gicp", specifier = "==1.0.1" },
@@ -4582,7 +4582,7 @@ wheels = [
 
 [[package]]
 name = "reforge-core"
-version = "3.1.4"
+version = "3.1.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anytree" },
@@ -4602,11 +4602,13 @@ dependencies = [
     { name = "requests" },
     { name = "scipy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/36/59/98c6fe6063d9448692822712153df0651cdedec53d77aa82c435b23f54ff/reforge_core-3.1.4.tar.gz", hash = "sha256:59efe3e41a14695f384d9652a268662df9e9e1587044e6477d252bb2be81dba1", size = 6578985, upload-time = "2026-12-16T15:26:24.308Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d5/13/88c87c43f5c76879bbf2248cfb7c7cec40d86951d31a0d02b6ecd2aaf4d0/reforge_core-3.1.4-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:948ce0c626538f6fc8c09bacb4d54c1358f43b0c455bdab9f05fb97e21d1571f", size = 10821520, upload-time = "2026-12-16T15:26:17.225Z" },
-    { url = "https://files.pythonhosted.org/packages/b7/11/996f0ff512a4512cc2e0febc5d2d8f0eb2faaafccf76a882b1c8e6f8e2ed/reforge_core-3.1.4-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:d193082649199e7ae5b4b7ea01b2dd8b682cf217881dbc8da0f67db5785b00f6", size = 14488139, upload-time = "2026-12-16T15:26:19.961Z" },
-    { url = "https://files.pythonhosted.org/packages/3f/54/cba6671fcdc84e19444d1ed263387abff66d3ff46c9bb79ff7f20cb5ed8b/reforge_core-3.1.4-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:ace3ae9dc2f67a07060007cac6790a935ae6950ce76d82534acafc895bacf185", size = 15469474, upload-time = "2026-12-16T15:26:22.074Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/12/5252f27d95e1ec9601f3097de1436999261cf5fb330821bc8b1b063e8923/reforge_core-3.1.6-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:a51e84ca69acfb28e276d3f6554ecec1253778c5dc9fde82600330bd105d2cfb", size = 11041760, upload-time = "2026-12-22T19:18:50.848Z" },
+    { url = "https://files.pythonhosted.org/packages/10/df/7105f7423d1e00a3faa062e08169c18372f7368c86fd2e24039e36ecf125/reforge_core-3.1.6-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:d03ff9ce86dcec2d7a02ea603529b83cec3ceb9103d58e1deacc71c9e5eb077e", size = 14777901, upload-time = "2026-12-22T19:18:54.261Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/56/c1a308936ce99e87c5b1f6504660b29083acbafef625a8c345ad5656b3c2/reforge_core-3.1.6-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:aecf25c5ebee03f64b1ec4751e409c1e0d665b8dcb3f25bc9fea0e567a1d29c6", size = 15789162, upload-time = "2026-12-22T19:18:57.355Z" },
+    { url = "https://files.pythonhosted.org/packages/71/7e/3d76dbb1ba38886022b30ca15de6826611ba6b3a0c0a7b1352173b1a9c3b/reforge_core-3.1.6-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:d602a6b3340a67c8d93d4860ee533af9e6be097ec27fc82d4377e0321299b685", size = 11042506, upload-time = "2026-12-22T19:19:00.002Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/d0/8b1c8032246b611ab4cb41db88344e47a51323d17fefa385b66760f3a32f/reforge_core-3.1.6-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:396f6984c0c64a8d0e8f4e2034dd860f1b830e8f8a3b0ccd4d98be28ffb4ea73", size = 14981464, upload-time = "2026-12-22T19:19:03.181Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/a4/1de6f87e282b55504c7b6d2afb0bba1cb920f7b98c7d418654d315c23e08/reforge_core-3.1.6-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:8515f11803cd4e073da595e7e0c85d41e5d3bda7791027b6512054502f9133f7", size = 15991184, upload-time = "2026-12-22T19:19:06.661Z" },
 ]
 
 [[package]]
