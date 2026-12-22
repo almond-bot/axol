@@ -96,7 +96,8 @@ tracker = ["websockets>=12,<16"]
 # (ArmConfig.joint_tracker_model_dir). Python 3.12 only, and it needs a Reforge
 # license. The import is lazy, so the base install never needs it.
 # The repo's default dev interpreter is 3.13, so this extra installs only on 3.12.
-joint-tracker = ["reforge-core>=3.1.5,<4; python_version < '3.13'"]
+# 3.1.6 is the first release whose solve fits 120 Hz on Axol's one realtime core.
+joint-tracker = ["reforge-core>=3.1.6,<4; python_version < '3.13'"]
 
 [project.scripts]
 axol = "almond_axol.cli:main"
