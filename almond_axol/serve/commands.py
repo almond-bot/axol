@@ -826,6 +826,11 @@ COMMANDS: dict[str, CommandDef] = {
                 "help": "Calibrate only these joints, for example to finish a run "
                 "that stopped: shoulder_2 shoulder_1. Leave empty for all seven.",
             },
+            "held_poses_only": {
+                "label": "Held poses only",
+                "help": "Skip the joint sweeps. Each arm holds a few poses and "
+                "the run fits its gravity model. Takes about 5 minutes.",
+            },
             "velocities": {
                 "label": "Velocities (°/s)",
                 "help": "Fewer velocities make the run faster and the friction "

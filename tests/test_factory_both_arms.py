@@ -6,6 +6,8 @@ import argparse
 import asyncio
 import contextlib
 import io
+import os
+import signal
 import sys
 import time
 import unittest
@@ -68,6 +70,7 @@ class FactoryBothArmsTest(unittest.TestCase):
         args: argparse.Namespace,
         fail: tuple[str, Joint] | None = None,
         gripper: str | None = "parallel",
+        stop: bool = False,
     ) -> tuple[list[tuple[float, str, str, Joint]], list[str], str]:
         events: list[tuple[float, str, str, Joint]] = []
         torque_off = self.torque_off = []
@@ -84,6 +87,8 @@ class FactoryBothArmsTest(unittest.TestCase):
             events.append((time.monotonic(), "start", side, joint))
             print(f"  sweeping {joint.value}")
             # Uneven sweep times, so the arms drift apart between turns.
+            if stop and not is_left:
+                os.kill(os.getpid(), signal.SIGINT)
             await asyncio.sleep(0.004 if is_left else 0.007)
             if fail == (side, joint):
                 raise RuntimeError(f"{side} {joint.value} failed")
@@ -97,6 +102,11 @@ class FactoryBothArmsTest(unittest.TestCase):
             side = "left" if is_left else "right"
             events.append((time.monotonic(), "hold", side, Joint.SHOULDER_1))
 
+        async def home_all(motors):
+            # The arms get back to rest at different times.
+            is_left = next(iter(motors.values()))._is_left
+            await asyncio.sleep(0.005 if is_left else 0.05)
+
         async def safe_torque_off(motors):
             is_left = next(iter(motors.values()))._is_left
             torque_off.append("left" if is_left else "right")
@@ -109,7 +119,7 @@ class FactoryBothArmsTest(unittest.TestCase):
             mock.patch.object(factory, "note_motor_models"),
             mock.patch.object(factory, "joint_frame_motors", joint_frame_motors),
             mock.patch.object(factory, "_enter_impedance_hold", mock.AsyncMock()),
-            mock.patch.object(factory, "_home_all", mock.AsyncMock()),
+            mock.patch.object(factory, "_home_all", home_all),
             mock.patch.object(factory, "_safe_torque_off", safe_torque_off),
             mock.patch.object(factory, "_fitted_gripper", return_value=gripper),
             mock.patch.object(factory, "_close_gripper", close_gripper),
@@ -223,6 +233,12 @@ class FactoryBothArmsTest(unittest.TestCase):
         self.assertEqual(sorted(self.torque_off), ["left", "right"])
         self.assertEqual(sorted(_Bus.log), [("off", "can_l"), ("off", "can_r")])
         self.assertIs(sys.stdout, stdout)
+
+    def test_a_stop_turns_off_the_arm_that_is_slower_to_rest(self) -> None:
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(_args(), stop=True)
+        self.assertEqual(sorted(self.torque_off), ["left", "right"])
+        self.assertEqual(sorted(_Bus.log), [("off", "can_l"), ("off", "can_r")])
 
     def test_each_gripper_closes_before_its_arm_sweeps(self) -> None:
         events, _, _ = self._run(_args())

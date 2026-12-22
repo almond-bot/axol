@@ -1358,9 +1358,12 @@ async def _calibrate_both_arms(
         # Raises the first failure, as the one-arm-at-a-time path would.
         await asyncio.gather(*tasks)
     except BaseException:
-        # Stop the other arm too, and wait for it to return to rest.
+        # Stop the other arm too, and wait for it to return to rest. A stop
+        # (Ctrl-C) has already cancelled both: a second cancel would land in
+        # the arm's own cleanup and leave its motors on.
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
     finally:

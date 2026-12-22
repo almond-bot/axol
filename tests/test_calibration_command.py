@@ -218,13 +218,13 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             restrict_schema(schema, {"b": {}})
 
-    def test_factory_card_shows_four_fields(self) -> None:
+    def test_factory_card_shows_five_fields(self) -> None:
         cmd = commands.COMMANDS["tune.factory"]
         self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "calibration"))
         schema = commands.get_schema("tune.factory")
         self.assertEqual(
             [node["key"] for node in schema.nodes],
-            ["arms", "joints", "velocities", "hub_serial"],
+            ["arms", "joints", "held_poses_only", "velocities", "hub_serial"],
         )
         # Free text, so an operator can name more than one joint.
         joints = next(node for node in schema.nodes if node["key"] == "joints")
@@ -232,6 +232,10 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(
             commands.build_argv("tune.factory", {"joints": "shoulder_2 shoulder_1"}),
             ["--joints", "shoulder_2", "shoulder_1"],
+        )
+        self.assertEqual(
+            commands.build_argv("tune.factory", {"held_poses_only": True}),
+            ["--held-poses-only"],
         )
         self.assertEqual(
             commands.build_argv(
