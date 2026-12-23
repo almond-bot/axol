@@ -778,10 +778,16 @@ _CAN_DISCOVERY_STATUSES = {
     "configured",
     "partial",
     "unidentified",
+    "identify_arms",
     "error",
 }
 # Statuses under which no managed CAN interface may connect yet.
-_CAN_DISCOVERY_BLOCKING = frozenset({"needed", "running", "unidentified", "error"})
+_CAN_DISCOVERY_BLOCKING = frozenset(
+    {"needed", "running", "unidentified", "identify_arms", "error"}
+)
+# The arm identification dialog polls while it is open. Once no tab has asked
+# for this long, the wait ends so it doesn't hold the hardware for nobody.
+_ARM_IDENTIFICATION_ABANDONED_SECONDS = 15.0
 _CAN_DISCOVERY_FORCE_RETRY_SECONDS = 2.0
 # Discovery renames interfaces under a udev lock it can lose to a slow or
 # wedged host. Shutdown joins it so the rename is not cut in half, but the
@@ -1070,6 +1076,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     can_discovery = _CanDiscoveryCache()
     can_discovery_launch = asyncio.Lock()
     can_discovery_task: asyncio.Task[None] | None = None
+    # The identification the panel's dialog follows: which arm the operator is
+    # asked to move, and what came of it. Kept after it ends so every tab can
+    # read the outcome.
+    arm_identification: Any = None
+    arm_identification_seen = 0.0
 
     def _diagnostic_session_active() -> bool:
         return bool(diagnostic_cleanup_pending or camera_cleanup_pending) or any(
@@ -1187,25 +1198,27 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             "discovery": can_discovery.payload(),
         }
 
+    async def _release_can_links() -> None:
+        """Prove that no idle link holds a CAN interface open."""
+        disconnected = await asyncio.to_thread(robot.disconnect)
+        confirmed = await asyncio.to_thread(robot.status)
+        if (
+            disconnected.get("state") != "disconnected"
+            or disconnected.get("connected") is not False
+            or confirmed.get("state") != "disconnected"
+            or confirmed.get("connected") is not False
+        ):
+            raise RuntimeError("robot link did not prove it released CAN")
+        # Discovery probes and may rename the wheel/chest interfaces too, so
+        # the Jelly links must not hold them open either.
+        jelly_state = await asyncio.to_thread(jelly.disconnect_all)
+        if any(entry.get("state") != "disconnected" for entry in jelly_state.values()):
+            raise RuntimeError("Jelly link did not prove it released CAN")
+
     async def _run_can_discovery(initial_state: Any) -> None:
         """Own the launch reservation until disconnect, setup, and rescan finish."""
         try:
-            disconnected = await asyncio.to_thread(robot.disconnect)
-            confirmed = await asyncio.to_thread(robot.status)
-            if (
-                disconnected.get("state") != "disconnected"
-                or disconnected.get("connected") is not False
-                or confirmed.get("state") != "disconnected"
-                or confirmed.get("connected") is not False
-            ):
-                raise RuntimeError("robot link did not prove it released CAN")
-            # Discovery probes and may rename the wheel/chest interfaces too,
-            # so the Jelly links must not hold them open either.
-            jelly_state = await asyncio.to_thread(jelly.disconnect_all)
-            if any(
-                entry.get("state") != "disconnected" for entry in jelly_state.values()
-            ):
-                raise RuntimeError("Jelly link did not prove it released CAN")
+            await _release_can_links()
 
             from ..cli.can.setup import setup_detected_hubs
 
@@ -1273,6 +1286,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             if force and can_discovery.status in {
                 "partial",
                 "unidentified",
+                "identify_arms",
                 "error",
             }:
                 now = time.monotonic()
@@ -1314,6 +1328,60 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 name="can-hardware-discovery",
             )
             return can_discovery_task
+
+    async def _run_arm_identification(session: Any) -> None:
+        """Own the launch reservation while the operator moves an arm."""
+        from ..cli.can.arm_motion import ArmMotionError
+        from ..cli.can.setup import identify_arms
+
+        async def cancel_when_abandoned() -> None:
+            while True:
+                await asyncio.sleep(1.0)
+                idle = time.monotonic() - arm_identification_seen
+                if idle > _ARM_IDENTIFICATION_ABANDONED_SECONDS:
+                    session.cancel()
+                    return
+
+        abandoned = asyncio.create_task(cancel_when_abandoned())
+        try:
+            await _release_can_links()
+            try:
+                await asyncio.to_thread(safety.pause)
+                result = await asyncio.to_thread(identify_arms, session)
+            finally:
+                safety.resume()
+            if result is None:
+                session.set_phase("cancelled" if session.cancelled else "timeout")
+                return
+            # The arms now have their standard names. A saved map of other
+            # interface names would leave Axol looking unplugged.
+            if settings.can_channels() != (CAN_LEFT, CAN_RIGHT):
+                settings.update(
+                    values={
+                        "robot.left_channel": None,
+                        "robot.right_channel": None,
+                    }
+                )
+            refreshed = await asyncio.to_thread(_attached_hub_state)
+            can_discovery.finish(
+                refreshed,
+                status=result.status,
+                message=result.message,
+                validated_identity=result.validation_identity,
+            )
+            session.set_phase("done")
+        except ArmMotionError as exc:
+            session.set_phase("error", str(exc))
+        except Exception:  # noqa: BLE001 - terminal state is surfaced safely
+            _logger.exception("arm identification failed")
+            session.set_phase(
+                "error",
+                "The arms could not be set up. Try again, or run `axol can.setup` "
+                "in a terminal.",
+            )
+        finally:
+            abandoned.cancel()
+            session_launch_reservation.release()
 
     def _uses_managed_name(channels: tuple[str | None, str | None]) -> bool:
         managed = {
@@ -1769,7 +1837,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 attached = await asyncio.to_thread(_attached_hub_state)
                 _observe_can_state(attached, running=_discovery_running())
             if automatic and (
-                can_discovery.status in {"needed", "running", "unidentified", "error"}
+                can_discovery.status in _CAN_DISCOVERY_BLOCKING
                 or (
                     attached is not None
                     and attached.candidate_identities
@@ -1870,12 +1938,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     status_code=409,
                 )
             automatic = req is not None and req.automatic
-            if automatic and can_discovery.status in {
-                "needed",
-                "running",
-                "unidentified",
-                "error",
-            }:
+            if automatic and can_discovery.status in _CAN_DISCOVERY_BLOCKING:
                 return JSONResponse(
                     {
                         "error": "automatic connection is waiting for CAN "
@@ -2047,6 +2110,72 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         # The process-owned task remains strongly referenced and shutdown joins it.
         await asyncio.shield(task)
         return await _can_inventory()
+
+    @app.get("/api/can/identify-arms")
+    async def arm_identification_state() -> dict[str, Any]:
+        """Progress of the arm identification; polling it keeps it alive."""
+        nonlocal arm_identification_seen
+        arm_identification_seen = time.monotonic()
+        if arm_identification is None:
+            return {"phase": "idle"}
+        return arm_identification.payload()
+
+    @app.post("/api/can/identify-arms")
+    async def start_arm_identification(
+        arm: Literal["left", "right"] = "left",
+    ) -> JSONResponse:
+        """Start waiting for the operator to move ``arm``, or switch arms."""
+        nonlocal arm_identification, arm_identification_seen, can_discovery_task
+        from ..cli.can.arm_motion import ArmIdentification
+
+        if os.geteuid() != 0:
+            return JSONResponse(
+                {"error": "Run `axol can.setup` in a terminal to identify the arms."},
+                status_code=403,
+            )
+        arm_identification_seen = time.monotonic()
+        async with can_discovery_launch:
+            if _discovery_running():
+                if (
+                    arm_identification is not None
+                    and arm_identification.phase in {"starting", "waiting"}
+                    and not arm_identification.cancelled
+                ):
+                    arm_identification.choose(arm)
+                    return JSONResponse(arm_identification.payload())
+                return JSONResponse(
+                    {
+                        "error": "The hardware is still being checked. Try again soon.",
+                        "retryable": True,
+                    },
+                    status_code=409,
+                )
+            await session_launch_reservation.acquire()
+            if runner.is_running() or _diagnostic_session_active():
+                session_launch_reservation.release()
+                return JSONResponse(
+                    {
+                        "error": "Stop the running operation or test first.",
+                        "retryable": True,
+                    },
+                    status_code=409,
+                )
+            # The wait for the reservation may have outlasted the poll window.
+            arm_identification_seen = time.monotonic()
+            arm_identification = ArmIdentification(arm)
+            can_discovery_task = asyncio.create_task(
+                _run_arm_identification(arm_identification),
+                name="arm-identification",
+            )
+            return JSONResponse(arm_identification.payload())
+
+    @app.delete("/api/can/identify-arms")
+    async def cancel_arm_identification() -> dict[str, Any]:
+        """Stop waiting. Nothing is saved unless an arm was already found."""
+        if arm_identification is None:
+            return {"phase": "idle"}
+        arm_identification.cancel()
+        return arm_identification.payload()
 
     @app.get("/api/robot/motors/{arm}/{joint}")
     async def robot_motor_details(arm: str, joint: str) -> JSONResponse:
@@ -3836,6 +3965,8 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        if arm_identification is not None:
+            arm_identification.cancel()
         if can_discovery_task is not None and not can_discovery_task.done():
             try:
                 await asyncio.wait_for(

@@ -33,6 +33,11 @@ export function discoveryNotice(
         tone: "attention",
         text: "Some hardware is plugged in but not answering. Turn on its power.",
       }
+    case "identify_arms":
+      return {
+        tone: "attention",
+        text: "Axol can't tell its left arm from its right yet.",
+      }
     case "error":
       return {
         tone: "error",

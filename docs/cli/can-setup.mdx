@@ -29,14 +29,36 @@ Every bus is optional. `can.setup` configures whatever it finds.
 
 | Interface | Device | Adapter |
 |-----------|--------|---------|
-| `can_alm_axol_l` | Left arm | Axol Hub or Almond CAN Hub rev 2, channel 0 |
-| `can_alm_axol_r` | Right arm | Axol Hub or Almond CAN Hub rev 2, channel 1 |
+| `can_alm_axol_l` | Left arm | Axol Hub or Almond CAN Hub rev 2, channel 0, or a single-channel adapter |
+| `can_alm_axol_r` | Right arm | Axol Hub or Almond CAN Hub rev 2, channel 1, or a single-channel adapter |
 | `can_alm_axol_b` | Jelly wheel motors, and the lift when it shares this bus | Single-channel adapter, or the **Jelly** port of an Almond CAN Hub rev 2 |
 | `can_alm_axol_c` | Jelly lift controller on a separate bus | Single-channel adapter, or the **Jelly** port of an Almond CAN Hub rev 2 |
 | `can_mantis_l` | Left Mantis gripper | Mantis Hub, channel 0 |
 | `can_mantis_r` | Right Mantis gripper | Mantis Hub, channel 1 |
 
 The Mantis Hub is the same dual-channel board as the Axol Hub. Axol and Mantis can be set up together in one run, and setting up one never removes the other. The Jetson's built-in CAN controller is left alone.
+
+## Arms on separate adapters
+
+Each arm can have its own single-channel CAN adapter instead of sharing a hub. Both arms have the same motors, so `can.setup` asks you to show which arm is which:
+
+1. Stand next to Axol and run `axol can.setup`.
+2. When it says *Move the LEFT arm by hand*, move the left arm about 15 cm. Leave the right arm still. The motors stay off.
+3. `can.setup` prints which adapter belongs to each arm and saves it.
+
+While it waits, you can type a letter and press Enter:
+
+| Key | What it does |
+|-----|--------------|
+| `r` | Asks you to move the right arm instead |
+| `l` | Asks you to move the left arm |
+| `s` | Skips this step and keeps the saved arms, if there are any |
+
+The arms are saved by adapter serial number, so they stay the same after a reboot or when you use another USB port. Run `axol can.setup` again if you replace an adapter or swap the CAN cables between the arms.
+
+The [control panel](/guides/control-panel#axol-and-mantis) asks the same question in a dialog the first time it finds the arms.
+
+If an Axol Hub that carries the arms is also plugged in, `can.setup` uses the hub.
 
 ## Almond CAN Hub rev 2
 
@@ -84,6 +106,8 @@ Each Mantis gripper motor must be on CAN ID `0x08`. `can.setup` checks the motor
 
 ## If something goes wrong
 
+- **Only one arm is answering.** Check that the other arm has power and that its CAN cable is connected. Then run `axol can.setup` again.
+- **An adapter runs serial (slcan) firmware.** Some CANable adapters ship with it. Axol can't use the adapter until you flash it with candleLight firmware.
 - **Secure Boot blocks the driver.** `can.setup` stops before it changes the driver. Sign and enroll the module, or use a newer kernel whose built-in `gs_usb` driver supports your adapters. See [`can.driver`](/cli/can-driver).
 - **`TX queue stalled` after an emergency stop.** Unplug the Axol Hub and plug it back in before you run anything that moves the arms.
 - **The hub drops off USB on a Raspberry Pi 5** (`disabled by hub (EMI?)` in `dmesg`). `can.setup` already turns on the Pi 5 USB noise filter. If it keeps happening, add a ferrite choke or shielding to the hub's USB cable, or put a small powered USB hub between the Pi and the Axol Hub.

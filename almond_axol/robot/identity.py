@@ -93,7 +93,15 @@ def rules_serial_for(name: str) -> str | None:
 
 
 def configured_hub_serial() -> str | None:
-    """The live or persisted hub serial selected by a previous setup."""
+    """The live or persisted hub serial selected by a previous setup.
+
+    With each arm on its own adapter the rules pin two different serials. The
+    left one is the identity whether or not it is plugged in, so unplugging it
+    can't make the right adapter look like another robot.
+    """
+    left, right = rules_serial_for(CAN_LEFT), rules_serial_for(CAN_RIGHT)
+    if left and right and left != right:
+        return left
     for iface in (CAN_LEFT, CAN_RIGHT):
         serial = serial_of_interface(iface)
         if serial:

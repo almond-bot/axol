@@ -150,6 +150,8 @@ import {
 import { showsDatasetPreview } from "@/lib/dataset-operations"
 import { useStartupView } from "@/lib/operation-progress"
 import { SetupDialog, type ConnState } from "@/components/setup-dialog"
+import { ArmIdentifyDialog } from "@/components/arm-identify-dialog"
+import { useArmIdentificationDialog } from "@/lib/arm-identification"
 import { StopArmsDialog, type StopArmsChoice } from "@/components/stop-arms-dialog"
 import { SettingsSection } from "@/components/settings/settings-section"
 import { MountChooser, MountRequired } from "@/components/settings/mount-required"
@@ -1362,6 +1364,10 @@ export default function ControlPanel() {
   const updateBusyReason = isLive ? "Stop the running operation" : "The Host Computer is busy"
   const settledCanDiscovery = useSettledDiscovery(canDiscovery)
   const canDiscoveryNeedsRetry = discoveryNeedsRecheck(settledCanDiscovery)
+  const armIdentification = useArmIdentificationDialog(
+    settledCanDiscovery,
+    canServerInstanceId ?? ""
+  )
   const canDiscoveryChecking = canDiscoveryRetryBusy || canDiscovery?.status === "running"
 
   // Bring up each detected Jelly device once per (device, interface, server
@@ -2206,7 +2212,13 @@ export default function ControlPanel() {
   }
 
   const badges: NavBadges = {
-    "/control/devices": needsMount || lockout || canDiscoveryNeedsRetry ? "attention" : undefined,
+    "/control/devices":
+      needsMount ||
+      lockout ||
+      canDiscoveryNeedsRetry ||
+      settledCanDiscovery?.status === "identify_arms"
+        ? "attention"
+        : undefined,
     "/control/operations": isLive ? "running" : undefined,
     "/control/settings": settingsDirty ? "attention" : undefined,
   }
@@ -2518,6 +2530,9 @@ export default function ControlPanel() {
     <HardwareNoticeCard
       notice={hardwareNotice}
       onCheckAgain={hardwareCheck}
+      onIdentifyArms={
+        settledCanDiscovery?.status === "identify_arms" ? armIdentification.show : undefined
+      }
       checking={canDiscoveryChecking}
     />
   )
@@ -2900,6 +2915,11 @@ export default function ControlPanel() {
           </>
         )}
       </AppShell>
+
+      <ArmIdentifyDialog
+        open={conn.state === "ok" && armIdentification.open}
+        onClose={armIdentification.close}
+      />
 
       <StopArmsDialog
         open={stopChoiceOpen}

@@ -668,6 +668,8 @@ export type CanDiscoveryStatus =
   | "configured"
   | "partial"
   | "unidentified"
+  /** Each arm is on its own adapter: the operator must show which is which. */
+  | "identify_arms"
   | "error"
 
 /** Server-owned discovery of an attached, not-yet-trusted Axol/Mantis hub. */
@@ -712,6 +714,35 @@ export async function fetchCanInterfaces(): Promise<CanInterfaceInventory> {
 export async function discoverCanHardware(force = false): Promise<CanInterfaceInventory> {
   const path = force ? "/api/can/discover?force=true" : "/api/can/discover"
   return json(await fetch(apiUrl(path), { method: "POST" }))
+}
+
+export type ArmSide = "left" | "right"
+
+/** The host waiting for the operator to move one arm by hand. */
+export interface ArmIdentificationState {
+  phase: "idle" | "starting" | "waiting" | "saving" | "done" | "timeout" | "cancelled" | "error"
+  /** The arm the operator is asked to move. */
+  arm?: ArmSide
+  /** How many arms answer on their own adapters. */
+  armsAnswering?: number
+  bothMoved?: boolean
+  /** Movement seen so far, 0 to 1. */
+  progress?: number
+  message?: string
+}
+
+/** Start waiting for `arm` to be moved, or switch a running wait to it. */
+export async function startArmIdentification(arm: ArmSide): Promise<ArmIdentificationState> {
+  return json(await fetch(apiUrl(`/api/can/identify-arms?arm=${arm}`), { method: "POST" }))
+}
+
+/** Progress. The host stops waiting when nobody asks for it any more. */
+export async function fetchArmIdentification(): Promise<ArmIdentificationState> {
+  return json(await fetch(apiUrl("/api/can/identify-arms")))
+}
+
+export async function cancelArmIdentification(): Promise<ArmIdentificationState> {
+  return json(await fetch(apiUrl("/api/can/identify-arms"), { method: "DELETE" }))
 }
 
 // ---------------------------------------------------------------------------

@@ -140,6 +140,8 @@ On Axol on Jelly with the parcel gripper (**Gripper** in **Axol settings → Rob
 
 The panel finds the CAN adapters plugged into the host and connects the selected device automatically. On a new hub, it first identifies each adapter (Axol arm, Mantis rig, Jelly wheels or Jelly lift) and names it, the same way [`axol can.setup`](/cli/can-setup) does.
 
+**If each arm has its own CAN adapter.** The panel asks you to show which arm is which. Move the left arm by hand, about 15 cm, and leave the right arm still. The motors stay off. To use the other arm, press **Move the right arm instead**. The panel saves the answer and connects Axol. If you press **Not now**, press **Identify arms** on the **Overview** or **Devices** when you are ready. If you later swap the CAN cables between the arms, run [`axol can.setup`](/cli/can-setup#arms-on-separate-adapters) again.
+
 If the automatic connection fails twice, press **Connect** on the card. After you press **Disconnect**, the panel doesn't reconnect that hardware automatically until you press **Connect** or change the selection.
 
 **Switching between Axol and Mantis.** Unplug one and plug in the other. The panel sees that the connected device is gone, identifies the new one and connects it. You don't need to press **Disconnect** first.
