@@ -197,7 +197,7 @@ def test_planning_failure_keeps_worker_alive_for_retry():
     with (
         patch.object(worker_module, "IKWorker", return_value=worker),
         patch.object(worker_module.signal, "signal"),
-        patch.object(worker_module.os, "nice"),
+        patch("almond_axol.utils.affinity.raise_priority"),
         patch("almond_axol.utils.affinity.pin_ik_startup"),
         patch("almond_axol.utils.affinity.pin_ik"),
     ):
@@ -221,7 +221,7 @@ def test_rejected_startup_move_reports_why_without_dying_silently():
     with (
         patch.object(worker_module, "IKWorker", return_value=worker),
         patch.object(worker_module.signal, "signal"),
-        patch.object(worker_module.os, "nice"),
+        patch("almond_axol.utils.affinity.raise_priority"),
         patch("almond_axol.utils.affinity.pin_ik_startup"),
         patch("almond_axol.utils.affinity.pin_ik"),
     ):

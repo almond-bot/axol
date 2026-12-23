@@ -18,6 +18,10 @@ loaded: a change exports anew. Anything unexpected (``flatbuffers`` missing,
 an unreadable export, an export that fails) falls back to the plain jitted
 function, as before.
 
+An export also pins the program itself. jaxls orders a problem's cost groups
+differently from one trace to the next, so tracing the same solve in another
+process can give the compilation cache a program it has not seen.
+
 Set ``ALMOND_IK_EXPORTS=0`` to always trace.
 """
 
@@ -65,10 +69,11 @@ def _ensure_lapack() -> None:
             _lapack_ready = True
 
 
-def _environment_digest() -> str:
+def _environment_digest(sources: tuple[str, ...] = ()) -> str:
     h = hashlib.sha256()
     here = Path(__file__).resolve().parent
-    for name in _SOURCES:
+    # An absolute path in ``sources`` stands on its own.
+    for name in (*_SOURCES, *sources):
         h.update((here / name).read_bytes())
     for pkg in _PACKAGES:
         try:
@@ -106,13 +111,19 @@ class ExportedJit:
     Called like the function itself (``static_argnames`` as for
     :func:`jax.jit`), plus ``_fingerprint=``: a string describing what the
     inputs encode that their shapes do not (the robot model), folded into the
-    export's digest.
+    export's digest. ``sources``: files whose code the export embeds, beyond
+    this package's own (``_SOURCES``).
     """
 
     def __init__(
-        self, fn: Callable[..., Any], name: str, static_argnames: tuple[str, ...] = ()
+        self,
+        fn: Callable[..., Any],
+        name: str,
+        static_argnames: tuple[str, ...] = (),
+        sources: tuple[str, ...] = (),
     ) -> None:
         self._fn = fn
+        self._sources = sources
         self._name = name
         self._static = static_argnames
         self._signature = inspect.signature(inspect.unwrap(fn))
@@ -155,7 +166,7 @@ class ExportedJit:
         from jax import export
 
         if self._env is None:
-            self._env = _environment_digest()
+            self._env = _environment_digest(self._sources)
         digest = hashlib.sha256(
             repr(
                 (
@@ -184,7 +195,12 @@ class ExportedJit:
             )
             EXPORT_DIR.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_bytes(exported.serialize())
+            with tmp.open("wb") as f:
+                f.write(exported.serialize())
+                # On disk before the rename: a power cut must not leave the
+                # final name on an empty file.
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, path)
             _logger.info("Exported %s (%s)", self._name, path.name)
             return jax.jit(exported.call)

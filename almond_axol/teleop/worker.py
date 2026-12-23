@@ -3867,11 +3867,6 @@ def run_ik_worker(
 
     configure_ik_process(getattr(kinematics_config, "backend", "jax"))
 
-    try:
-        os.nice(-10)
-    except (AttributeError, OSError):
-        pass
-
     # IK affinity is applied in two phases. The one-time startup that follows —
     # JAX/XLA compile, the rest-pose settle, and the collision-aware startup
     # trajectory — is heavy and must finish inside the caller's 60s connect
@@ -3880,7 +3875,8 @@ def run_ik_worker(
     # dedicated IK core instead roughly triples its wall time and blows that
     # handshake. Only the steady-state solve loop is narrowed to the dedicated IK
     # core (below, right after the ready handshake) so recording load can't preempt
-    # it mid-solve.
+    # it mid-solve. The priority boost waits for the same moment: it is for the
+    # solves, and on small hosts the startup borrows cores other work may need.
     from ..utils import affinity
 
     affinity.pin_ik_startup()
@@ -3918,6 +3914,7 @@ def run_ik_worker(
     # to the dedicated IK core so per-frame solves aren't preempted by recording
     # load (on <8-core hosts this collapses onto the realtime cores).
     affinity.pin_ik()
+    affinity.raise_priority()
 
     frames = 0
     while True:

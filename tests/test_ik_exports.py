@@ -18,7 +18,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from almond_axol.kinematics import aot
+from almond_axol.kinematics import KinematicsConfig, KinematicsSolver, aot
+from almond_axol.teleop import trajectory
 
 
 @functools.partial(jax.jit, static_argnames=("iterations",))
@@ -77,6 +78,43 @@ class ExportedJitTest(unittest.TestCase):
             f = aot.ExportedJit(_toy, "toy", static_argnames=("iterations",))
             f(self.a, self.b, 0.5, iterations=2)
         self.assertEqual(self._exports(), [])
+
+    def test_a_change_in_an_extra_source_exports_again(self) -> None:
+        source = Path(self._dir.name) / "planner.py"
+        for text in ("a = 1", "a = 2"):
+            source.write_text(text)
+            f = aot.ExportedJit(
+                _toy, "toy", static_argnames=("iterations",), sources=(str(source),)
+            )
+            f(self.a, self.b, 0.5, iterations=2)
+        self.assertEqual(len(self._exports()), 2)
+
+    def test_an_empty_export_is_written_again(self) -> None:
+        for _ in range(2):
+            f = aot.ExportedJit(_toy, "toy", static_argnames=("iterations",))
+            f(self.a, self.b, 0.5, iterations=2)
+            (path,) = Path(self._dir.name).iterdir()
+            self.assertGreater(path.stat().st_size, 0)
+            path.write_bytes(b"")
+
+    def test_path_planner_step_is_exported_with_the_same_answer(self) -> None:
+        solver = KinematicsSolver(KinematicsConfig())
+        starts, widths = (jnp.asarray(x) for x in solver.collision_params(0.025))
+        n = solver.num_joints
+        rng = np.random.default_rng(1)
+        q = jnp.asarray(rng.uniform(-0.3, 0.3, n), jnp.float32)
+        args = (solver.robot, solver.robot_coll, q, q * 0.9, 50.0, 100.0)
+        args += (starts, widths, 100.0, 10)
+        kwargs = {"use_self_collision": True, "link_shift": solver.link_shift}
+        want = trajectory.solve_path_step(*args, **kwargs)
+        got = trajectory._SOLVE_PATH_STEP(
+            *args, **kwargs, _fingerprint=solver.export_fingerprint
+        )
+        # Same program; its cost groups may be summed in another order.
+        np.testing.assert_allclose(got, want, atol=2e-6)
+        # The solver exported its own programs while it was built.
+        steps = [n for n in self._exports() if n.startswith("solve_path_step-")]
+        self.assertEqual(len(steps), 1)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+from almond_axol.kinematics import jax_cache
 from almond_axol.serve.settings import SettingsStore
 from almond_axol.teleop import warm
 
@@ -23,9 +24,13 @@ class WarmIkTest(unittest.TestCase):
     def setUp(self) -> None:
         self._dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._dir.cleanup)
+        self.cache = Path(self._dir.name) / "jax-cache"
+        patcher = patch.object(jax_cache, "cache_dir", return_value=self.cache)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.store = SettingsStore(Path(self._dir.name) / "settings.json", strict=True)
 
-    def _warm(self, jelly_attached: bool) -> MagicMock:
+    def _warm(self, jelly_attached: bool, **kwargs: bool) -> MagicMock:
         worker = MagicMock()
         worker.get_rest_q.return_value = np.zeros(14, np.float32)
         with (
@@ -33,8 +38,10 @@ class WarmIkTest(unittest.TestCase):
             patch("almond_axol.robot.jelly._iface_exists", return_value=jelly_attached),
             patch.dict(os.environ, {"XLA_FLAGS": ""}),
         ):
-            warm.warm_ik(self.store)
+            self.result = warm.warm_ik(self.store, **kwargs)
             self.flags = os.environ["XLA_FLAGS"]
+        if not cls.called:
+            return cls
         # The worker's startup: rest pose, then the zero -> rest trajectory.
         worker.compute_path_trajectory.assert_called_once()
         self.assertEqual(
@@ -58,6 +65,39 @@ class WarmIkTest(unittest.TestCase):
         # Saved under the earlier name, read as parcel_v1.
         self.assertEqual(kinematics.gripper, "parcel_v1")
         self.assertEqual(config.gripper, "parcel_v1")
+
+    def test_background_run_skips_a_setup_already_compiled(self) -> None:
+        self.store.update(values={"kinematics.mount": "owl"})
+        self.assertTrue(self._warm(False, skip_if_warm=True).called)
+        self.assertFalse(self._warm(False, skip_if_warm=True).called)
+        self.assertIn("already compiled", self.result)
+        # Another robot model or gripper is another program.
+        self.assertTrue(self._warm(True, skip_if_warm=True).called)
+        self.store.update(values={"axol.gripper": "parcel_v2"})
+        self.assertTrue(self._warm(True, skip_if_warm=True).called)
+        # Going back costs nothing, and by hand it always runs.
+        self.assertFalse(self._warm(False, skip_if_warm=True).called)
+        self.assertTrue(self._warm(False).called)
+
+    def test_a_damaged_cache_is_compiled_again(self) -> None:
+        self._warm(False)
+        entry = self.cache / "jit_call-1-cache"
+        entry.write_bytes(b"")
+        os.utime(entry, (1, 1))
+        self.assertTrue(self._warm(False, skip_if_warm=True).called)
+        self.assertFalse(entry.exists())
+
+    def test_background_run_is_low_priority_and_off_the_can_cores(self) -> None:
+        with (
+            patch.object(warm.os, "nice") as nice,
+            patch("almond_axol.utils.affinity.pin_off_can") as pin,
+            patch.object(warm, "warm_ik", return_value="ok") as run,
+            patch("builtins.print"),
+        ):
+            warm.run_background()
+        nice.assert_called_once_with(19)
+        pin.assert_called_once_with()
+        run.assert_called_once_with(skip_if_warm=True)
 
 
 if __name__ == "__main__":
