@@ -150,8 +150,8 @@ import {
 import { showsDatasetPreview } from "@/lib/dataset-operations"
 import { useStartupView } from "@/lib/operation-progress"
 import { SetupDialog, type ConnState } from "@/components/setup-dialog"
-import { ArmIdentifyDialog } from "@/components/arm-identify-dialog"
-import { useArmIdentificationDialog } from "@/lib/arm-identification"
+import { ArmIdentifyDialog, IdentifyArmsRow } from "@/components/arm-identify-dialog"
+import { offersArmIdentification, useArmIdentificationDialog } from "@/lib/arm-identification"
 import { StopArmsDialog, type StopArmsChoice } from "@/components/stop-arms-dialog"
 import { SettingsSection } from "@/components/settings/settings-section"
 import { MountChooser, MountRequired } from "@/components/settings/mount-required"
@@ -313,6 +313,8 @@ export default function ControlPanel() {
   const autoJellyAttemptsRef = useRef(new Set<string>())
   const manualJellyOverrideRef = useRef(new Set<JellyDevice>())
   const [canDiscovery, setCanDiscovery] = useState<CanDiscoveryState | null>(null)
+  // Each arm is on its own CAN adapter. Never true with an Axol Hub.
+  const [canIdentifyArms, setCanIdentifyArms] = useState(false)
   const [canServerInstanceId, setCanServerInstanceId] = useState<string | null>(null)
   const canServerInstanceIdRef = useRef<string | null>(null)
   const previousCanServerInstanceIdRef = useRef<string | null>(null)
@@ -333,6 +335,7 @@ export default function ControlPanel() {
     canServerInstanceIdRef.current = instanceId
     setCanServerInstanceId(instanceId)
     setCanDiscovery(inventory.discovery ?? null)
+    setCanIdentifyArms(inventory.canIdentifyArms === true)
     setCanDevices(inventory.devices ?? null)
     if (inventory.profiles) {
       setCanProfiles(inventory.profiles)
@@ -2670,6 +2673,10 @@ export default function ControlPanel() {
               selectSaving={hardwareProfileSaving}
               onOpenSettings={openSettingsScope}
             />
+
+            {connected && offersArmIdentification(canIdentifyArms, settledCanDiscovery) && (
+              <IdentifyArmsRow onIdentify={armIdentification.show} />
+            )}
 
             {mountCard}
 

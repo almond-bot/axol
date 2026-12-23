@@ -112,7 +112,12 @@ class ArmIdentification:
     and may switch the arm being moved or cancel at any time.
     """
 
-    def __init__(self, arm: ArmSide = "left") -> None:
+    def __init__(self, arm: ArmSide = "left", *, confirm_lone: bool = False) -> None:
+        """``confirm_lone``: with only one arm answering, ignore movement until
+        :meth:`choose` confirms its side. The arm that is missing may be the
+        one the operator was asked to move."""
+        self._confirm_lone = confirm_lone
+        self._side_needed = False
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
         self._restart = False
@@ -140,12 +145,25 @@ class ArmIdentification:
     def cancel(self) -> None:
         self._cancelled.set()
 
-    def choose(self, arm: ArmSide) -> None:
-        """Switch which arm the operator moves; ignored once one was found."""
+    @property
+    def side_needed(self) -> bool:
+        """True while a lone arm's side has not been confirmed."""
         with self._lock:
-            if arm != self._arm and self._phase in ("starting", "waiting"):
+            return self._side_needed
+
+    def choose(self, arm: ArmSide, *, confirm: bool = False) -> None:
+        """Switch which arm the operator moves; ignored once one was found.
+
+        ``confirm``: the operator said that the one arm answering is ``arm``.
+        """
+        with self._lock:
+            if self._phase not in ("starting", "waiting"):
+                return
+            if arm != self._arm or (confirm and self._side_needed):
                 self._arm = arm
                 self._restart = True
+            if confirm:
+                self._confirm_lone = self._side_needed = False
 
     def set_phase(
         self, phase: ArmIdentificationPhase, message: str | None = None
@@ -158,6 +176,7 @@ class ArmIdentification:
         with self._lock:
             self._phase = "waiting"
             self._arms_answering = arms_answering
+            self._side_needed = self._confirm_lone and arms_answering == 1
 
     def settle(self) -> ArmSide:
         """Fix the side the moved arm gets, so a late switch can't flip it."""
@@ -184,6 +203,7 @@ class ArmIdentification:
                 "phase": self._phase,
                 "arm": self._arm,
                 "armsAnswering": self._arms_answering,
+                "sideNeeded": self._side_needed,
                 "bothMoved": self._both_moved,
                 "progress": round(self._progress, 2),
             }
@@ -267,6 +287,9 @@ async def watch_for_motion(
                     "An arm stopped answering. Check its power, then try again."
                 )
             moved = detector.update(dict(zip(readers, samples, strict=True)))
+            if session.side_needed:
+                detector.reset()
+                moved = None
             session.report(detector)
             if on_tick is not None:
                 on_tick(detector)

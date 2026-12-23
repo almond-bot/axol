@@ -793,6 +793,7 @@ _CAN_DISCOVERY_FORCE_RETRY_SECONDS = 2.0
 # wedged host. Shutdown joins it so the rename is not cut in half, but the
 # join is bounded: systemd kills the service outright if the stop overruns.
 _CAN_DISCOVERY_SHUTDOWN_TIMEOUT_SECONDS = 30.0
+_ADAPTER_ID_LENGTH = 4
 
 
 @dataclass
@@ -806,6 +807,8 @@ class _CanDiscoveryCache:
     validation_identity: tuple[tuple[str, ...], ...] | None = None
     validated_identity: tuple[tuple[str, ...], ...] | None = None
     last_forced_retry_at: float | None = None
+    # Leftover adapters nothing answers on, for a "partial" result only.
+    silent_adapters: tuple[str, ...] = ()
 
     def observe(self, state: Any, *, running: bool = False) -> None:
         candidates = tuple(state.candidate_identities)
@@ -836,6 +839,7 @@ class _CanDiscoveryCache:
         status: str,
         message: str | None,
         validated_identity: tuple[tuple[str, ...], ...] | None = None,
+        silent_adapters: tuple[str, ...] = (),
     ) -> None:
         if status not in _CAN_DISCOVERY_STATUSES - {"needed", "running"}:
             raise ValueError(f"invalid terminal CAN discovery status: {status}")
@@ -855,6 +859,13 @@ class _CanDiscoveryCache:
             return
         self.status = status
         self.message = message
+        self.silent_adapters = silent_adapters
+
+    def require_check(self) -> None:
+        """Forget the last result: the wiring no longer matches it."""
+        self.validated_identity = None
+        self.status = "needed"
+        self.message = None
 
     def payload(self) -> dict[str, Any]:
         candidates = self.candidate_identities or ()
@@ -865,7 +876,18 @@ class _CanDiscoveryCache:
         }
         if self.message:
             result["message"] = self.message
+        if self.status == "partial" and self.silent_adapters:
+            # The end of the serial is enough to find the adapter.
+            result["silentAdapters"] = [
+                serial[-_ADAPTER_ID_LENGTH:] for serial in self.silent_adapters
+            ]
         return result
+
+
+def _misplaced_interfaces(owned: set[str]) -> list[str]:
+    from ..cli.can.wiring import misplaced_interfaces
+
+    return misplaced_interfaces(owned)
 
 
 def _can_profile_presence(
@@ -1033,7 +1055,12 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     # the whole server life, tasks included: the panel's software E-stop must
     # work most of all while something is running.
     safety = SafetyLink()
-    runner = OperationRunner(robot, settings=settings, jelly_link=jelly)
+    runner = OperationRunner(
+        robot,
+        settings=settings,
+        jelly_link=jelly,
+        misplaced_interfaces=_misplaced_interfaces,
+    )
     # Jelly's LiTime packs over Bluetooth. On a Jelly with nothing paired it
     # finds and pairs them by itself once the robot is idle; elsewhere it sends
     # nothing over the air until packs are paired. The find-packs test loads
@@ -1076,6 +1103,8 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     can_discovery = _CanDiscoveryCache()
     can_discovery_launch = asyncio.Lock()
     can_discovery_task: asyncio.Task[None] | None = None
+    # Keeps discovery launches nobody awaits from being garbage collected.
+    background_launches: set[asyncio.Task[Any]] = set()
     # The identification the panel's dialog follows: which arm the operator is
     # asked to move, and what came of it. Kept after it ends so every tab can
     # read the outcome.
@@ -1132,15 +1161,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     def _observe_can_state(attached: Any, *, running: bool = False) -> None:
         # Development serves commonly run unprivileged after the operator has
-        # completed interactive can.setup. A strict, non-conflicting profile
-        # with no unresolved hardware is safe to use, but this process cannot
+        # completed interactive can.setup. Saved, non-conflicting hardware
+        # with nothing unresolved is safe to use, but this process cannot
         # run the root-only validation pass. Production root serves still
         # validate every newly attached configured hub once per epoch.
-        if (
-            os.geteuid() != 0
-            and attached.configured_profiles
-            and not attached.candidate_identities
-        ):
+        if os.geteuid() != 0 and not attached.candidate_identities:
             can_discovery.validated_identity = tuple(attached.validation_identity)
         can_discovery.observe(attached, running=running)
 
@@ -1196,7 +1221,65 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             # pinned interfaces (can_alm_axol_b / can_alm_axol_c).
             "devices": devices,
             "discovery": can_discovery.payload(),
+            # The operator can show which arm is which. Never with a hub, whose
+            # channels already say so.
+            "canIdentifyArms": os.geteuid() == 0
+            and (attached.separate_arms or can_discovery.status == "identify_arms"),
         }
+
+    async def _cables_moved(owned: set[str]) -> bool:
+        """True when a bus outside ``owned`` carries the wrong device."""
+        try:
+            return bool(await asyncio.to_thread(_misplaced_interfaces, owned))
+        except Exception:  # noqa: BLE001 - only a positive finding may block
+            _logger.exception("CAN wiring check failed")
+            return False
+
+    def _linked_interfaces() -> set[str]:
+        """CAN interfaces an idle link may hold open; never probed."""
+        owned: set[str] = set()
+        if robot.status().get("state") != "disconnected":
+            owned.update(channel for channel in robot.channels() if channel)
+        for entry in jelly.status().values():
+            if entry.get("state") not in {"disconnected", STATE_ERROR}:
+                owned.add(entry["channel"])
+        return owned
+
+    def _refuse_moved_cables() -> JSONResponse:
+        """Refuse a connect or a run, and have the adapters identified again.
+
+        The check itself starts once the caller lets go of the reservation.
+        """
+        from ..cli.can.wiring import CABLES_MOVED, CABLES_MOVED_RUN_SETUP
+
+        if os.geteuid() != 0:
+            return JSONResponse({"error": CABLES_MOVED_RUN_SETUP}, status_code=409)
+        can_discovery.require_check()
+        launch = asyncio.create_task(
+            _launch_or_join_can_discovery(), name="moved-can-cable-discovery"
+        )
+        background_launches.add(launch)
+        launch.add_done_callback(background_launches.discard)
+        return JSONResponse({"error": CABLES_MOVED}, status_code=409)
+
+    async def _cables_moved_under_links() -> bool:
+        """Check the wiring behind connected links whose motors went missing.
+
+        The links hand their buses over for the check and take them back.
+        """
+        attached = await asyncio.to_thread(_attached_hub_state)
+        if not attached.separate_arms:
+            return False
+        try:
+            await asyncio.to_thread(robot.release)
+            await asyncio.to_thread(jelly.release)
+            return await _cables_moved(set())
+        except Exception:  # noqa: BLE001 - the motor fault is still reported
+            _logger.exception("could not check the CAN wiring")
+            return False
+        finally:
+            await asyncio.to_thread(robot.reacquire)
+            await asyncio.to_thread(jelly.reacquire)
 
     async def _release_can_links() -> None:
         """Prove that no idle link holds a CAN interface open."""
@@ -1236,6 +1319,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 status=result.status,
                 message=result.message,
                 validated_identity=result.validation_identity,
+                silent_adapters=result.silent_adapters,
             )
         except Exception:  # noqa: BLE001 - terminal state is surfaced safely
             _logger.exception("automatic CAN hardware discovery failed")
@@ -1368,6 +1452,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 status=result.status,
                 message=result.message,
                 validated_identity=result.validation_identity,
+                silent_adapters=result.silent_adapters,
             )
             session.set_phase("done")
         except ArmMotionError as exc:
@@ -1475,6 +1560,12 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             )
         if not faults:
             return None
+        if (
+            robot.profile() == "axol"
+            and any(fault["problem"] == "unreachable" for fault in faults)
+            and await _cables_moved_under_links()
+        ):
+            return _refuse_moved_cables()
         detail = ", ".join(
             f"{f['arm']} {f['joint'].lower()} ({f['problem']})" for f in faults
         )
@@ -1886,6 +1977,14 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 # A different selected profile or a changed saved map is new
                 # automatic intent and releases the old, narrowly scoped pause.
                 manually_disconnected_target = None
+            if attached is not None and profile == "axol":
+                if attached.separate_arms and robot.status().get("state") == (
+                    STATE_ERROR
+                ):
+                    # A failed connect may still hold its buses.
+                    await asyncio.to_thread(robot.disconnect)
+                if await _cables_moved(_linked_interfaces()):
+                    return _refuse_moved_cables()
             result = await _connect_robot(req, target)
             if not automatic and not isinstance(result, JSONResponse):
                 # An actionable manual Connect supersedes a prior Disconnect.
@@ -1955,6 +2054,8 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     },
                     status_code=409,
                 )
+            if await _cables_moved(_linked_interfaces()):
+                return _refuse_moved_cables()
             result = await asyncio.to_thread(jelly.connect, device)
             if not automatic:
                 manually_disconnected_jelly.pop(device, None)
@@ -2123,8 +2224,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     @app.post("/api/can/identify-arms")
     async def start_arm_identification(
         arm: Literal["left", "right"] = "left",
+        confirm: bool = False,
     ) -> JSONResponse:
-        """Start waiting for the operator to move ``arm``, or switch arms."""
+        """Start waiting for the operator to move ``arm``, or switch arms.
+
+        ``confirm``: with only one arm answering, the operator says it is
+        ``arm``. Without it that arm's movement is not taken as an answer.
+        """
         nonlocal arm_identification, arm_identification_seen, can_discovery_task
         from ..cli.can.arm_motion import ArmIdentification
 
@@ -2141,7 +2247,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     and arm_identification.phase in {"starting", "waiting"}
                     and not arm_identification.cancelled
                 ):
-                    arm_identification.choose(arm)
+                    arm_identification.choose(arm, confirm=confirm)
                     return JSONResponse(arm_identification.payload())
                 return JSONResponse(
                     {
@@ -2156,13 +2262,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 return JSONResponse(
                     {
                         "error": "Stop the running operation or test first.",
-                        "retryable": True,
+                        "retryable": False,
                     },
                     status_code=409,
                 )
             # The wait for the reservation may have outlasted the poll window.
             arm_identification_seen = time.monotonic()
-            arm_identification = ArmIdentification(arm)
+            arm_identification = ArmIdentification(arm, confirm_lone=not confirm)
             can_discovery_task = asyncio.create_task(
                 _run_arm_identification(arm_identification),
                 name="arm-identification",
@@ -2447,6 +2553,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                         },
                         status_code=409,
                     )
+                # The setup commands are what puts a moved cable right.
+                if command.category != "Setup" and await _cables_moved(set()):
+                    await asyncio.to_thread(robot.reacquire)
+                    await asyncio.to_thread(jelly.reacquire)
+                    return _refuse_moved_cables()
             try:
                 session = await manager.start(
                     command_id, launch_args, stdin_pipe=stdin_pipe
@@ -3788,6 +3899,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 )
             except RuntimeError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=409)
+            if session.status == "error":
+                from ..cli.can.wiring import CABLES_MOVED
+
+                if session.error == CABLES_MOVED:
+                    return _refuse_moved_cables()
             # OperationRunner records synchronous config failures in the
             # session, but a RobotLink release failure is also a bus-ownership
             # lockout. Surface that one as an actionable HTTP failure while

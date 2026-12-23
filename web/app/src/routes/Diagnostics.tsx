@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ArmIdentifyDialog } from "@/components/arm-identify-dialog"
-import { useArmIdentificationDialog } from "@/lib/arm-identification"
+import { ArmIdentifyDialog, IdentifyArmsRow } from "@/components/arm-identify-dialog"
+import { offersArmIdentification, useArmIdentificationDialog } from "@/lib/arm-identification"
 import { discoveryNeedsRecheck, discoveryNotice, useSettledDiscovery } from "@/lib/hardware-status"
 import { Navigate, useLocation, useNavigate } from "react-router-dom"
 import {
@@ -229,6 +229,8 @@ export default function Diagnostics() {
   )
   const [canProfiles, setCanProfiles] = useState<CanProfileInventory | null>(null)
   const [canDiscovery, setCanDiscovery] = useState<CanDiscoveryState | null>(null)
+  // Each arm is on its own CAN adapter. Never true with an Axol Hub.
+  const [canIdentifyArms, setCanIdentifyArms] = useState(false)
   const [canServerInstanceId, setCanServerInstanceId] = useState<string | null>(null)
   const canServerInstanceIdRef = useRef<string | null>(null)
   const previousCanServerInstanceIdRef = useRef<string | null>(null)
@@ -261,6 +263,7 @@ export default function Diagnostics() {
     canServerInstanceIdRef.current = instanceId
     setCanServerInstanceId(instanceId)
     setCanDiscovery(inventory.discovery ?? null)
+    setCanIdentifyArms(inventory.canIdentifyArms === true)
     setCanDevices(inventory.devices ?? null)
     if (inventory.profiles) {
       setCanProfiles(inventory.profiles)
@@ -1406,6 +1409,9 @@ export default function Diagnostics() {
                 batteryPacks={batteryPacks}
                 onBatteryPacks={setBatteryPacks}
               />
+              {serverOk && offersArmIdentification(canIdentifyArms, settledCanDiscovery) && (
+                <IdentifyArmsRow onIdentify={armIdentification.show} />
+              )}
             </PageSection>
 
             {/* Motor status */}

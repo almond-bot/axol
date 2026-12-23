@@ -54,9 +54,33 @@ While it waits, you can type a letter and press Enter:
 | `l` | Asks you to move the left arm |
 | `s` | Skips this step and keeps the saved arms, if there are any |
 
-The arms are saved by adapter serial number, so they stay the same after a reboot or when you use another USB port. Run `axol can.setup` again if you replace an adapter or swap the CAN cables between the arms.
+If you press Ctrl-C while it waits, `can.setup` stops and doesn't save the arms.
+
+The arms are saved by adapter serial number, so they stay the same after a reboot or when you use another USB port.
 
 The [control panel](/guides/control-panel#axol-and-mantis) asks the same question in a dialog the first time it finds the arms.
+
+### When only one arm answers
+
+`can.setup` says that the other arm or its CAN adapter is missing. Check the following, then run `axol can.setup` again:
+
+- Both arms' CAN adapters are plugged into the computer.
+- Both arms' CAN cables are connected at each end.
+- Both arms have power and the E-stop is released.
+
+To set up only the connected arm, type `l` if it is the left arm or `r` if it is the right arm, and press Enter. Then move that arm.
+
+### After you move a cable or change the robot
+
+Turn off the robot's power before you unplug or move a CAN cable. Identify the arms again after any of these changes:
+
+- You moved a CAN cable to a different adapter.
+- You replaced an adapter.
+- You moved the computer and its adapters to another robot.
+
+Run `axol can.setup`, or press **Identify arms** on the **Devices** page of the control panel.
+
+The control panel checks separate adapters when they are plugged in, when a device connects and when an operation starts. If an arm answers on Jelly's adapter, or Jelly answers on an arm's adapter, it doesn't connect or start. It asks you to identify the arms again. It can't detect that the left and right arm cables were swapped with each other, so always identify the arms again after a swap.
 
 If an Axol Hub that carries the arms is also plugged in, `can.setup` uses the hub.
 
@@ -106,7 +130,7 @@ Each Mantis gripper motor must be on CAN ID `0x08`. `can.setup` checks the motor
 
 ## If something goes wrong
 
-- **Only one arm is answering.** Check that the other arm has power and that its CAN cable is connected. Then run `axol can.setup` again.
+- **Only one arm is answering.** See [When only one arm answers](#when-only-one-arm-answers).
 - **An adapter runs serial (slcan) firmware.** Some CANable adapters ship with it. Axol can't use the adapter until you flash it with candleLight firmware.
 - **Secure Boot blocks the driver.** `can.setup` stops before it changes the driver. Sign and enroll the module, or use a newer kernel whose built-in `gs_usb` driver supports your adapters. See [`can.driver`](/cli/can-driver).
 - **`TX queue stalled` after an emergency stop.** Unplug the Axol Hub and plug it back in before you run anything that moves the arms.

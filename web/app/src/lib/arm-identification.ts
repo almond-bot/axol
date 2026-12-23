@@ -6,6 +6,17 @@ import type { CanDiscoveryState } from "@/lib/supervisor"
 const dismissed = new Set<string>()
 
 /**
+ * Whether a page offers "Identify arms" outside the notice, which has the
+ * same button while the arms are unknown.
+ */
+export function offersArmIdentification(
+  canIdentifyArms: boolean,
+  discovery: CanDiscoveryState | null
+): boolean {
+  return canIdentifyArms && discovery !== null && discovery.status !== "identify_arms"
+}
+
+/**
  * Whether the "which arm is which" dialog is open. It opens on its own when
  * the host reports arms it can't tell apart. Closing it keeps it closed until
  * the hardware changes; the notice's button opens it again.

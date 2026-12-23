@@ -118,7 +118,7 @@ class WatchForMotionTest(unittest.TestCase):
         _FakeBus.opened, _FakeBus.closed = [], []
         self.session = ArmIdentification()
 
-    def watch(self, script=None, **kwargs):  # noqa: ANN001, ANN003, ANN202
+    def watch(self, script=None, interfaces=None, **kwargs):  # noqa: ANN001, ANN003, ANN202
         ticks = 0
 
         def on_tick(_detector: ArmMotionDetector) -> None:
@@ -135,7 +135,7 @@ class WatchForMotionTest(unittest.TestCase):
         ):
             return asyncio.run(
                 arm_motion.watch_for_motion(
-                    {"LEFT": "can0", "RIGHT": "can1"},
+                    interfaces or {"LEFT": "can0", "RIGHT": "can1"},
                     self.session,
                     on_tick=on_tick,
                     **kwargs,
@@ -166,6 +166,31 @@ class WatchForMotionTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ArmMotionError, "stopped answering"):
             self.watch(script, timeout=2)
+
+    def test_a_lone_arm_decides_nothing_until_its_side_is_confirmed(self) -> None:
+        self.session = ArmIdentification(confirm_lone=True)
+        asked: list[bool] = []
+
+        def script(tick: int) -> None:
+            if tick == 2:
+                asked.append(self.session.payload()["sideNeeded"])
+                _FakeBus.poses["can0"] = 1.0
+            if tick == 20:
+                self.session.choose("right", confirm=True)
+            if tick == 25:
+                _FakeBus.poses["can0"] = 0.0
+
+        ticks: list[int] = []
+        moved = self.watch(
+            lambda tick: (ticks.append(tick), script(tick)),
+            timeout=2,
+            interfaces={"LEFT": "can0"},
+        )
+        self.assertEqual((moved, asked), ("LEFT", [True]))
+        self.assertGreater(ticks[-1], 20)
+        self.assertEqual(self.session.settle(), "right")
+        # tearDown expects both buses of the other tests.
+        _FakeBus.closed.append("can1")
 
     def test_switching_arms_forgets_earlier_movement(self) -> None:
         def script(tick: int) -> None:
@@ -415,7 +440,11 @@ class IdentifyArmsTest(unittest.TestCase):
 
 class TerminalTest(unittest.TestCase):
     def ask(
-        self, typed: str | None, moved: str | None, saved: ArmAdapters
+        self,
+        typed: str | None,
+        moved: str | None,
+        saved: ArmAdapters,
+        found: tuple[str, ...] = ("A", "B"),
     ) -> tuple[ArmAdapters, str]:
         """``typed`` is one line the operator enters, None for no terminal."""
 
@@ -433,7 +462,7 @@ class TerminalTest(unittest.TestCase):
             contextlib.redirect_stdout(output),
         ):
             arms = setup._identify_arms_in_terminal(
-                ["A", "B"], saved, interactive=typed is not None
+                list(found), saved, interactive=typed is not None
             )
         return arms, output.getvalue()
 
@@ -449,6 +478,24 @@ class TerminalTest(unittest.TestCase):
         self.assertEqual(arms, ArmAdapters("A", "B"))
         self.assertIn("Move the RIGHT arm", output)
         self.assertIsNone(self.timeout)
+
+    def test_one_arm_says_first_what_is_missing(self) -> None:
+        arms, output = self.ask("r\n", "A", ArmAdapters(), found=("A",))
+        self.assertEqual(arms, ArmAdapters(None, "A"))
+        missing = output.index("The other arm or its CAN adapter is missing")
+        self.assertLess(missing, output.index("Move the RIGHT arm"))
+        for check in ("plugged into", "CAN cables", "power", "E-stop"):
+            self.assertIn(check, output)
+        # The missing arm may be the left one.
+        self.assertNotIn("LEFT", output)
+
+    def test_one_arm_without_a_terminal_does_not_wait(self) -> None:
+        self.timeout = "not called"
+        saved = ArmAdapters("A", "B")
+        arms, output = self.ask(None, "A", saved, found=("A",))
+        self.assertEqual((arms, self.timeout), (saved, "not called"))
+        self.assertIn("is missing", output)
+        self.assertNotIn("Move the", output)
 
     def test_skipping_keeps_what_was_saved(self) -> None:
         saved = ArmAdapters("A", "B")
