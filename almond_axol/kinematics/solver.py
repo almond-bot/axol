@@ -917,7 +917,7 @@ class KinematicsSolver:
         self.robot = shared_robot(self.robot_model, gripper=self.gripper)
         # What the exported programs were traced for (see .aot): the model
         # IK loads, beyond what its arrays' shapes say.
-        self._export_fingerprint = hashlib.sha256(
+        self.export_fingerprint = hashlib.sha256(
             ik_urdf_xml(urdf_path(self.robot_model, gripper=self.gripper)).encode()
         ).hexdigest()
         # Base collision detection is opt-in (config.self_collision): when
@@ -1578,7 +1578,7 @@ class KinematicsSolver:
             cfg.lambda_factor,
             self.robot_coll is not None,
             self._link_shift,
-            _fingerprint=self._export_fingerprint,
+            _fingerprint=self.export_fingerprint,
         )
         q_result_np = np.asarray(q_result, dtype=np.float32)
 
@@ -1625,7 +1625,7 @@ class KinematicsSolver:
             self._base_clearance_floor,
             jnp.asarray(delta_budget, dtype=jnp.float32),
             self._link_shift,
-            _fingerprint=self._export_fingerprint,
+            _fingerprint=self.export_fingerprint,
         )
         guard_active = bool(guard_active_jax)
         if guard_active and not self._base_collision_guard_active:

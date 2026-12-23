@@ -64,6 +64,7 @@ from .commands import (
     operation_ids,
     safety_flags,
 )
+from .ik_warm import IkWarmer
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
@@ -1039,6 +1040,16 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         busy=lambda: runner.is_running() or _diagnostic_session_active(),
         jelly_present=lambda: any(
             device_presence(device)["present"] for device in JELLY_DEVICES
+        ),
+    )
+    # Compiles the IK while the robot is idle, after a change to what it is
+    # compiled for. Started with the server, like the battery link.
+    ik_warmer = IkWarmer(
+        setup=lambda: ik_setup(),
+        busy=lambda: (
+            session_launch_reservation.locked()
+            or runner.is_running()
+            or _diagnostic_session_active()
         ),
     )
     runs = DiagnosticsRunStore(hub)
@@ -2714,6 +2725,23 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             _logger.exception("could not resolve the Axol version; showing classic")
             return "classic"
 
+    def ik_setup() -> tuple[Any, ...] | None:
+        """What the compiled IK depends on; None without an Axol attached."""
+        if not any(
+            channel and (Path("/sys/class/net") / channel).exists()
+            for channel in settings.can_channels()
+        ):
+            return None
+        values = settings.snapshot()["values"]
+        return (
+            robot_model(),
+            *sorted(
+                (key, repr(value))
+                for key, value in values.items()
+                if "kinematics." in key or key.endswith("gripper")
+            ),
+        )
+
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
         """Stored shared settings + the schemas describing every category."""
@@ -3834,8 +3862,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         # Poll the paired packs and, on a Jelly, pair them by itself.
         battery.start()
 
+    @app.on_event("startup")
+    async def _start_ik_warmer() -> None:
+        ik_warmer.start()
+
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        await asyncio.to_thread(ik_warmer.shutdown)
         if can_discovery_task is not None and not can_discovery_task.done():
             try:
                 await asyncio.wait_for(

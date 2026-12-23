@@ -22,6 +22,7 @@ import jaxls
 import numpy as np
 import pyroki as pk
 
+from ..kinematics.aot import ExportedJit
 from ..kinematics.collision import ArmBodyCollision
 from ..kinematics.solver import KinematicsSolver, _self_collision_cost
 
@@ -84,6 +85,17 @@ def solve_path_step(
         ),
     )
     return solution_vals[var_joints][0]
+
+
+# Exported once per graph shape, like the solver's own programs: a new process
+# loads the same program instead of tracing one the compilation cache may not
+# have seen (see kinematics.aot).
+_SOLVE_PATH_STEP = ExportedJit(
+    solve_path_step,
+    "solve_path_step",
+    static_argnames=("max_iterations", "use_self_collision"),
+    sources=(__file__,),
+)
 
 
 def plan_collision_aware_trajectory(
@@ -156,7 +168,7 @@ def plan_collision_aware_trajectory(
         t = (i + 1) / n_steps
         alpha = t * t * (3.0 - 2.0 * t)
         q_interp = (q_from * (1.0 - alpha) + q_to * alpha).astype(np.float32)
-        result = solve_path_step(
+        result = _SOLVE_PATH_STEP(
             solver.robot,
             solver.robot_coll,
             jnp.asarray(q_interp),
@@ -169,6 +181,7 @@ def plan_collision_aware_trajectory(
             max_iterations,
             use_self_collision=use_collision,
             link_shift=solver.link_shift,
+            _fingerprint=solver.export_fingerprint,
         )
         q = np.asarray(result, dtype=np.float32)
         trajectory.append(solver.from_pyroki_order(q))

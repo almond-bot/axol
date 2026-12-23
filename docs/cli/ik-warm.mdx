@@ -3,7 +3,7 @@ title: "ik.warm"
 description: "Precompile this robot's IK so the next session starts without waiting for it."
 ---
 
-The first time the IK solver runs for a robot model, or after an update changes it, the solver is compiled. That takes about a minute on a Jetson, while teleop or data collection waits to become ready. Later starts reuse the compiled solver, saved under `~/.almond/jax-cache/exports`, and take about 5 s on a Jetson.
+The first time the IK solver runs for a robot model, or after an update changes it, the solver is compiled. That takes about a minute on a Jetson and a few minutes on a Raspberry Pi, while teleop or data collection waits to become ready. Later starts reuse the compiled solver, saved under `~/.almond/jax-cache/exports`, and take about 5 s on a Jetson.
 
 `ik.warm` does that first start ahead of time. It sets up the IK solver the same way a session on this robot would:
 
@@ -17,6 +17,13 @@ It then runs the solver's startup, including planning the move to the rest pose.
 axol ik.warm
 ```
 
-It runs automatically as one of the last steps of [`provision`](/cli/provision), which every install and update runs, so a robot comes back from an update ready to go. Run it by hand after pulling a development checkout, or after changing the robot model, to take the compile out of the next session's start. A model picked only for a sim run still compiles on its first use.
+You rarely need to run it by hand:
+
+- **After an install or update:** it is one of the last steps of [`provision`](/cli/provision), so a robot comes back from an update ready to go.
+- **After you change the gripper or the mount, or plug in Jelly:** the control panel's server compiles the solver in the background once the robot has been idle for 10 seconds. It stops when you start an operation and continues when the robot is idle again. Axol must be plugged in.
+
+Run it by hand after pulling a development checkout. Stop any operation first, because the compile uses a lot of processor time. A model picked only for a sim run still compiles on its first use.
+
+If the power is cut while the solver is being saved, the damaged files are removed and compiled again on the next start.
 
 Set `ALMOND_IK_EXPORTS=0` to rebuild the solver on every start instead of reusing the saved one.

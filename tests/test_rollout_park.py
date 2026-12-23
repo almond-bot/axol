@@ -248,6 +248,7 @@ def test_worker_honors_explicit_zero_target_without_changing_rest_protocol():
         mock.patch.object(module.os, "nice"),
         mock.patch("almond_axol.utils.affinity.pin_ik_startup"),
         mock.patch("almond_axol.utils.affinity.pin_ik"),
+        mock.patch("almond_axol.utils.affinity.raise_priority"),
         mock.patch.dict(module.os.environ),
     ):
         module.run_ik_worker(conn, SimpleNamespace(), KinematicsConfig())

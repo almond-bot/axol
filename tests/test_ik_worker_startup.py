@@ -67,7 +67,7 @@ class IKWorkerStartupTests(unittest.TestCase):
                         return_value=[],
                     ),
                     patch.object(worker_module.signal, "signal"),
-                    patch.object(worker_module.os, "nice"),
+                    patch("almond_axol.utils.affinity.raise_priority"),
                     patch.dict(os.environ),
                     patch("almond_axol.utils.affinity.pin_ik_startup"),
                     patch("almond_axol.utils.affinity.pin_ik"),

@@ -460,6 +460,58 @@ class BackgroundAndIkTest(TestCase):
             self.assertFalse(affinity.pin_background_and_ik())
 
 
+class IkStartupTest(TestCase):
+    """The IK compile is widened; the solves run on the IK core alone."""
+
+    def _applied(self, n: int, pin: object) -> dict[int, set[int]]:
+        applied: dict[int, set[int]] = {}
+        with (
+            patch.object(affinity.os, "cpu_count", return_value=n),
+            patch.object(affinity, "_own_threads", return_value=[7, 8]),
+            patch.object(
+                affinity.os,
+                "sched_setaffinity",
+                lambda tid, c: applied.__setitem__(tid, set(c)),
+            ),
+        ):
+            self.assertTrue(pin())
+        return applied
+
+    def test_startup_cores(self) -> None:
+        # A 4-core Pi would otherwise compile on one CPU. The CAN cores are
+        # never lent: the arms are enabled by then.
+        for n, cores in ((4, {0, 1}), (5, {0, 1, 2}), (6, {2, 5}), (8, {2, 3})):
+            self.assertEqual(self._applied(n, affinity.pin_ik_startup), {0: cores}, n)
+            with patch.object(affinity.os, "cpu_count", return_value=n):
+                groups = affinity.core_groups()
+            assert groups is not None
+            self.assertTrue(cores.isdisjoint(groups["can"]), n)
+        self.assertEqual(self._applied(14, affinity.pin_ik_startup), {0: {2, 3}})
+
+    def test_steady_state_narrows_every_thread(self) -> None:
+        for n, cores in ((4, {1}), (8, {3})):
+            self.assertEqual(
+                self._applied(n, affinity.pin_ik), {0: cores, 7: cores, 8: cores}, n
+            )
+
+    def test_background_work_gets_everything_but_can(self) -> None:
+        self.assertEqual(self._applied(4, affinity.pin_off_can), {0: {0, 1}})
+        self.assertEqual(self._applied(8, affinity.pin_off_can), {0: set(range(6))})
+
+    def test_priority_is_raised_for_every_thread(self) -> None:
+        with (
+            patch.object(affinity, "_own_threads", return_value=[7, 8]),
+            patch.object(affinity.os, "getpriority", return_value=0),
+            patch.object(affinity.os, "setpriority") as setpriority,
+        ):
+            self.assertTrue(affinity.raise_priority())
+            self.assertEqual(
+                [c.args[1:] for c in setpriority.call_args_list], [(7, -10), (8, -10)]
+            )
+            setpriority.side_effect = PermissionError
+            self.assertFalse(affinity.raise_priority())
+
+
 class _NoSchedOs:
     """``os`` as it looks on a platform with no real-time scheduling at all."""
 

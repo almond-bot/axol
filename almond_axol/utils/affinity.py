@@ -364,8 +364,15 @@ def pin_ik() -> bool:
     isolating it from the control process so recording load can't preempt it
     mid-solve. On smaller hosts the ``ik`` group collapses onto the control cores,
     so this is equivalent to :func:`pin_realtime`.
+
+    Every thread of the process moves: XLA's pools were created during the
+    startup, on the wider :func:`pin_ik_startup` cores, and an affinity call on
+    the main thread alone would leave them there.
     """
-    return _pin("ik")
+    groups = core_groups()
+    if groups is None:
+        return False
+    return _apply(groups["ik"], "ik", every_thread=True)
 
 
 def pin_ik_startup() -> bool:
@@ -379,13 +386,50 @@ def pin_ik_startup() -> bool:
     This startup runs before the control loop or any recording has begun, so the
     realtime cores sit idle — let the compile spread across ``realtime`` ∪ ``ik``,
     then :func:`pin_ik` narrows the steady-state solve loop back to the dedicated
-    core once ``ready`` is sent. On <8-core hosts ``ik`` already collapses onto the
-    realtime cores, so this is the same set :func:`pin_ik` would use.
+    core once ``ready`` is sent.
+
+    On <8-core hosts ``ik`` collapses onto the realtime core, which would leave
+    the compile a single CPU, so it also gets the ``background`` cores: the
+    dataset recorder they are for has not started, and what else may run there
+    (a video relay) shares them fairly, because the worker stays at normal
+    priority until its startup is over (:func:`raise_priority`). Never the CAN
+    cores: the arms are already enabled and their bus loops are ticking.
     """
     groups = core_groups()
     if groups is None:
         return False
-    return _apply(groups["realtime"] | groups["ik"], "ik-startup")
+    cores = groups["realtime"] | groups["ik"]
+    if groups["ik"] <= groups["realtime"]:
+        cores = cores | groups["background"]
+    return _apply(cores - groups["can"], "ik-startup")
+
+
+def pin_off_can() -> bool:
+    """Keep the calling process off the CAN cores; any other core will do.
+
+    For low-priority work that may use whatever is idle.
+    """
+    groups = core_groups()
+    if groups is None:
+        return False
+    return _apply(set().union(*groups.values()) - groups["can"], "non-CAN")
+
+
+def raise_priority(steps: int = 10) -> bool:
+    """Lower the nice value of every thread of the calling process by ``steps``.
+
+    ``os.nice`` moves the calling thread only; pools created before the call
+    would keep the old priority. False without the privilege (or off Linux).
+    """
+    raised = False
+    for tid in _own_threads():
+        try:
+            nice = os.getpriority(os.PRIO_PROCESS, tid)
+            os.setpriority(os.PRIO_PROCESS, tid, max(nice - steps, -20))
+            raised = True
+        except (AttributeError, OSError):
+            continue
+    return raised
 
 
 def pin_relay() -> bool:
@@ -819,11 +863,24 @@ def _pin(group: str) -> bool:
     return _apply(groups[group], group)
 
 
-def _apply(cores: set[int], label: str) -> bool:
+def _own_threads() -> list[int]:
+    """Kernel thread IDs of this process; ``[0]`` (the caller) without /proc."""
+    try:
+        return [int(entry) for entry in os.listdir("/proc/self/task")]
+    except (OSError, ValueError):
+        return [0]
+
+
+def _apply(cores: set[int], label: str, *, every_thread: bool = False) -> bool:
     try:
         os.sched_setaffinity(0, cores)  # type: ignore[attr-defined]
     except (AttributeError, OSError) as exc:  # AttributeError: no sched_* (macOS)
         _logger.debug("could not set CPU affinity to %s: %s", sorted(cores), exc)
         return False
+    for tid in _own_threads() if every_thread else ():
+        try:
+            os.sched_setaffinity(tid, cores)  # type: ignore[attr-defined]
+        except OSError:
+            pass  # The thread exited between the listing and the pin.
     _logger.info("pinned to %s cores %s", label, sorted(cores))
     return True
