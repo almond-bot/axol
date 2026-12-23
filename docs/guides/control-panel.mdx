@@ -140,11 +140,27 @@ On Axol on Jelly with the parcel gripper (**Gripper** in **Axol settings → Rob
 
 The panel finds the CAN adapters plugged into the host and connects the selected device automatically. On a new hub, it first identifies each adapter (Axol arm, Mantis rig, Jelly wheels or Jelly lift) and names it, the same way [`axol can.setup`](/cli/can-setup) does.
 
+**If each arm has its own CAN adapter.** The panel asks you to show which arm is which. Move the left arm by hand, about 15 cm, and leave the right arm still. The motors stay off.
+
+To use the other arm, press **Move the right arm instead**. The panel saves the answer and connects Axol. If you press **Not now**, press **Identify arms** on the **Overview** or **Devices** when you are ready.
+
+If only one arm answers, the dialog says *One arm is missing* and lists what to check. Fix it, then press **Check again**. To set up only the connected arm, press **Set up left arm** or **Set up right arm**.
+
+**If you move a CAN cable or change the robot.** This applies when each arm has its own CAN adapter.
+
+1. Turn off the robot's power before you unplug or move a CAN cable.
+2. Connect the cables, then turn the power on.
+3. Press **Identify arms** on **Devices** or **Diagnostics** and move the arm it asks for. If an operation is running, stop it first.
+
+Do the same after you move the Host Computer and its adapters to another robot. If an arm and Jelly are on each other's adapters, the panel doesn't connect or start an operation, and asks you to identify the arms. The panel can't detect that the left and right arm cables were swapped with each other.
+
 If the automatic connection fails twice, press **Connect** on the card. After you press **Disconnect**, the panel doesn't reconnect that hardware automatically until you press **Connect** or change the selection.
 
 **Switching between Axol and Mantis.** Unplug one and plug in the other. The panel sees that the connected device is gone, identifies the new one and connects it. You don't need to press **Disconnect** first.
 
 **If hardware is plugged in but not answering.** The **Overview** and **Devices** say *Hardware is plugged in but not answering*. This usually means its power is off. Turn it on: the panel checks again on its own and connects it. While Axol or Mantis is connected, press **Check again** instead. If it still doesn't connect, run `axol can.setup` in a terminal.
+
+**If one CAN adapter is not answering.** When the rest of the hardware is ready, the notice gives the end of the adapter's serial number. Turn on what is connected to that adapter. If you don't use the adapter, unplug it.
 
 To change which CAN interface each side uses, go to **Axol settings → Robot** or **Mantis settings → CAN**.
 

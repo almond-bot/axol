@@ -40,6 +40,7 @@ def _hub_state(
         configured_profiles=frozenset(profiles),
         candidate_identities=candidates,
         validation_identity=validation,
+        separate_arms=False,
     )
 
 

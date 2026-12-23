@@ -13,6 +13,14 @@ export interface HardwareNotice {
   text: string
 }
 
+function silentAdapterText(serialEnds: string[]): string {
+  if (serialEnds.length === 1) {
+    return `Nothing answers on the CAN adapter with the serial number ending in ${serialEnds[0]}. Turn on what is connected to it. If you don't use the adapter, unplug it.`
+  }
+  const ends = `${serialEnds.slice(0, -1).join(", ")} and ${serialEnds.at(-1)}`
+  return `Nothing answers on the CAN adapters with serial numbers ending in ${ends}. Turn on what is connected to them. Unplug the adapters you don't use.`
+}
+
 /**
  * What the operator needs to know while plugged-in hardware isn't identified
  * yet, or null when there is nothing to say. Unidentified hardware is almost
@@ -29,9 +37,17 @@ export function discoveryNotice(
         text: "Hardware is plugged in but not answering. Turn on its power. It connects on its own.",
       }
     case "partial":
+      if (discovery.silentAdapters?.length) {
+        return { tone: "attention", text: silentAdapterText(discovery.silentAdapters) }
+      }
       return {
         tone: "attention",
         text: "Some hardware is plugged in but not answering. Turn on its power.",
+      }
+    case "identify_arms":
+      return {
+        tone: "attention",
+        text: "Axol can't tell its left arm from its right yet.",
       }
     case "error":
       return {
@@ -87,6 +103,7 @@ export function nextRecheckDelay(previous: number | null): number {
  */
 export function deviceErrorText(error: string | null | undefined, device: string): string {
   const raw = (error ?? "").replace(/^Error:\s*/, "")
+  if (/cable was moved/i.test(raw)) return raw
   if (/not detected|not found|no such device|no can interfaces|not plugged/i.test(raw)) {
     return `${device} isn't plugged in. Check its USB cable.`
   }

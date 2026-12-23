@@ -25,6 +25,7 @@ export function canDiscoveryBlocksAutoConnect(
     discovery?.status === "needed" ||
     discovery?.status === "running" ||
     discovery?.status === "unidentified" ||
+    discovery?.status === "identify_arms" ||
     discovery?.status === "error"
   )
 }

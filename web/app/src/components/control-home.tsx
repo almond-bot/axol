@@ -286,14 +286,17 @@ export function DevicesRow({
 }
 
 /** A hardware problem in plain words, with "Check again" only where the
- *  panel can't check on its own without disturbing a connected robot. */
+ *  panel can't check on its own without disturbing a connected robot.
+ *  "Identify arms" replaces it when the operator has to show which arm is which. */
 export function HardwareNoticeCard({
   notice,
   onCheckAgain,
+  onIdentifyArms,
   checking,
 }: {
   notice: HardwareNotice
   onCheckAgain?: () => void
+  onIdentifyArms?: () => void
   checking: boolean
 }) {
   return (
@@ -316,7 +319,12 @@ export function HardwareNoticeCard({
         />
       )}
       <p className="min-w-0 flex-1 text-sm text-white/75">{notice.text}</p>
-      {onCheckAgain && (
+      {onIdentifyArms && (
+        <Button variant="outline" size="sm" onClick={onIdentifyArms}>
+          Identify arms
+        </Button>
+      )}
+      {onCheckAgain && !onIdentifyArms && (
         <Button variant="outline" size="sm" onClick={onCheckAgain} disabled={checking}>
           Check again
         </Button>
