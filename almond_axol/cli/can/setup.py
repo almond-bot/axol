@@ -1972,6 +1972,22 @@ def _iface_for_serial(serial: str) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
+# Adapters already reset for the silence they are in now, as (key, USB
+# identity). Replugging gives a new identity and an answer clears the entry, so
+# either one allows a reset again.
+_reset_while_silent: set[tuple[str, str | None]] = set()
+
+
+def _usb_identity_of(key: str) -> str | None:
+    """Physical attachment of a single bus; it changes when it is replugged."""
+    found = [
+        identity
+        for identity, serial in _attached_supported_usb_devices()
+        if serial == key
+    ]
+    return found[0] if len(found) == 1 else None
+
+
 def _identify_adapter(
     serial: str, *, reset: bool = False, recover_silence: bool = True
 ) -> SingleBusIdentity | None:
@@ -1986,17 +2002,27 @@ def _identify_adapter(
     wheel/Jelly or chest/lift adapter. Unknown generic gs_usb devices get a
     non-disruptive first probe with ``recover_silence=False``; a positive match
     is reset later during final setup, while an unrelated device is not flapped.
+
+    A silent adapter is reset once, in case its receive path is wedged, and
+    then only probed until it answers or is replugged. An unpowered bus is
+    silent on every pass, and cycling an adapter that still holds unsent frames
+    is the suspected cause of USB controller crashes seen on a Raspberry Pi 5.
     """
     iface = _iface_for_serial(serial)
     if iface is None:
         return None
+    attachment = (serial, _usb_identity_of(serial))
     was_up = iface_up(iface)
     try:
         bring_up_interfaces([iface], force_cycle=reset or not was_up)
     except RuntimeError:
         return None
 
-    attempts = 3 if recover_silence else 1
+    if reset:
+        _reset_while_silent.add(attachment)
+    may_reset = recover_silence and attachment not in _reset_while_silent
+    # An explicit reset still gets a second look at a device that is starting.
+    attempts = 2 if may_reset or reset else 1
     for attempt in range(attempts):
         # Silence any jelly_legs board before the wheel probe: the board starts
         # its 50 ms broadcast after the first frame it sees (the wheel probe's
@@ -2008,17 +2034,22 @@ def _identify_adapter(
         time.sleep(0.05)
         wheels = _probe_wheels(iface)
         chest = _probe_chest(iface)
+        found: SingleBusIdentity | None = None
         if chest and wheels:
             # The lift is wired onto the wheel bus: one adapter, both devices.
-            return "shared"
-        if chest:
-            return "chest"
-        if wheels:
-            return "wheels"
-        if _probe_axol_shoulder(iface):
-            return "arm"
-        if attempt < attempts - 1:
+            found = "shared"
+        elif chest:
+            found = "chest"
+        elif wheels:
+            found = "wheels"
+        elif _probe_axol_shoulder(iface):
+            found = "arm"
+        if found is not None:
+            _reset_while_silent.discard(attachment)
+            return found
+        if attempt < attempts - 1 and may_reset:
             print(f"    No device response on {iface}; resetting and retrying...")
+            _reset_while_silent.add(attachment)
             try:
                 bring_up_interfaces([iface], force_cycle=True)
             except RuntimeError:

@@ -785,6 +785,8 @@ _CAN_DISCOVERY_STATUSES = {
 _CAN_DISCOVERY_BLOCKING = frozenset(
     {"needed", "running", "unidentified", "identify_arms", "error"}
 )
+# The subset a finished pass leaves behind when it could not settle everything.
+_CAN_DISCOVERY_FAILED = frozenset({"unidentified", "identify_arms", "error"})
 # The arm identification dialog polls while it is open. Once no tab has asked
 # for this long, the wait ends so it doesn't hold the hardware for nobody.
 _ARM_IDENTIFICATION_ABANDONED_SECONDS = 15.0
@@ -1498,7 +1500,32 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             if channel is not None
         )
 
-    async def _discover_before_manual_connect() -> None:
+    async def _jelly_in_place(device: str, attached: Any) -> bool:
+        """True when a hardware search has nothing to add to a Jelly connect.
+
+        Either ``device`` answers on its saved interface, or the other Jelly
+        device is connected and answers on that same bus while no unassigned
+        adapter could be carrying this one (wheels without motor power).
+        """
+        if await asyncio.to_thread(jelly.answers, device):
+            return True
+        if attached.candidate_identities:
+            return False
+        channel = device_presence(device)["channel"]
+        links = jelly.status()
+        for other in JELLY_DEVICES:
+            if (
+                other != device
+                and links[other]["state"] == "connected"
+                and device_presence(other)["channel"] == channel
+                and await asyncio.to_thread(jelly.answers, other)
+            ):
+                return True
+        return False
+
+    async def _discover_before_manual_connect(
+        jelly_device: str | None = None,
+    ) -> None:
         """Run the CAN discovery a manual Connect would otherwise be refused on.
 
         A root serve revalidates every configured hub once per process, so
@@ -1508,6 +1535,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         nothing USB-visible -- so the operator's Connect is the retry: launch
         (or join) a forced pass and let the connect's own checks judge the
         result. Busy and rate-limit refusals fall through to those checks too.
+
+        A pass closes every idle link, so a ``jelly_device`` that is already in
+        place skips the retry: silent arms must not cost it the other Jelly
+        link. Hardware no pass has looked at yet is always searched.
         """
         if os.geteuid() != 0:
             return
@@ -1515,6 +1546,14 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             async with session_launch_reservation:
                 attached = await asyncio.to_thread(_attached_hub_state)
                 _observe_can_state(attached, running=_discovery_running())
+                if (
+                    jelly_device is not None
+                    and can_discovery.status in _CAN_DISCOVERY_FAILED
+                    and not runner.is_running()
+                    and not _diagnostic_session_active()
+                    and await _jelly_in_place(jelly_device, attached)
+                ):
+                    return
         if can_discovery.status not in _CAN_DISCOVERY_BLOCKING:
             return
         task = await _launch_or_join_can_discovery(force=True)
@@ -2026,7 +2065,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         if req is None or not req.automatic:
             # A fresh base/lift adapter has no pinned interface until discovery
             # names it, so a manual Connect runs that pass first.
-            await _discover_before_manual_connect()
+            await _discover_before_manual_connect(device)
         async with session_launch_reservation:
             if runner.is_running() or _diagnostic_session_active():
                 return JSONResponse(

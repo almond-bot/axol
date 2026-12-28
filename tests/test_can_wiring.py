@@ -8,6 +8,7 @@ import io
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -297,8 +298,8 @@ class EnsureSetupTest(unittest.TestCase):
         apply_setup.assert_called_once_with(None, "B", None, arms=ArmAdapters())
 
 
-class MovedCablesApiTest(unittest.IsolatedAsyncioTestCase):
-    """The real case: connecting is refused, then the arms are asked for."""
+class _ApiCase(unittest.IsolatedAsyncioTestCase):
+    """The serve API with one searched, settled set of adapters."""
 
     async def asyncSetUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -355,6 +356,10 @@ class MovedCablesApiTest(unittest.IsolatedAsyncioTestCase):
                 return body
             await asyncio.sleep(0.01)
         self.fail("discovery did not finish")
+
+
+class MovedCablesApiTest(_ApiCase):
+    """The real case: connecting is refused, then the arms are asked for."""
 
     async def test_robot_connect_is_refused_and_the_arms_are_asked_for(self) -> None:
         self.misplaced.return_value = [CAN_RIGHT, CAN_BASE]
@@ -555,3 +560,85 @@ class StoppedSetupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SilentArmsKeepJellyTest(_ApiCase):
+    """Arms without power must not cost Jelly the link it already has."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.outcome = "unidentified"
+        self.state = self.hub_state(("claim", "arm_l", "A2"), separate_arms=True)
+        await self.client.post("/api/can/discover")
+        self.discover.reset_mock()
+        presence = patch.object(
+            app_module,
+            "device_presence",
+            side_effect=lambda device: {
+                "channel": self.jelly.channels[device],
+                "present": True,
+                "up": True,
+            },
+        )
+        presence.start()
+        self.addCleanup(presence.stop)
+
+    def discovery(self) -> setup.HeadlessHubSetupResult:
+        if self.outcome == "unidentified":
+            return setup.HeadlessHubSetupResult(
+                "unidentified", 0, validation_identity=self.state.validation_identity
+            )
+        return super().discovery()
+
+    async def connect(self, device: str) -> None:
+        response = await self.client.post(f"/api/jelly/{device}/connect")
+        self.assertEqual(response.status_code, 200, response.text)
+
+    async def test_wheels_and_lift_stay_connected_together(self) -> None:
+        self.jelly.answering = {"wheels", "lift"}
+        await self.connect("wheels")
+        await self.connect("lift")
+        self.assertEqual(
+            self.jelly.states, {"wheels": "connected", "lift": "connected"}
+        )
+        self.discover.assert_not_called()
+
+    async def test_the_lift_survives_wheels_without_motor_power(self) -> None:
+        self.jelly.answering = {"lift"}
+        await self.connect("lift")
+        await self.connect("wheels")
+        self.assertEqual(self.jelly.states["lift"], "connected")
+        self.discover.assert_not_called()
+
+    async def test_the_arms_stay_blocked(self) -> None:
+        self.jelly.answering = {"wheels", "lift"}
+        await self.connect("wheels")
+        response = await self.client.post("/api/robot/connect")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.robot.connects, 0)
+
+    async def test_a_silent_jelly_is_still_searched_for(self) -> None:
+        await self.connect("wheels")
+        self.discover.assert_called_once_with()
+
+    async def test_the_other_bus_says_nothing_about_this_one(self) -> None:
+        self.jelly.channels["lift"] = CAN_CHEST
+        self.jelly.states["wheels"] = "connected"
+        self.jelly.answering = {"wheels"}
+        await self.connect("lift")
+        self.discover.assert_called_once_with()
+
+    async def test_an_unassigned_adapter_may_carry_the_silent_device(self) -> None:
+        self.state = replace(self.state, candidate_identities=(("usb-9", "NEW"),))
+        await self.client.post("/api/can/discover")
+        self.discover.reset_mock()
+        self.jelly.states["wheels"] = "connected"
+        self.jelly.answering = {"wheels"}
+        await self.connect("lift")
+        self.discover.assert_called_once_with()
+
+    async def test_new_hardware_is_always_searched(self) -> None:
+        self.jelly.answering = {"wheels", "lift"}
+        self.state = self.hub_state(("claim", "arm_l", "A3"), separate_arms=True)
+        await self.connect("wheels")
+        self.discover.assert_called_once_with()

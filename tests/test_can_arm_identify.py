@@ -393,6 +393,58 @@ class IdentifyAdapterTest(unittest.TestCase):
             self.assertEqual(setup._identify_adapter("A"), "arm")
 
 
+class SilentAdapterResetTest(unittest.TestCase):
+    """A silent adapter is reset once, not on every search."""
+
+    def setUp(self) -> None:
+        self.identity = "usb-1@dev4"
+        self.answers = False
+        self.bring_up = Mock()
+        for patcher in (
+            patch.object(setup, "_reset_while_silent", set()),
+            patch.object(setup, "_usb_identity_of", lambda _key: self.identity),
+            patch.object(setup, "_iface_for_serial", return_value="can0"),
+            patch.object(setup, "iface_up", return_value=True),
+            patch.object(setup, "bring_up_interfaces", self.bring_up),
+            patch.object(setup, "_send_once"),
+            patch.object(setup.time, "sleep"),
+            patch.object(setup, "_probe_wheels", side_effect=lambda _i: self.answers),
+            patch.object(setup, "_probe_chest", return_value=False),
+            patch.object(setup, "_probe_axol_shoulder", return_value=False),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def search(self, **options: bool) -> int:
+        """Run one search and return how many times it reset the adapter."""
+        self.bring_up.reset_mock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.found = setup._identify_adapter("A", **options)
+        return sum(call.kwargs["force_cycle"] for call in self.bring_up.mock_calls)
+
+    def test_repeated_searches_reset_it_once(self) -> None:
+        self.assertEqual([self.search() for _ in range(4)], [1, 0, 0, 0])
+
+    def test_it_is_still_found_once_it_has_power(self) -> None:
+        self.search()
+        self.search()
+        self.answers = True
+        self.assertEqual(self.search(), 0)
+        self.assertEqual(self.found, "wheels")
+
+    def test_answering_or_replugging_allows_another_reset(self) -> None:
+        self.search()
+        self.answers = True
+        self.search()
+        self.answers = False
+        self.assertEqual(self.search(), 1)
+        self.identity = "usb-1@dev5"
+        self.assertEqual(self.search(), 1)
+
+    def test_can_setup_resets_it_once_each_run(self) -> None:
+        self.assertEqual([self.search(reset=True) for _ in range(2)], [1, 1])
+
+
 class IdentifyArmsTest(unittest.TestCase):
     def run_identify(self, moved: str | None, topology=(1, 1)):  # noqa: ANN001, ANN202
         with (
