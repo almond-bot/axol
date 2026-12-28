@@ -75,6 +75,7 @@ from ..constants import urdf_path
 from ..kinematics.arm_ik import OBSTACLE_MARGIN_M, Obstacles, rotation_angle
 from ..kinematics.gripper_joints import GripperJoints, gripper_joints
 from ..kinematics.timing import limits_for, resample, retime
+from .let_go import LetGo, back_out, held, with_sheets
 from .planner import Arm, JogPlan, JogPlanner, Pose, Way, base_box, next_move_id
 from .reach import ReachGoal
 from .servo import FRAMES, ArmJog, Frame, JogLimits
@@ -135,6 +136,16 @@ TAKEOVER_DEADZONE = 0.05
 PLAN_START_TOLERANCE_RAD = 0.02
 # Arms closer than this to the rest pose skip the return to rest on stop.
 PARK_TOLERANCE_RAD = 0.01
+# Fingers still round what they let go of come out this much slower than a
+# return to rest moves, and a gripper sent at most this far open is closing on
+# something again (jog/let_go.py).
+BACK_OUT_SPEED = 0.5
+CLOSING = 0.05
+STILL_AROUND = (
+    "The {arm} gripper is still around what it let go of, and the arm can't "
+    "back out from here without pushing on it. Hold the arm, turn the motors "
+    "off, then move the gripper clear by hand."
+)
 # How fast the page opens or closes a gripper: the share of its stroke per
 # second. The gripper's own speed limit applies on top.
 GRIP_RATE = 1.0
@@ -470,6 +481,9 @@ class JogController(TwoArmMoves):
         # Openings the page asked each gripper for (0 closed to 1 open); the
         # tick moves the gripper there at GRIP_RATE.
         self._grip_goal: dict[Arm, float] = {}
+        # What each gripper let go of and still has between its fingers
+        # (jog/let_go.py).
+        self._let_go: dict[Arm, LetGo] = {}
         self._plans: dict[int, JogPlan] = {}
         # The last plan made (kept for the robot agent's move log).
         self._last_plan: JogPlan | None = None
@@ -614,6 +628,7 @@ class JogController(TwoArmMoves):
         with self._lock:
             if self._execution is None and not self._lanes:
                 self._set_command(left, right)
+                self._forget_let_go_locked()
 
     def yield_arms(self, left: np.ndarray, right: np.ndarray) -> None:
         """Another source took the arms: stop any move or jog, follow its command."""
@@ -1290,9 +1305,11 @@ class JogController(TwoArmMoves):
         if not self._robot.has_arms:
             raise JogError("The arms are not connected.")
         value = _opening(opening)
+        measured = self._measured_grips()
         with self._lock:
             if self._command is None:
                 raise JogError("The arms are still starting.")
+            self._note_let_go_locked(arm, value, measured)
             self._grip_goal[arm] = value
         return {"arm": arm, "opening": value}
 
@@ -1397,6 +1414,7 @@ class JogController(TwoArmMoves):
         centimetres to an object).
         """
         speed = min(1.0, max(0.05, float(speed))) if _finite(speed) else 1.0
+        measured = self._measured_grips()
         with self._lock:
             plan = self._plans.get(plan_id)
         if plan is not None and plan.problem is None:
@@ -1430,7 +1448,9 @@ class JogController(TwoArmMoves):
                 touch=speed < 1.0,
                 settle=True,
             )
-            self._grip_goal.update(self._plan_grips.pop(plan_id, {}))
+            for side, value in self._plan_grips.pop(plan_id, {}).items():
+                self._note_let_go_locked(side, value, measured)
+                self._grip_goal[side] = value
             self._last_result = None
         return {"id": plan.id, "duration": len(trajectory) / float(plan.rate)}
 
@@ -1716,10 +1736,27 @@ class JogController(TwoArmMoves):
                     len(ignored),
                     np.round(ignored * 100.0).astype(int).tolist(),
                 )
+        # Fingers still round what they let go of come straight out first:
+        # the scene doesn't show it there.
+        with self._lock:
+            left = dict(self._let_go)
+        left = {
+            arm: one
+            for arm, one in left.items()
+            if not one.clear(planner.kinematics.tip(q_now, arm)[0])
+        }
+        around = scene if isinstance(scene, Obstacles) else None
+        lead = self._back_out(planner, q_now, arms, left, around)
+        start = np.asarray(lead[-1], q_now.dtype) if lead else q_now
+        if left:
+            # Without a scene, it is still there.
+            known = around or Obstacles(np.zeros((0, 3)))
+            scene = with_sheets(known, list(left.values()))
         budget = Budget(ROUTE_BUDGET_S)
         trajectory, avoided, reached = self._find_route(
-            planner, q_now, goal, arms, rise, scene, lift, budget
+            planner, start, goal, arms, rise, scene, lift, budget
         )
+        trajectory = [*lead, *trajectory]
         why: dict[str, Any] = {}
         late = budget.over
         if not reached and isinstance(scene, Obstacles):
@@ -2266,6 +2303,7 @@ class JogController(TwoArmMoves):
                     execution.elapsed += min(max(dt, 0.0), 2.0 / execution.rate)
             elif self._lanes:
                 self._step_lanes_locked(dt)
+            self._forget_let_go_locked()
             self._step_grips_locked(dt)
             executing = self._execution is not None or bool(self._lanes)
             jogging = self._jogs is not None and any(
@@ -2307,6 +2345,79 @@ class JogController(TwoArmMoves):
             ]
         )
         return q if q.shape == (2 * ARM_DOF,) and np.all(np.isfinite(q)) else None
+
+    # -- what a gripper let go of (jog/let_go.py) -------------------------------
+
+    def _measured_grips(self) -> tuple[float, float] | None:
+        """How far open the robot reports each gripper (0 to 1), or None."""
+        read = getattr(self._robot, "measured_arms", None)
+        if read is None:
+            return None
+        try:
+            got = read()
+            left, right = (float(np.asarray(side)[ARM_DOF]) for side in got)
+        except Exception:  # noqa: BLE001 - no reading, or no gripper
+            return None
+        return (left, right) if math.isfinite(left + right) else None
+
+    def _note_let_go_locked(
+        self, arm: Arm, opening: float, measured: tuple[float, float] | None
+    ) -> None:
+        """``arm``'s gripper is about to go to ``opening``: when that lets go
+        of something, keep where."""
+        i = SIDES.index(arm)
+        if opening <= CLOSING:
+            self._let_go.pop(arm, None)  # closing on it again
+            return
+        if opening <= self._grip[i]:
+            return
+        now = None if measured is None else measured[i]
+        planner = self._planner
+        if planner is None or self._command is None or not held(now, self._grip[i]):
+            return
+        position, rotation = planner.kinematics.tip(self._command, arm)
+        self._let_go[arm] = LetGo(np.array(position), np.array(rotation))
+
+    def _forget_let_go_locked(self) -> None:
+        """Drop what a gripper let go of once its fingers are out."""
+        if not self._let_go or self._planner is None or self._command is None:
+            return
+        for arm, left in list(self._let_go.items()):
+            if left.clear(self._planner.kinematics.tip(self._command, arm)[0]):
+                del self._let_go[arm]
+
+    def _back_out(
+        self,
+        planner: JogPlanner,
+        q_now: np.ndarray,
+        arms: list[Arm],
+        left: dict[Arm, LetGo],
+        scene: Obstacles | None,
+    ) -> list[np.ndarray]:
+        """The start of a move away: the fingers of each of ``arms`` out from
+        round what it let go of. Refused when an arm can't."""
+        speed, min_duration = _rest_settings()
+        trajectory: list[np.ndarray] = []
+        at = np.asarray(q_now, np.float64)
+        for arm in arms:
+            if arm not in left:
+                continue
+            clear_of = None
+            if scene is not None:
+                clear_of = planner.obstacles_for(scene, at, [])
+            points = back_out(planner.kinematics, at, arm, left[arm], clear_of)
+            if points is None:
+                raise JogError(STILL_AROUND.format(arm=arm))
+            if points:
+                trajectory += planner.through(
+                    at,
+                    points,
+                    speed=BACK_OUT_SPEED * speed,
+                    rate=self._rate,
+                    min_duration=min_duration,
+                )
+                at = np.asarray(trajectory[-1], np.float64)
+        return trajectory
 
     def _settle_after_locked(self, arm: str, touch: bool) -> None:
         """A move of ``arm`` (``"left"``, ``"right"`` or ``"both"``) ended

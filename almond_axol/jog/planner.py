@@ -687,6 +687,26 @@ class JogPlanner:
             min_duration=min_duration,
         )
 
+    def through(
+        self,
+        q_from: np.ndarray,
+        points: Sequence[np.ndarray],
+        *,
+        speed: float,
+        rate: float,
+        min_duration: float,
+    ) -> list[np.ndarray]:
+        """The trajectory from ``q_from`` through ``points``, already known to
+        be clear and close together, as one move from rest to rest."""
+        rows = [np.asarray(q_from, np.float64)]
+        for point in points:
+            span = float(np.max(np.abs(point - rows[-1])))
+            count = max(1, math.ceil(span / _CHECK_STEP_RAD))
+            start = rows[-1]
+            rows += [start + (point - start) * k / count for k in range(1, count + 1)]
+        limits = limits_for(speed, min_duration)
+        return list(retime(np.asarray(rows), rate=rate, limits=limits, blend=0.0))
+
     def _way(
         self,
         q_from: np.ndarray,
