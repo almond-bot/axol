@@ -123,6 +123,7 @@
         "group": "Advanced",
         "pages": [
           "advanced/development-install",
+          "advanced/shared-camera-video",
           {
             "group": "CLI Reference",
             "pages": [

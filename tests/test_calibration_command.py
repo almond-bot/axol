@@ -490,7 +490,10 @@ class CollectConfigTest(unittest.TestCase):
 
         saved = {
             # A recording setting that would leave most frames undecodable.
-            "values": {"recording.mcap_keyframe_interval": 30},
+            "values": {
+                "recording.mcap_keyframe_interval": 30,
+                "robot.share_camera_video": True,
+            },
             "cameras": {
                 "serials": {
                     "overhead": "53553582",
@@ -524,6 +527,7 @@ class CollectConfigTest(unittest.TestCase):
         self.assertEqual(cfg.format, "mcap")
         # Every frame a keyframe, whatever the recording settings say.
         self.assertEqual(cfg.mcap_keyframe_interval, 1)
+        self.assertFalse(cfg.share_camera_video)
 
 
 class SavedRecordingsTest(unittest.TestCase):

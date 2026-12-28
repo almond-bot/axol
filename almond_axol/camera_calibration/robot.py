@@ -2188,6 +2188,8 @@ def collect_config(store: Any | None = None) -> Any:
             # Every frame a keyframe, whatever the recording settings say:
             # each view and the frames either side are decoded on their own.
             "mcap_keyframe_interval": 1,
+            # Another program's video is no part of a calibration.
+            "share_camera_video": False,
         },
     )
     args = fold_camera_args(args, store.cameras(), streams_video=False)

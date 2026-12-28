@@ -30,6 +30,7 @@ axol teleop --axol.left_stiffness 0.8 --teleop.position_multiplier 1.5
 | `--cameras` | `{}` | Cameras to stream to the headset, as slot and serial number: `"{overhead: 41234567, left_arm: 41234568}"`. Empty means no video. |
 | `--camera_eyes` | `{}` | Which eyes of each stereo camera to stream: `"{overhead: both, left_arm: left}"`. By default the overhead streams both eyes and the wrists the left eye. |
 | `--resolution` | `null` | Capture resolution for all cameras: `SVGA`, `HD1080`, or `HD1200`. `null` keeps the camera default. |
+| `--share_camera_video` | `false` | Let another program on the Host Computer read live camera video. See [Shared Camera Video](/advanced/shared-camera-video). |
 | `--log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR`. |
 | `--config_path` | none | Load a JSON or YAML config file. Flags override it. |
 | `--settings_path` / `--no_settings` | `~/.almond/settings.json` | Read another [shared settings file](/cli/configuration#the-shared-settings-file), or ignore it. The config file and flags override it. |

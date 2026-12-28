@@ -130,6 +130,7 @@ from ..utils.stall_diag import (
     install_gc_pause_logger,
     unfreeze_heap,
 )
+from ..video.shared_video import SHARING_UNAVAILABLE
 from .config import (
     DatasetResolution,
     LogLevel,
@@ -720,6 +721,9 @@ def _start_video_relay(
             spec["dataset_codec"] = dataset_codec
         if dataset_keyframe_interval > 1:
             spec["dataset_keyframe_interval"] = int(dataset_keyframe_interval)
+        # collect-dagger starts its relay here too, and has no such field.
+        if getattr(cfg, "share_camera_video", False):
+            spec["share_video"] = True
         # The recorded eyes (``eyes``) must match observation_cameras() so the
         # relay's raw branch exports exactly the keys the recorder expects; the
         # streamed eyes (``stream_eyes``) drive the headset feed independently, so
@@ -1025,6 +1029,10 @@ class CollectDataConfig:
     # larger Recording resolution. The relay scales the headset branch down on
     # the GPU. None streams at the capture resolution.
     stream_resolution: DatasetResolution | None = None
+    # Robot-wide, set by the panel's Teleop & VR setting
+    # (robot.share_camera_video). See almond_axol.video.shared_video.
+    share_camera_video: bool = False
+    """Share live camera video with other programs on this computer."""
     # Video codec for the recorded LeRobot dataset; defaults per-platform (see
     # record_proc.default_vcodec). Override with any of LeRobot's
     # VALID_VIDEO_CODECS (e.g. auto, h264, libsvtav1).
@@ -2400,6 +2408,8 @@ def _run_session(
         )
         relay.shutdown()
         relay = None
+    if relay is None and getattr(cfg, "share_camera_video", False):
+        _logger.warning(SHARING_UNAVAILABLE)
 
     # The encoded dataset branch is independently rate-limited to the requested
     # recording fps. Verify the negotiated metadata anyway: a mismatch would

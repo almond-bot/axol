@@ -61,7 +61,7 @@ You can set any field in these sections. The panel shows the common ones as cont
 | `vr_server` | The VR server's `port` and other settings. | Teleop, data collection, DAgger |
 | `lerobot` | LeRobot `robot_config` fields such as `observe_torques`, `observe_cartesian`, `id` and `calibration_dir`. | Data collection, DAgger, run policy, replay |
 | `lerobot_teleop` | LeRobot `teleop_config.id` and `teleop_config.calibration_dir`. | Data collection, DAgger |
-| `robot` | `left_channel` and `right_channel`, the arms' CAN interfaces. `"null"` turns an arm off. | Every operation, diagnostics dashboard |
+| `robot` | `left_channel` and `right_channel`, the arms' CAN interfaces. `"null"` turns an arm off. Also `share_camera_video` (the **Share camera video** switch, for teleop and data collection). | Every operation, diagnostics dashboard |
 | `gravity` | `kd` and `rate_hz` of gravity compensation. | Gravity compensation, waypoints |
 | `mantis` | `source` (`lighthouse` or `quest`), `quest_tracker_key`, and the Mantis CAN channels (`can_mantis_l` and `can_mantis_r` by default). | Mantis data collection and teleop |
 | `recording` | `format` (**Recording format**, `lerobot` or `mcap`), the MCAP settings (`mcap_topics`, `mcap_frames`, `mcap_video_codec`, `mcap_keyframe_interval`, `allow_failed_camera_calibration` and `save_discards_as_failure`), `fps`, `replay_fps`, `vcodec`, `root`, `push_to_hub`, `record_jelly` (the **Record Jelly** switch), `rerun_ip` and `rerun_port`. | Data collection, DAgger, run policy, replay |

@@ -1,0 +1,43 @@
+---
+title: "Shared Camera Video"
+description: "Read live video from Axol's cameras in another program on the Host Computer."
+---
+
+Turn on **Share camera video** to let another program on the Host Computer read live camera video during teleop and data collection. The other program can only read the video. It can't move Axol or change a recording.
+
+## Turn it on
+
+In the control panel, open **Settings**, then **Axol settings → Teleop & VR**, and turn on **Share camera video**. It applies from the next session you start.
+
+On the command line, add `--share_camera_video true`:
+
+```bash
+axol teleop --share_camera_video true
+```
+
+## Read the video
+
+Each camera the session uses, for the headset stream or for recording, has a socket in `/run/axol-video`. The video runs for the whole session, including between recordings.
+
+| Camera | Socket | Frame size |
+|---|---|---|
+| Head | `overhead.sock` | 1920×600, the left and right eyes side by side |
+| Left wrist | `left_arm.sock` | 640×400 |
+| Right wrist | `right_arm.sock` | 640×400 |
+
+The frames are uncompressed NV12 at 30 fps, at these sizes for every capture resolution. A head camera with one lens sends 960×600.
+
+Read a socket with GStreamer's `shmsrc`, and give it the format and frame size from the table. This example saves one frame from the head camera as `overhead.jpg`:
+
+```bash
+gst-launch-1.0 shmsrc socket-path=/run/axol-video/overhead.sock is-live=true num-buffers=1 \
+  ! video/x-raw,format=NV12,width=1920,height=600,framerate=30/1 \
+  ! jpegenc ! filesink location=overhead.jpg
+```
+
+- **Who can read it:** `root` and the Host Computer's login account. Other accounts can't.
+- **Command line sessions:** when you start `axol teleop` or `axol collect-data` from your own login, the sockets are in `/run/user/<your user ID>/axol-video` instead.
+- **Slow programs:** a program that falls behind misses frames. If it stops reading but stays connected, other programs reading that camera stop getting frames too.
+- **Between sessions:** the sockets are removed when a session ends. Connect again when the next one starts.
+
+If a camera's socket is missing during a session, check the session log for a line that says why its video isn't shared.

@@ -38,6 +38,7 @@ from .. import progress
 from ..utils import affinity
 from ..utils.logquiet import quiet_noisy_loggers
 from ..utils.network import local_ip
+from ..video.shared_video import SHARING_UNAVAILABLE
 from .config import TeleopCmdConfig, normalize_bool_flags, parse
 
 if TYPE_CHECKING:
@@ -207,6 +208,9 @@ def _start_video_relay(cfg: TeleopCmdConfig, stereo_set: set[int]) -> Any | None
             # fallback, which can't pack.
             if len(spec["eyes"]) == 2:
                 spec["stream_sbs"] = True
+        # Jog starts its relay here too, and has no such field.
+        if getattr(cfg, "share_camera_video", False):
+            spec["share_video"] = True
         specs[name] = spec
 
     relay = VideoRelayProcess(specs)
@@ -675,6 +679,8 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
                 ", ".join(relay.sources),
             )
         else:
+            if cfg.cameras and cfg.share_camera_video:
+                _logger.warning(SHARING_UNAVAILABLE)
             cameras = await asyncio.to_thread(_connect_zed_cameras, cfg, stereo_set)
             _register_zed_video(teleop, cameras)
             if not cameras:
