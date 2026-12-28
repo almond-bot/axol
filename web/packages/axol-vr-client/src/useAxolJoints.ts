@@ -5,6 +5,13 @@ import type { AxolJointState } from "./types"
 /** Latest joint push plus the local time (ms, `performance.now()`) it arrived. */
 export type AxolJointSample = AxolJointState & { receivedAt: number }
 
+function parseHead(head: unknown): AxolJointState["head"] {
+  const { pan, tilt } = (head ?? {}) as { pan?: unknown; tilt?: unknown }
+  return Number.isFinite(pan) && Number.isFinite(tilt)
+    ? { pan: pan as number, tilt: tilt as number }
+    : null
+}
+
 /**
  * Mirrors the teleop server's live joint state as a frame-readable ref.
  *
@@ -41,6 +48,7 @@ export function useAxolJoints(
           engaged: !!v.engaged,
           urdf: typeof v.urdf === "string" && v.urdf ? v.urdf : null,
           lift: typeof v.lift === "number" && Number.isFinite(v.lift) ? v.lift : null,
+          head: parseHead(v.head),
           pair:
             pair && typeof pair === "object" && typeof pair.width === "number"
               ? {

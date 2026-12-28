@@ -14,6 +14,8 @@ field is reachable from the CLI (draccus-style) or from a JSON/YAML file:
     axol teleop --left_channel null                   # disable the left arm
     axol teleop --arms false                           # drive just Jelly, arms untouched
     axol teleop --jelly.wheels false                   # leave attached wheels cold
+    axol teleop --head.follow false                    # keep the motorized head still
+    axol teleop --sim --head.simulate true             # simulate a motorized head
     axol teleop --config_path my_teleop.json          # whole-config file
     axol teleop --no_settings                          # ignore ~/.almond/settings.json
 
@@ -21,7 +23,9 @@ Jelly (x-drive base + telescoping lift) needs no enabling: the wheels are
 driven when their CAN interface (``can_alm_axol_b``) is present and the lift
 when its bus is, unless switched off with ``--jelly.wheels`` / ``--jelly.lift``
 (the control panel's Robot tab). Likewise the arms are skipped when their CAN
-interfaces are absent but Jelly's are present.
+interfaces are absent but Jelly's are present. A motorized head is driven when
+its motors answer on ``can_alm_axol_h`` and turns with the headset, unless
+switched off with ``--head.enabled false``.
 
 The robot's shared settings file (``~/.almond/settings.json``, the one the
 control panel edits) is applied by default beneath the config file and the
@@ -484,17 +488,25 @@ async def _run_jelly_only(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> Non
     config narrowed to the attached hardware (see :func:`select_hardware`);
     the rest of the ``jelly.*`` parameters (speeds, imu, ...) apply as usual.
     """
+    from ..robot.head import enable_or_warn, head_for_session
     from ..robot.jelly import Jelly
     from ..vr import VRServer
 
-    progress.plan(["jelly", "headset"])
+    head = await asyncio.to_thread(head_for_session, cfg.head)
+    progress.plan(["jelly", *(["head"] if head is not None else []), "headset"])
     progress.step("jelly")
     jelly = Jelly(jelly_cfg)
     server = VRServer(cfg.vr_server)
     server.set_mode("teleop")
+
     # apply_vr_frame is thread-safe and stops on frame.reset itself; with no
     # arms there is no reset trajectory to wait out (resetting stays False).
-    server.set_on_frame(jelly.apply_vr_frame)
+    def on_frame(frame: Any) -> None:
+        jelly.apply_vr_frame(frame)
+        if head is not None:
+            head.apply_vr_frame(frame)
+
+    server.set_on_frame(on_frame)
 
     await jelly.enable()
     imu_src = _wire_jelly_imu(cfg, jelly)
@@ -503,6 +515,9 @@ async def _run_jelly_only(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> Non
         "to stop); the arms are untouched"
     )
     try:
+        if head is not None:
+            progress.step("head")
+            head = await enable_or_warn(head)
         progress.step("headset")
         async with server:
             progress.ready()
@@ -510,7 +525,11 @@ async def _run_jelly_only(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> Non
     finally:
         if imu_src is not None:
             await asyncio.to_thread(imu_src.close)
-        await jelly.disable()
+        try:
+            await jelly.disable()
+        finally:
+            if head is not None:
+                await head.disable()
 
 
 async def _run(cfg: TeleopCmdConfig) -> None:
@@ -639,16 +658,21 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         from ..robot.jelly import Jelly
 
         jelly = Jelly(jelly_cfg)
+    from ..robot.head import head_for_session
+
+    head = await asyncio.to_thread(head_for_session, cfg.head, sim=cfg.sim)
     teleop = VRTeleop(
         robot,
         config=cfg.teleop,
         kinematics_config=cfg.kinematics,
         vr_server_config=cfg.vr_server,
         jelly=jelly,
+        head=head,
     )
     progress.plan(
         ["headset", "arms"]
         + (["jelly"] if jelly is not None else [])
+        + (["head"] if head is not None else [])
         + ["ik"]
         + (["cameras"] if cfg.cameras else [])
     )

@@ -7,6 +7,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import {
   ArrowDown,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   ChevronDown,
   CircleQuestionMark,
@@ -32,6 +34,7 @@ import { useToast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
 import {
   cancelJogMove,
+  centerHead,
   combineHold,
   describePlanError,
   DRIVE_KEYS,
@@ -46,6 +49,7 @@ import {
   planJogMove,
   useJogLink,
   withArmJog,
+  type HeadTurn,
   type JogArm,
   type JogFrame,
   type JogHold,
@@ -266,7 +270,7 @@ function JogButtons({
 
 const deg = (rad: number, digits = 1) => `${((rad * 180) / Math.PI).toFixed(digits)}°`
 
-/** One condensed table of everything moving: both arms, the lift and the base. */
+/** One condensed table of everything moving: the arms, lift, base and head. */
 function RobotStatus({
   state,
   activeArm,
@@ -279,6 +283,7 @@ function RobotStatus({
   const arms = state?.arms
   const lift = state?.lift
   const base = state?.base
+  const head = state?.head
   const row = "contents"
   const name = "text-white/50"
   const value = "text-right font-mono text-white/80 tabular-nums"
@@ -343,6 +348,20 @@ function RobotStatus({
         <span className={value}>
           {base ? base.command.map((c) => `${Math.round(c * 100)}`).join(" / ") + " %" : "–"}
         </span>
+        {head && (
+          <>
+            <span className={name}>Head pan / tilt</span>
+            <span data-testid="status-head" className={value}>
+              {deg(head.pan)} / {deg(head.tilt)}
+            </span>
+          </>
+        )}
+        {head?.fault && (
+          <span className="col-span-2 text-amber-300">
+            <Zap className="mr-1 inline size-3.5" />
+            The head stopped. {head.fault}
+          </span>
+        )}
         {base?.fault && (
           <span className="col-span-2 text-amber-300">
             <Zap className="mr-1 inline size-3.5" />A wheel is faulted.
@@ -389,6 +408,7 @@ export default function JogWorkspace({
   const pad = useRef<Vec3>([0, 0, 0])
   const turn = useRef<-1 | 0 | 1>(0)
   const lift = useRef<-1 | 0 | 1>(0)
+  const headTurn = useRef<HeadTurn>([0, 0])
   const armJog = useRef<JogTwist>([...NO_TWIST])
   // The drive keys held down, and what a game controller asks for (unscaled).
   const keys = useRef(new Set<string>())
@@ -417,7 +437,10 @@ export default function JogWorkspace({
       driveSpeed
     )
     const twist = armJog.current.some((v) => v !== 0) ? armJog.current : stickTwist.current
-    holdRef.current = withArmJog(base, arm, twist, jogFrame, jogSpeed)
+    holdRef.current = {
+      ...withArmJog(base, arm, twist, jogFrame, jogSpeed),
+      head: headTurn.current,
+    }
     setOtherDrive((shown) =>
       shown.pad[0] === other.pad[0] &&
       shown.pad[1] === other.pad[1] &&
@@ -432,12 +455,13 @@ export default function JogWorkspace({
   const { state, error: linkError, preview, requestPreview } = useJogLink(true, holdRef)
 
   // Let go of everything when the window loses focus: a missed pointer-up
-  // must never leave the base, lift or an arm running.
+  // must never leave the base, lift, head or an arm running.
   useEffect(() => {
     const releaseAll = () => {
       pad.current = [0, 0, 0]
       turn.current = 0
       lift.current = 0
+      headTurn.current = [0, 0]
       armJog.current = [...NO_TWIST]
       keys.current.clear()
       stick.current = NO_DRIVE
@@ -579,13 +603,20 @@ export default function JogWorkspace({
   const armLimited = Boolean(state?.armJog?.[arm]?.limited)
   const canDrive = running && Boolean(baseState)
   const canLift = running && Boolean(liftState)
+  const headState = state?.head ?? null
+  const canTurnHead = running && headState !== null && !headState.fault
+  const turnHead = (turn: HeadTurn, held: boolean) => {
+    headTurn.current = held ? turn : [0, 0]
+    pushHold()
+  }
   // A connected controller: its id, "" for one without the standard layout,
   // or null; and what its sticks control.
   const [gamepad, setGamepad] = useState<string | null>(null)
   const [gamepadMode, setGamepadMode] = useState<GamepadMode>("drive")
 
   // The controls, one tab at a time. The keyboard and a controller work on
-  // every tab. The lift and the base only exist on Axol on Jelly.
+  // every tab. The lift and the base only exist on Axol on Jelly, and the
+  // head only on an Axol that has one attached.
   const controlTabs: { key: ControlTab; label: string }[] = [
     { key: "arm", label: "Arm move" },
     { key: "jog", label: "Jog gripper" },
@@ -595,6 +626,7 @@ export default function JogWorkspace({
           { key: "drive" as const, label: "Drive" },
         ]
       : []),
+    ...(headState ? [{ key: "head" as const, label: "Head" }] : []),
   ]
   const [tab, setTab] = useState<ControlTab>(loadControlTab)
   const shownTab = controlTabs.some((t) => t.key === tab) ? tab : "arm"
@@ -1081,6 +1113,48 @@ export default function JogWorkspace({
               </div>
             )}
 
+            {shownTab === "head" && headState && (
+              <div role="tabpanel" aria-label="Head" className="flex flex-col gap-4">
+                <p className="text-xs text-white/50">
+                  Hold a button to turn the head. It stops when you let go.
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <HoldButton
+                    label="Left"
+                    icon={<ArrowLeft />}
+                    disabled={!canTurnHead}
+                    onHold={(held) => turnHead([1, 0], held)}
+                  />
+                  <HoldButton
+                    label="Right"
+                    icon={<ArrowRight />}
+                    disabled={!canTurnHead}
+                    onHold={(held) => turnHead([-1, 0], held)}
+                  />
+                  <HoldButton
+                    label="Up"
+                    icon={<ArrowUp />}
+                    disabled={!canTurnHead}
+                    onHold={(held) => turnHead([0, 1], held)}
+                  />
+                  <HoldButton
+                    label="Down"
+                    icon={<ArrowDown />}
+                    disabled={!canTurnHead}
+                    onHold={(held) => turnHead([0, -1], held)}
+                  />
+                </div>
+                <Button
+                  variant="outline"
+                  disabled={!canTurnHead}
+                  onClick={() => centerHead().catch((error: Error) => toast.error(error.message))}
+                >
+                  <House />
+                  Look straight ahead
+                </Button>
+              </div>
+            )}
+
             {shownTab === "drive" && (
               <div role="tabpanel" aria-label="Drive" className="flex flex-col gap-4">
                 <p className="text-xs text-white/50">
@@ -1142,13 +1216,15 @@ export default function JogWorkspace({
   )
 }
 
-type ControlTab = "arm" | "jog" | "lift" | "drive"
+const CONTROL_TABS = ["arm", "jog", "lift", "drive", "head"] as const
+type ControlTab = (typeof CONTROL_TABS)[number]
 const CONTROL_TAB_KEY = "axolJogTab"
 
 function loadControlTab(): ControlTab {
   try {
     const saved = localStorage.getItem(CONTROL_TAB_KEY)
-    if (saved === "arm" || saved === "jog" || saved === "lift" || saved === "drive") return saved
+    const tab = CONTROL_TABS.find((key) => key === saved)
+    if (tab) return tab
   } catch {
     // Storage can be blocked; start on the first tab.
   }

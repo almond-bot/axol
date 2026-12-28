@@ -1980,13 +1980,18 @@ class IdentifyAdapterTest(unittest.TestCase):
             setup._probe_wheels(setup.CAN_BASE)
 
         match = captured["match"]
-        reply = bytes([0x02, 0x00, 0x33, 60, 0, 0, 0, 0])
-        self.assertTrue(match(0x12, reply))
+        reply = bytes([0x03, 0x00, 0x33, 60, 0, 0, 0, 0])
+        self.assertTrue(match(0x13, reply))
         self.assertFalse(match(setup._JELLY_STATUS_ID, reply))
         self.assertFalse(match(0x11, reply))
+        # The head's pan and tilt motors are Damiaos at 0x01 and 0x02: they
+        # never make a bus the wheels'.
+        for motor_id in (0x01, 0x02):
+            head = bytes([motor_id, 0x00, 0x33, 60, 0, 0, 0, 0])
+            self.assertFalse(match(0x10 + motor_id, head))
         self.assertEqual(
             [can_id for can_id, _data in captured["frames"]],
-            [setup._DAMIAO_CFG_ID] * 4,
+            [setup._DAMIAO_CFG_ID] * 2,
         )
 
 

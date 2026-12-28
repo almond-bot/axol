@@ -54,7 +54,7 @@ The buttons above the motor cards run these commands:
 
 In these tools, **Bus** picks the motor's arm. For a motor on a test stand, pick its CAN interface, such as `can0`, instead.
 
-**Set zero position** has two tabs. **Specific motor** zeroes one motor. **Guided** zeroes a whole arm, so it shows **Arm** in place of **Bus** and lists only the left and right arms. Pick one before you press **Run**. See [`motor.set-zero-pos`](/cli/motor-set-zero-pos#from-the-control-panel) for the steps.
+**Set zero position** has three tabs. **Specific motor** zeroes one motor. **Guided** zeroes a whole arm, so it shows **Arm** in place of **Bus** and lists only the left and right arms. **Head** zeroes the motorized head. Pick one before you press **Run**. See [`motor.set-zero-pos`](/cli/motor-set-zero-pos#from-the-control-panel) for the steps.
 
 Mantis grippers calibrate themselves, so Mantis has no zeroing. To restore a saved configuration file, run [`motor.restore-config`](/cli/motor-restore-config) in a terminal.
 

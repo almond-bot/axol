@@ -42,6 +42,8 @@ from ..lerobot.robot.config_axol import AxolRobotConfig
 from ..mantis.relative import quat_xyzw_to_rotvec
 from ..mantis.smoothing import rotvec_to_quat_xyzw
 from ..robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
+from ..robot.head import HeadConfig, hold_straight_ahead
+from ..robot.head import release as release_head
 from ..robot.start_pose import StartPoseError, check_start_pose
 from ..utils.logquiet import quiet_noisy_loggers
 from .config import LogLevel, parse
@@ -137,6 +139,9 @@ class ReplayDatasetConfig:
     repo_id: str
     episode: int
     robot_config: RobotConfig = field(default_factory=_default_robot_config)
+    # The motorized head, when one is attached. It looks straight ahead for the
+    # whole run: a replay plays the arms only.
+    head: HeadConfig = field(default_factory=HeadConfig)
     root: str | None = None
     # Playback rate. ``0`` (the default) replays at the dataset's recorded fps,
     # reproducing the original timing; set a positive value to override it.
@@ -614,6 +619,7 @@ def _run(cfg: ReplayDatasetConfig, stop_event: "threading.Event | None" = None) 
         return result
 
     session_error: BaseException | None = None
+    head: Any = None
     try:
         _logger.info("Connecting robot...")
         if recorded_cartesian:
@@ -628,6 +634,8 @@ def _run(cfg: ReplayDatasetConfig, stop_event: "threading.Event | None" = None) 
         except StartPoseError:
             robot.hold_on_disconnect()
             raise
+
+        head = hold_straight_ahead(cfg.head)
 
         # A Cartesian dataset resolves each recorded EE pose to joints via IK in
         # send_action. Build that solver now so its one-time JIT warmup overlaps
@@ -746,6 +754,7 @@ def _run(cfg: ReplayDatasetConfig, stop_event: "threading.Event | None" = None) 
                 reset_controller.hold_where_stopped(robot)
 
         _logger.info("Stopping.")
+        release_head(head)
         disconnect_failure = _cleanup_replay_robot(
             playback_stopped=playback_stopped,
             cleanup=robot.disconnect,

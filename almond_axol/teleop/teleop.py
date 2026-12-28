@@ -51,6 +51,7 @@ from ..robot.base import (
     mark_hardware_cleanup_uncertain,
 )
 from ..robot.control import ContactWatchdog
+from ..robot.head import Head, enable_or_warn
 from ..robot.jelly import Jelly
 from ..robot.start_pose import StartPoseError, check_start_pose
 from ..teleop_activity import TeleopActivityMarker
@@ -138,6 +139,7 @@ class VRTeleop:
         vr_server_config:  VR WebSocket server parameters (port, TLS certs).
         jelly:              Jelly (x-drive base + lift) for robots that
                            have one; ``None`` for a static base.
+        head:              Motorized head for robots that have one, or ``None``.
 
     Each config left ``None`` is built from the robot's shared settings
     (``~/.almond/settings.json`` — the file the control panel and the
@@ -145,6 +147,9 @@ class VRTeleop:
     defaults, so an SDK session runs the same teleop parameters as
     ``axol teleop``. Pass a config explicitly to override it.
     """
+
+    # The motorized head, or None without one.
+    _head: Head | None = None
 
     def __init__(
         self,
@@ -154,6 +159,7 @@ class VRTeleop:
         kinematics_config: KinematicsConfig | None = None,
         vr_server_config: VRServerConfig | None = None,
         jelly: Jelly | None = None,
+        head: Head | None = None,
     ) -> None:
         """Construct the teleoperation session.
 
@@ -176,6 +182,10 @@ class VRTeleop:
                                Deflection is the deadman — Jelly is active
                                whenever a stick leaves its deadzone,
                                independent of the arm engage toggle.
+            head:              The motorized head, not yet started, or
+                               ``None`` for a fixed one. It turns with the
+                               operator's headset, engaged or not. A head that
+                               fails to start is reported and left out.
         """
         # Direct Python control-loop teleop is no longer supported. Keep this guard at
         # the reusable API boundary so custom callers cannot silently bypass
@@ -229,6 +239,7 @@ class VRTeleop:
             )
         self._robot = robot
         self._jelly = jelly
+        self._head = head
         self._config = config
         self._kinematics_config = kinematics_config
         self._vr_server = VRServer(vr_server_config)
@@ -254,7 +265,7 @@ class VRTeleop:
         )
         # Live session settings (box mode, re-engage, grip force, …): applied
         # from `set` messages off any client, published back as `settings`.
-        self._live = LiveSettings(self._core, robot, self._publish_settings)
+        self._live = LiveSettings(self._core, robot, self._publish_settings, head)
         self._vr_server.set_on_setting(self._live.apply)
 
         self._parent_conn: multiprocessing.connection.Connection | None = None
@@ -470,6 +481,12 @@ class VRTeleop:
             # runs on this event loop.
             progress.step("jelly")
             await self._jelly.enable()
+        if self._head is not None:
+            progress.step("head")
+            head = await enable_or_warn(self._head)
+            if head is None:
+                self._head = None
+                self._live.set_head(None)
 
         self._core.set_initial_grips(
             pos_l[7] if pos_l is not None else None,
@@ -577,6 +594,12 @@ class VRTeleop:
             except BaseException as exc:  # finish the arm shutdown too
                 _logger.exception("Jelly disable failed")
                 hardware_failures.append(("jelly", exc))
+        if self._head is not None:
+            try:
+                await self._head.disable()
+            except BaseException as exc:  # finish the arm shutdown too
+                _logger.exception("head disable failed")
+                hardware_failures.append(("head", exc))
         try:
             if hold:
                 await self._robot.disconnect()  # type: ignore[attr-defined]
@@ -1252,6 +1275,7 @@ class VRTeleop:
             out,
             self._robot,
             lift=self._jelly.lift_raised if self._jelly is not None else None,
+            head=self._head,
         )
         self._core.maybe_broadcast_haptics(self._robot)
         return out[:8], out[8:]
@@ -1312,6 +1336,11 @@ class VRTeleop:
                 sticks,
                 resetting=self._core.is_resetting or self._core.is_parking,
                 box_mode=self._core.box_mode,
+            )
+        if self._head is not None:
+            self._head.apply_vr_frame(
+                frame,
+                resetting=self._core.is_resetting or self._core.is_parking,
             )
 
     # ------------------------------------------------------------------

@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 
+from ..robot.head import AXES, Head, enable_or_warn
 from ..robot.jelly import JellyConfig
 from ..robot.lift import JOG_SPEED
 from .sim import LIFT_FULL_TRAVEL_S, BaseSim, LiftSim, body_velocity
@@ -36,6 +37,21 @@ def _lift_dict(raised: float | None, velocity: float, moving: bool) -> dict[str,
     return {"raised": raised, "velocity": velocity, "moving": moving}
 
 
+def _head_dict(head: Head | None) -> dict[str, Any] | None:
+    if head is None or not (head.running or head.fault):
+        return None
+    position, target = head.position, head.target
+    config = head.config
+    return {
+        "pan": position.pan,
+        "tilt": position.tilt,
+        "targetPan": target.pan,
+        "targetTilt": target.tilt,
+        "limits": {axis: list(config.limits(axis)) for axis in AXES},
+        "fault": head.fault,
+    }
+
+
 class SimBackend:
     """Kinematic arms plus the Jelly lift and base models.
 
@@ -47,7 +63,14 @@ class SimBackend:
     connects_arms = True
     has_arms = True
 
-    def __init__(self, robot_model: str, jelly: JellyConfig | None = None) -> None:
+    def __init__(
+        self,
+        robot_model: str,
+        jelly: JellyConfig | None = None,
+        head: Head | None = None,
+    ) -> None:
+        self._head = head
+        self._head_jogging = False
         mobile = robot_model in MOBILE_MODELS
         self.has_lift = mobile
         self.has_base = mobile
@@ -57,10 +80,11 @@ class SimBackend:
         self._left, self._right = _rest_pose()
 
     async def start(self) -> None:
-        return None
+        self._head = await enable_or_warn(self._head)
 
     async def stop(self) -> None:
-        return None
+        if self._head is not None:
+            await self._head.disable()
 
     async def arm_positions(self) -> tuple[np.ndarray, np.ndarray]:
         return self._left.copy(), self._right.copy()
@@ -94,6 +118,22 @@ class SimBackend:
             "estimated": False,
         }
 
+    def jog_head(self, command: tuple[float, float]) -> None:
+        if self._head is None:
+            return
+        if any(command):
+            self._head.jog(*command)
+        elif self._head_jogging:
+            self._head.jog(0.0, 0.0)
+        self._head_jogging = any(command)
+
+    def center_head(self) -> None:
+        if self._head is not None:
+            self._head.look_forward()
+
+    def head_state(self) -> dict[str, Any] | None:
+        return _head_dict(self._head)
+
 
 class HardwareBackend:
     """The arms through the realtime core, the lift and base through Jelly.
@@ -108,6 +148,7 @@ class HardwareBackend:
         self,
         axol: Any | None,
         jelly: Any | None,
+        head: Head | None = None,
     ) -> None:
         """
         Args:
@@ -115,7 +156,12 @@ class HardwareBackend:
                    leave the arms alone.
             jelly: An unenabled :class:`~almond_axol.robot.jelly.Jelly`, or
                    None when this robot has no Jelly.
+            head:  A motorized :class:`~almond_axol.robot.head.Head` that
+                   isn't started, or None. One that won't start is left out,
+                   unless it is all there is to jog.
         """
+        self._head = head
+        self._head_jogging = False
         self._axol = axol
         self._jelly = jelly
         self._axol_open = False
@@ -126,6 +172,10 @@ class HardwareBackend:
     @property
     def connects_arms(self) -> bool:
         return self._axol is not None
+
+    @property
+    def connects_jelly(self) -> bool:
+        return self._jelly is not None
 
     @property
     def has_arms(self) -> bool:
@@ -155,8 +205,23 @@ class HardwareBackend:
                 await self.stop()
                 raise
             self._jelly_open = True
+        if self._head is None:
+            return
+        try:
+            if self._axol is None and self._jelly is None:
+                await self._head.enable()
+            else:
+                self._head = await enable_or_warn(self._head)
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
+        if self._head is not None:
+            try:
+                await self._head.disable()
+            except Exception:  # noqa: BLE001 - still release the rest
+                _logger.warning("jog: head shutdown failed", exc_info=True)
         if self._jelly is not None and self._jelly_open:
             self._jelly_open = False
             try:
@@ -234,3 +299,19 @@ class HardwareBackend:
             "estimated": True,
             "fault": bool(jelly.wheel_fault),
         }
+
+    def jog_head(self, command: tuple[float, float]) -> None:
+        if self._head is None:
+            return
+        if any(command):
+            self._head.jog(*command)
+        elif self._head_jogging:
+            self._head.jog(0.0, 0.0)
+        self._head_jogging = any(command)
+
+    def center_head(self) -> None:
+        if self._head is not None:
+            self._head.look_forward()
+
+    def head_state(self) -> dict[str, Any] | None:
+        return _head_dict(self._head)

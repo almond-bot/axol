@@ -12,7 +12,14 @@ import { initialPoseSequence, nextPoseSequence } from "./poseSequence"
 import type { PoseSequence } from "./poseSequence"
 import { webxrCanControlPose, webxrCanControlRecording } from "./sessionAuthority"
 import { AxolState, parseAxolAlert } from "./types"
-import type { AxolAlert, AxolMode, AxolPoseMode, AxolPoseSourceKind, ConfirmAction } from "./types"
+import type {
+  AxolAlert,
+  AxolHeadNeutral,
+  AxolMode,
+  AxolPoseMode,
+  AxolPoseSourceKind,
+  ConfirmAction,
+} from "./types"
 
 const L_ELBOW_JOINT = "left-arm-lower" as XRBodyJoint
 const R_ELBOW_JOINT = "right-arm-lower" as XRBodyJoint
@@ -79,6 +86,7 @@ export function AxolVRClient({
   onDiscardSaves,
   onAlert,
   onBothStickClick,
+  headNeutralRef,
   onExit,
 }: {
   wsRef: RefObject<WebSocket | null>
@@ -119,6 +127,9 @@ export function AxolVRClient({
   // shortcut for toggling box mode (the app sends the `set` message, see
   // useAxolSettings). Only fires while presenting with both controllers.
   onBothStickClick?: () => void
+  // The gaze that means straight ahead for the robot's motorized head (see
+  // AxolHeadNeutral). Read every frame and sent with the headset's own pose.
+  headNeutralRef?: RefObject<AxolHeadNeutral | null>
   onExit?: () => void
 }) {
   const { gl } = useThree()
@@ -566,6 +577,18 @@ export function AxolVRClient({
     const l_elbow = trackedLeftElbow ?? l_ee.position
     const r_elbow = trackedRightElbow ?? r_ee.position
 
+    // The headset's own pose turns the robot's motorized head.
+    const viewer = frame.getViewerPose(refSpace)?.transform
+    const head = viewer && {
+      position: { x: viewer.position.x, y: viewer.position.y, z: viewer.position.z },
+      quaternion: {
+        x: viewer.orientation.x,
+        y: viewer.orientation.y,
+        z: viewer.orientation.z,
+        w: viewer.orientation.w,
+      },
+    }
+
     const l_grip = 1 - (leftSource?.gamepad?.buttons[0]?.value ?? 0)
     const r_grip = 1 - (rightSource?.gamepad?.buttons[0]?.value ?? 0)
     const l_lock = (leftSource?.gamepad?.buttons[1]?.value ?? 0) >= 1.0
@@ -614,6 +637,9 @@ export function AxolVRClient({
       // A held: in box mode, stows the box against the chest. Data collection
       // keeps A for recording, so it is sent only in plain teleop.
       stow: aPressed && !canRecord,
+      head,
+      head_neutral_yaw: headNeutralRef?.current?.yaw,
+      head_neutral_pitch: headNeutralRef?.current?.pitch,
       seq: nextPoseSequence(seqRef.current!),
       // One logical identity across USB, WebRTC, and network WebSocket. The
       // server de-dupes the shared sequence globally and can keep this Quest

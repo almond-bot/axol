@@ -481,7 +481,9 @@ export function ActionDialog({
   const mode = modes?.find((m) => m.key === modeKey) ?? null
 
   const allFields = useMemo(() => flattenFields(spec.schema), [spec])
-  const busMode = busOptions != null && allFields.some((f) => f.key === "arm")
+  // A mode that hides the arm (the head) knows its own bus, so it has no picker.
+  const armHidden = Boolean(mode?.hideKeys?.includes("arm"))
+  const busMode = busOptions != null && !armHidden && allFields.some((f) => f.key === "arm")
   // An arm-only mode (guided zeroing walks a whole arm) offers just the arms.
   const armOnly = Boolean(mode?.armOnly)
   const shownBusOptions = useMemo(
@@ -499,9 +501,9 @@ export function ActionDialog({
       ...(mode?.presetArgs ?? {}),
     }
     // The bus picker decides the arm (or replaces it with an interface).
-    if (busMode) delete merged.arm
+    if (busMode || armHidden) delete merged.arm
     return merged
-  }, [presetArgs, mode, busMode])
+  }, [presetArgs, mode, busMode, armHidden])
   const hidden = useMemo(
     () =>
       new Set([

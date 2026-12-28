@@ -11,7 +11,7 @@ With `--sim`, nothing touches the hardware. The lift and Jelly are simulated wit
 
 With `--arms false`, Jog drives only Jelly and never connects to the arms. The same happens when Jelly is attached but the arm hub is not.
 
-This command is configured through draccus (see [Command configuration](/cli/configuration)). Arm gains and stiffness are on the nested `axol` config, the same settings gravity compensation uses. The lift and Jelly use the shared `jelly` settings, the same as teleop.
+This command is configured through draccus (see [Command configuration](/cli/configuration)). Arm gains and stiffness are on the nested `axol` config, the same settings gravity compensation uses. The lift and Jelly use the shared `jelly` settings, the same as teleop. The [motorized head](/guides/vr-interface#motorized-head) uses the shared `head` settings.
 
 | Flag | Description |
 |---|---|

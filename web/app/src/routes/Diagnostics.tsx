@@ -1147,7 +1147,7 @@ export default function Diagnostics() {
           description:
             "Set one motor's zero to its current position and save it to flash. " +
             "Damiao motors need a power cycle afterwards.",
-          hideKeys: ["guided", "joints"],
+          hideKeys: ["guided", "joints", "head"],
         },
         {
           key: "guided",
@@ -1159,7 +1159,17 @@ export default function Diagnostics() {
             "for Continue. On Jelly with a safety board, after the last joint it asks you " +
             "to press Power-cycle Axol so the new wrist zeros take effect.",
           presetArgs: { guided: true },
-          hideKeys: ["id", "type"],
+          hideKeys: ["id", "type", "head"],
+        },
+        {
+          key: "head",
+          label: "Head",
+          description:
+            "Zero the motorized head against two of its end stops: left for pan and " +
+            "down for tilt. Each step shows instructions and waits for Continue. Turn " +
+            "Axol's power off and on afterwards so the new zeros take effect.",
+          presetArgs: { head: true, guided: true },
+          hideKeys: ["arm", "channel", "id", "type", "joints"],
         },
       ],
     },

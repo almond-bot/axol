@@ -10,7 +10,8 @@ simulated with the real controllers' speeds and ramps.
 
 Like teleop, a robot with Jelly attached and no arm hub jogs just Jelly, and
 ``--arms false`` (the Robot tab's "Axol arms" switch) leaves the arms
-untouched even when the hub is plugged in.
+untouched even when the hub is plugged in. A motorized head turns while a
+button is held.
 
 The session is started and stopped by the control panel (``axol serve``),
 which owns the page's connection to it. Run it from the panel.
@@ -79,9 +80,11 @@ def build_session(cfg: JogCmdConfig) -> Any:
     from ..jog.backends import HardwareBackend, SimBackend
     from ..jog.planner import JogPlanner
     from ..jog.servo import JogLimits
+    from ..robot.head import HeadConfig, head_for_session
     from ..robot.jelly import JellyConfig
     from ..settings import shared_config
 
+    head = head_for_session(shared_config(HeadConfig, "teleop", "head"), sim=cfg.sim)
     jelly_cfg = shared_config(JellyConfig, "teleop", "jelly")
     kinematics = cfg.kinematics
     apply_mantis_kinematics_profile(kinematics)
@@ -113,7 +116,7 @@ def build_session(cfg: JogCmdConfig) -> Any:
                 "--arms true), or turn off sim."
             )
         model = resolve_robot_model(kinematics.robot_model, mount=kinematics.mount)
-        backend: Any = SimBackend(model, jelly_cfg)
+        backend: Any = SimBackend(model, jelly_cfg, head)
     else:
         from ..robot import Axol
         from ..robot.jelly import Jelly, detect_jelly
@@ -131,7 +134,7 @@ def build_session(cfg: JogCmdConfig) -> Any:
                 ", ".join(c for c in channels if c),
             )
             arms = False
-        if not arms and detected is None:
+        if not arms and detected is None and head is None:
             if not cfg.arms:
                 problem = "Axol arms is off"
                 fix = "Turn on Axol arms in Settings (or pass --arms true)"
@@ -152,7 +155,7 @@ def build_session(cfg: JogCmdConfig) -> Any:
             else None
         )
         jelly = Jelly(detected) if detected is not None else None
-        backend = HardwareBackend(axol, jelly)
+        backend = HardwareBackend(axol, jelly, head)
 
     from ..jog.session import JogSession
 

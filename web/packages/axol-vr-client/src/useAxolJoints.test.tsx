@@ -49,6 +49,7 @@ describe("useAxolJoints", () => {
     expect(s.engaged).toBe(true)
     expect(s.urdf).toBeNull()
     expect(s.lift).toBeNull()
+    expect(s.head).toBeNull()
     expect(s.pair).toEqual({
       aligned: true,
       width: 0.3,
@@ -64,10 +65,18 @@ describe("useAxolJoints", () => {
     await act(async () => root.render(<Probe ws={ws} />))
     ws.push({
       type: "joints",
-      value: { q: {}, engaged: false, urdf: "axol_jelly.urdf", lift: 0.25, pair: null },
+      value: {
+        q: {},
+        engaged: false,
+        urdf: "axol_jelly.urdf",
+        lift: 0.25,
+        head: { pan: 0.4, tilt: -0.1 },
+        pair: null,
+      },
     })
     expect(ref!.current!.urdf).toBe("axol_jelly.urdf")
     expect(ref!.current!.lift).toBe(0.25)
+    expect(ref!.current!.head).toEqual({ pan: 0.4, tilt: -0.1 })
   })
 
   it("drops a pair without a width and ignores pushes without joints", async () => {

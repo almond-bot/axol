@@ -5,7 +5,7 @@ operation's thread. The control panel reaches it through the serve app,
 from other threads, with three kinds of request:
 
 - **Hold commands** (:meth:`JogSession.hold`): the base velocity, lift
-  direction and gripper jog twists for the buttons currently held. The page
+  direction, head turns and gripper jog twists for the buttons currently held. The page
   sends them continuously while it is connected, zeros included, the way a
   headset streams teleop frames. A release ramps the base, lift and arms
   down like the real controllers; a page that stops sending (closed,
@@ -101,6 +101,17 @@ class JogBackend(Protocol):
 
     def lift_state(self) -> dict[str, Any] | None: ...
     def base_state(self) -> dict[str, Any] | None: ...
+    def jog_head(self, command: tuple[float, float]) -> None:
+        """Turn the head while held: pan (left) and tilt (up), each -1..1."""
+        ...
+
+    def center_head(self) -> None:
+        """Turn the head back to straight ahead."""
+        ...
+
+    def head_state(self) -> dict[str, Any] | None:
+        """The head's angles in rad, or None without a head."""
+        ...
 
 
 _NO_TWIST = (0.0,) * 6
@@ -108,7 +119,8 @@ _NO_TWIST = (0.0,) * 6
 
 @dataclass(frozen=True)
 class HoldCommand:
-    """What one page is holding: base velocity, lift direction, gripper jogs.
+    """What one page is holding: base velocity, lift direction, gripper jogs
+    and head turns (pan to the left and tilt up, each -1..1).
 
     ``left`` / ``right`` are each gripper's jog twist, ``(x, y, z, roll,
     pitch, yaw)`` in -1..1, in ``frame`` and scaled by ``speed`` (0..1).
@@ -122,6 +134,7 @@ class HoldCommand:
     right: tuple[float, ...] = _NO_TWIST
     frame: Frame = "torso"
     speed: float = 1.0
+    head: tuple[float, float] = (0.0, 0.0)
 
     @property
     def base(self) -> tuple[float, float, float, int]:
@@ -130,7 +143,7 @@ class HoldCommand:
 
     @property
     def engaged(self) -> bool:
-        return any(v != 0 for v in (*self.base, *self.left, *self.right))
+        return any(v != 0 for v in (*self.base, *self.left, *self.right, *self.head))
 
 
 _IDLE = HoldCommand()
@@ -288,6 +301,7 @@ class JogSession:
         arms: dict[str, Any] | None = None,
         frame: str = "torso",
         speed: float = 1.0,
+        head: Any = None,
     ) -> None:
         """Latch ``source``'s held controls.
 
@@ -295,6 +309,7 @@ class JogSession:
         the lift direction. ``arms`` maps ``"left"`` / ``"right"`` to that
         gripper's jog twist, ``(x, y, z, roll, pitch, yaw)`` in -1..1, in
         ``frame`` (``"torso"`` or ``"gripper"``), scaled by ``speed`` (0..1).
+        ``head`` is ``(pan, tilt)``, each -1..1, positive left and up.
 
         Each connected page is its own source. Everything follows the source
         that most recently started holding something, so a second page
@@ -314,6 +329,13 @@ class JogSession:
             if not _finite(speed):
                 raise JogError("The jog speed must be a finite number.")
             left, right = _twist(arms.get("left")), _twist(arms.get("right"))
+            head = (0.0, 0.0) if head is None else head
+            if (
+                not isinstance(head, (list, tuple))
+                or len(head) != 2
+                or not all(_finite(v) for v in head)
+            ):
+                raise JogError("A head jog needs two finite numbers: pan and tilt.")
         except JogError:
             self.release(source)
             raise
@@ -334,8 +356,15 @@ class JogSession:
                 right,
                 frame,  # type: ignore[arg-type]
                 max(0.0, min(1.0, float(speed))),
+                (clamp(head[0]), clamp(head[1])),
             ),
         )
+
+    def center_head(self) -> None:
+        """Turn the head back to straight ahead."""
+        if self._backend.head_state() is None:
+            raise JogError("The head is not connected.")
+        self._backend.center_head()
 
     def release(self, source: str = "page") -> None:
         """``source`` let go of every control."""
@@ -580,10 +609,12 @@ class JogSession:
             "tips": tips,
             "lift": self._backend.lift_state(),
             "base": self._backend.base_state(),
+            "head": self._backend.head_state(),
             "hold": {
                 "active": hold is not None,
                 "drive": list((hold or _IDLE).base[:3]),
                 "lift": (hold or _IDLE).lift,
+                "head": list((hold or _IDLE).head),
                 "arms": {
                     "left": list((hold or _IDLE).left),
                     "right": list((hold or _IDLE).right),
@@ -621,7 +652,13 @@ class JogSession:
 
         backend = self._backend
         # A Jelly-only run connects to Jelly instead of the arms.
-        connect = "arms" if backend.connects_arms else "jelly"
+        connect = (
+            "arms"
+            if backend.connects_arms
+            else "jelly"
+            if getattr(backend, "connects_jelly", True)
+            else "head"
+        )
         progress.plan([connect, "ik"])
         progress.step(connect)
         threading.Thread(
@@ -654,6 +691,7 @@ class JogSession:
                 # A late tick moves the arms at most two ticks' worth.
                 await self._step_arms(hold, min(elapsed, 2.0 * dt))
                 backend.drive(None if hold is None else hold.base, elapsed)
+                backend.jog_head((0.0, 0.0) if hold is None else hold.head)
                 if tick % max(1, round(self._rate / 15)) == 0:
                     self._refresh_tips()
                 tick += 1

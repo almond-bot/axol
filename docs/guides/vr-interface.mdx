@@ -304,6 +304,20 @@ You can change these settings during a session. Open them with the **Settings** 
 
 The box mode settings appear only with the parcel gripper. Sessions start with the values from the command line or the control panel's saved settings. Changes made here last for the current session only.
 
+## Motorized head
+
+If Axol has the motorized head, it turns with your headset. Look left, right, up or down and the head camera looks the same way. The overhead camera screen moves with it, so it stays in front of you.
+
+- Straight ahead is the direction of the overhead camera screen. Recenter the view or move the screen to change it.
+- The head turns up to 75° to each side, 35° up and 55° down. If you look further, it waits at the limit.
+- Pressing **X** to return to rest also turns the head to look straight ahead.
+- If tracking data stops, the head holds its last direction.
+- To keep the head looking straight ahead, turn off **Head follows you** in the headset's settings. The control panel's **Head** settings have the same switch, which sets how each session starts.
+
+If the head stops because of a fault, the arms keep working. Restart the session to use the head again. If it reports that it isn't zeroed, [zero the head](/cli/motor-set-zero-pos#motorized-head).
+
+A policy, a replay and DAgger keep the head looking straight ahead. In DAgger you can turn on **Head follows you** during the session.
+
 <a id="jelly"></a>
 
 ## Jelly

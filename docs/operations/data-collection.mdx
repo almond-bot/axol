@@ -299,6 +299,21 @@ Each frame then has an `observation.jelly` column next to `observation.state`:
 
 The session won't start unless Jelly's wheels and lift are both on and reporting. If the lift has never been homed, run **Home the lift** first. Keep the setting the same for every session that adds to one dataset.
 
+## Record the head
+
+When Axol has the motorized head, each frame also records where the head looks. It is on by default. To leave it out, turn off **Record head** in the **Recording** settings (`--record_head false` on the command line).
+
+| Column | Names | Value |
+|---|---|---|
+| `observation.head` | `head_pan.pos`, `head_tilt.pos` | Measured angles in radians. `0` is straight ahead, positive pan is left and positive tilt is up. |
+| `observation.head_target` | `head_pan.target`, `head_tilt.target` | Angles the head was told to turn to. |
+
+`observation.state` and `action` don't change. Run Policy keeps the head looking straight ahead, so a policy can't move the head. If you train a policy that uses the head camera, turn off **Head follows you** while you collect, so that the view matches.
+
+- A dataset that was started without the head stays without these columns when you add episodes to it.
+- A dataset that has these columns needs the head attached to add episodes.
+- If the head stops because of a fault, the next take won't start until you restart the session.
+
 ## Record MCAP instead
 
 To save each episode as an MCAP file with video, joint states, calibration and transforms, set **Recording format** to `mcap` in the **Recording** settings. See [MCAP Recording](/operations/mcap).

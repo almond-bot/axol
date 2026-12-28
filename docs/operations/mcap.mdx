@@ -85,6 +85,9 @@ These takes still leave no file:
 | `/ee_target/left`, `/ee_target/right` | `geometry_msgs/PoseStamped` | 120 Hz | Commanded pose of `left_tcp` / `right_tcp`, in the `root` frame. It is computed from `/joint_command`, so it is in the same terms as `/ee_pose`. |
 | `/teleop/left/pose`, `/teleop/right/pose` | `geometry_msgs/PoseStamped` | Headset rate | Controller poses as the headset sent them, in the headset's tracking space (`vr_world`). |
 | `/teleop/joy` | `sensor_msgs/Joy` | Headset rate | Grips, thumbsticks and buttons. See [Teleop input](#teleop-input). |
+| `/teleop/head/pose` | `geometry_msgs/PoseStamped` | Headset rate | The headset's pose, in `vr_world`. |
+| `/head/joint_states` | `sensor_msgs/JointState` | About 100 Hz | Measured pan and tilt of the motorized head (`head_pan_0`, `head_tilt_0`), in radians. `0` is straight ahead. |
+| `/head/joint_command` | `sensor_msgs/JointState` | About 100 Hz | Pan and tilt the head was told to turn to. |
 | `/base/odom` | `nav_msgs/Odometry` | 50 Hz | Jelly's pose and velocity, worked out from its wheels. |
 | `/base/wheel_states` | `sensor_msgs/JointState` | 50 Hz | Jelly's wheel angles (rad, zero at the start of the episode) and speeds. |
 | `/base/lift` | `sensor_msgs/JointState` | On change, and once a second | Jelly's lift (`lift`): how far each of its two stages has lowered from fully raised, in metres. The arms lower twice this value. |
@@ -94,7 +97,7 @@ These takes still leave no file:
 | `/tf_static` | `tf2_msgs/TFMessage` | Once, at the start | Every fixed frame: the camera mounts, each gripper's tool centre and the head camera's IMU. See [Frames](#frames). |
 | `/robot_description` | `std_msgs/String` | Once, at the start | The robot's URDF, with the same camera mounts as `/tf_static`. |
 
-The `/base` topics appear on Axol on Jelly only. Time stamps are Unix time. Each message's log time is its header stamp.
+The `/base` topics appear on Axol on Jelly only. `/head/joint_states` and `/head/joint_command` appear only with the motorized head. `/tf` doesn't include the head's motion, so the head camera's frame is correct only while the head looks straight ahead. Time stamps are Unix time. Each message's log time is its header stamp.
 
 ### Joint names
 
@@ -266,7 +269,7 @@ Each file has these metadata records.
 | Record | Keys |
 |---|---|
 | `episode` | `index`, `uuid` (unique to each episode), `task`, `operator`, `outcome` (`success` or `failure`), `start_time`, `end_time`, `duration_s`, `paused_s`, `end_gesture_time` |
-| `robot` | `serial` (the Axol hub serial), `model`, `gripper`, `finger_closed_m` and `finger_open_m` (the finger joint's position in metres at opening `0` and `1`), `jelly`, `software_version`, `hostname`, `compute_serial` (the Jetson's serial) |
+| `robot` | `serial` (the Axol hub serial), `model`, `gripper`, `finger_closed_m` and `finger_open_m` (the finger joint's position in metres at opening `0` and `1`), `jelly`, `motorized_head` (`yes` or `no`), `software_version`, `hostname`, `compute_serial` (the Jetson's serial) |
 | `recording` | Frame counts, measured frame rate, gaps and missing frames for each camera with its serial and frame, joint sample counts, the IMU's frame and serial, the frames `/ee_pose` and `/ee_target` are for (`ee_frames`), the clock offset, and the arm control settings (see [Arm control](#arm-control)) |
 | `calibration` | The camera calibration used (see [Camera mounts](#camera-mounts)), and each camera's factory calibration file with its name, SHA-256 and date (`intrinsics_id`, `intrinsics_date`) |
 | `joint_zero` | The joint zeroing each arm was on (see [Joint zero](#joint-zero)) |

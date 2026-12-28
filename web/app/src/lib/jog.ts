@@ -46,6 +46,20 @@ export interface JogBaseState {
   fault?: boolean
 }
 
+/** The motorized head, in radians: pan positive to the left, tilt up. */
+export interface JogHeadState {
+  pan: number
+  tilt: number
+  targetPan: number
+  targetTilt: number
+  limits: { pan: [number, number]; tilt: [number, number] }
+  /** Why the head stopped, or null while it works. */
+  fault: string | null
+}
+
+/** A head turn: pan (left) and tilt (up), each -1 to 1. */
+export type HeadTurn = [number, number]
+
 export interface JogState {
   running: boolean
   mode?: "sim" | "hardware"
@@ -56,6 +70,7 @@ export interface JogState {
   tips?: { left: JogPose; right: JogPose } | null
   lift?: JogLiftState | null
   base?: JogBaseState | null
+  head?: JogHeadState | null
   hold?: { active: boolean; drive: Vec3; lift: number; arms?: Record<JogArm, number[]> }
   /** Per arm: jogging, and held back by a joint limit or the body. */
   armJog?: Record<JogArm, { moving: boolean; limited: boolean }> | null
@@ -98,6 +113,7 @@ export interface JogHold {
   armFrame?: JogFrame
   /** Gripper jog speed, 0 to 1. */
   armSpeed?: number
+  head?: HeadTurn
 }
 
 export const IDLE_HOLD: JogHold = { drive: [0, 0, 0], lift: 0 }
@@ -134,6 +150,9 @@ export const cancelJogMove = () => post<{ stopped: boolean }>("/api/jog/cancel")
 /** Move both arms to the rest pose; `id` is null when they are already there.
  * It runs like an executed plan: cancelJogMove stops it. */
 export const goToRest = () => post<{ id: number | null; duration: number }>("/api/jog/rest")
+
+/** Turn the motorized head back to straight ahead. */
+export const centerHead = () => post<{ ok: boolean }>("/api/jog/head/center")
 
 /**
  * Drive pad geometry: a pointer at (dx, dy) pixels from the pad centre, on a
@@ -400,6 +419,7 @@ export function holdMessage(hold: JogHold) {
     lift: hold.lift,
     ...(hold.arms ? { arms: hold.arms } : {}),
     ...(hold.armFrame ? { armFrame: hold.armFrame } : {}),
+    ...(hold.head ? { head: hold.head } : {}),
     ...(hold.armSpeed != null ? { armSpeed: hold.armSpeed } : {}),
   }
 }

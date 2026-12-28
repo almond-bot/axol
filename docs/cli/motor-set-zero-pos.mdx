@@ -3,7 +3,7 @@ title: "motor.set-zero-pos"
 description: "Zero a motor's encoder at a joint end stop."
 ---
 
-Sets a motor's zero to its current position and saves it to the motor's flash. Use `--guided` to zero every arm joint in turn. Damiao motors (`wrist_2` and `wrist_3`) apply a new zero only after a power cycle. On a Jelly with a safety board, `--guided` asks after the last joint. Support both arms, then confirm to power-cycle Axol. Otherwise, power-cycle Axol yourself.
+Sets a motor's zero to its current position and saves it to the motor's flash. Use `--guided` to zero every arm joint in turn. Add `--head` to zero the [motorized head](#motorized-head) instead of an arm. Damiao motors (`wrist_2` and `wrist_3`) apply a new zero only after a power cycle. On a Jelly with a safety board, `--guided` asks after the last joint. Support both arms, then confirm to power-cycle Axol. Otherwise, power-cycle Axol yourself.
 
 <Warning>
   Each joint is zeroed at one of its mechanical **end stops**, not at the rest pose. `--guided` mode walks you to the right end stop. With `--id`, you must hold the joint at the right end stop yourself before you zero it. Axol still reports joint positions with `0` at the rest pose.
@@ -11,17 +11,19 @@ Sets a motor's zero to its current position and saves it to the motor's flash. U
 
 | Flag | Description |
 |---|---|
-| `--l` / `--r` | Select the left or right arm. Required unless you pass `--channel`. `--guided` always needs one |
+| `--l` / `--r` | Select the left or right arm. Required unless you pass `--channel` or `--head`. `--guided` needs one of the three |
+| `--head` | Zero the motorized head instead of an arm |
 | `--channel IFACE` | Use this SocketCAN interface, such as `can0`. On its own, it reaches a motor outside the arms, such as on a test stand |
 | `--id ID` | CAN ID of the motor to zero, hex or decimal (required unless `--guided`) |
 | `--type {myactuator,damiao}` | Motor type. Inferred from `--id` if omitted |
 | `--guided` | Walk through the arm joints and zero each one at an end stop |
-| `--joints j1,j2,…` | Joints to walk in `--guided` mode (default: all seven). The gripper has no zero, because it calibrates itself when enabled |
+| `--joints j1,j2,…` | Joints to walk in `--guided` mode (default: all seven). With `--head`, use `pan` and `tilt`. The gripper has no zero, because it calibrates itself when enabled |
 
 ```bash
 axol motor.set-zero-pos --l --id 0x01                        # single motor
 axol motor.set-zero-pos --l --guided                         # all left-arm joints
 axol motor.set-zero-pos --l --guided --joints wrist_2,wrist_3  # just the wrist Damiaos
+axol motor.set-zero-pos --head --guided                      # the head's pan and tilt
 ```
 
 ## Guided zeroing
@@ -41,6 +43,24 @@ Press Ctrl-C to skip a joint.
 <Warning>
   **Axol won't enable arms whose zeros were never set.** Before it powers any motor, every arm bring-up checks that each joint's reading is plausible for its end-stop zero. This covers [`teleop`](/cli/teleop), [`collect-data`](/cli/collect-data), [`run-policy`](/cli/run-policy), [`gravity-comp`](/cli/gravity-comp), the [control panel](/guides/control-panel) and the [diagnostics dashboard](/guides/diagnostics-dashboard). If a joint fails, the error names it. Run `axol motor.set-zero-pos --guided`, then try again.
 </Warning>
+
+## Motorized head
+
+Zero the head once after it is fitted, and again after you replace one of its motors. The head stays off until both motors are zeroed.
+
+1. Run `axol motor.set-zero-pos --head --guided`.
+2. Turn the head by hand so it looks straight ahead and level, hold it there and press Enter. Axol measures how far the head turns from here to check that you reached the right stop.
+3. Turn the head all the way to **Axol's left**, until it touches the stop, and press Enter.
+4. Tilt the head all the way **down**, until it touches the stop, and press Enter.
+5. Power-cycle Axol. The new zeros apply only after that.
+
+After zeroing, `0` on both motors means the head looks straight ahead. The zeros are recorded in `~/.almond/head_zero.json`.
+
+<Warning>
+  Check the side before you press Enter for pan. The two pan stops are the same distance from straight ahead, so Axol can't tell the right stop from the left one the first time. If pan was zeroed at the right stop, the head turns the wrong way. Zero it again at the left stop.
+</Warning>
+
+To zero one head motor at its stop, pass its ID: `1` for pan or `2` for tilt. This works only after a guided run, because the guided run finds out which way each motor turns.
 
 ## Zeroing record
 
@@ -64,5 +84,7 @@ Joints that are skipped or stopped before they are zeroed aren't recorded. [MCAP
 1. Open **Diagnostics** and press **Set zero position**.
 2. Choose **Guided** and pick the **Arm**.
 3. Press **Run**. Follow each instruction, then press **Continue**.
+
+To zero the motorized head, choose **Head** instead of **Guided**. You don't pick a bus or an arm.
 
 Press **Stop** to end the run. Joints zeroed before that keep their new zero. If `wrist_2` or `wrist_3` is one of them, power-cycle Axol.

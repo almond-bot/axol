@@ -147,7 +147,9 @@ export type AxolSettings = {
  * `left_s1_0`) to radians; grips are normalised 0 (closed) – 1 (open). `urdf`
  * names this Axol's model under the server's `/urdf` mount and `lift` is
  * Jelly's lift height as a fraction of its travel (1 = fully raised; null
- * without a lift); both are null from an older server. `pair` is the gripper-pair geometry from
+ * without a lift); both are null from an older server. `head` is the motorized
+ * head's measured angles in radians (pan positive to the left, tilt positive
+ * up), null without one. `pair` is the gripper-pair geometry from
  * the IK worker: `aligned` when the grippers already form the box-mode pair
  * (fingers forward, a flat face toward each other across a box-mode-sized gap
  * — a good moment to switch to box mode), `width` in metres, `grasp` the
@@ -165,6 +167,7 @@ export type AxolJointState = {
   engaged: boolean
   urdf: string | null
   lift: number | null
+  head: { pan: number; tilt: number } | null
   pair: {
     aligned: boolean
     width: number
@@ -174,3 +177,10 @@ export type AxolJointState = {
     trim: number | null
   } | null
 }
+
+/**
+ * The direction that means straight ahead for the robot's head, in the
+ * headset's reference space (radians, yaw positive to the left, pitch positive
+ * up): where the head camera's screen rests.
+ */
+export type AxolHeadNeutral = { yaw: number; pitch: number }

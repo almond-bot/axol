@@ -22,6 +22,7 @@ from .config import (
     JointConfig,
     PositionForceConfig,
 )
+from .head import Head, HeadConfig, detect_head
 from .jelly import Jelly, JellyConfig, detect_jelly
 from .lift import PowerStatus, read_battery, read_power
 from .mantis import MantisGripperArm
@@ -38,6 +39,9 @@ __all__ = [
     "end_stop_offset_from_position",
     "ArmConfig",
     "AxolConfig",
+    "Head",
+    "HeadConfig",
+    "detect_head",
     "Jelly",
     "JellyConfig",
     "detect_jelly",

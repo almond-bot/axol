@@ -55,8 +55,11 @@ The arm hub comes in two boards, told apart by their USB product string
   - The Almond CAN Hub rev 2: four channels under one USB serial.
       channels 0/1 -> the arm buses, exactly like the rev 1 hub's two
                       (Axol arms or Mantis grippers, decided by probing)
-      channel 2    -> the head bus. can.setup never renames, brings up,
-                      probes, flaps or resets it: it keeps its kernel name.
+      channel 2    -> the head bus (the pan and tilt motors). It belongs to
+                      the hub rather than to a probed role: whenever the hub
+                      carries the arms or Jelly it is named can_alm_axol_h
+                      and brought up, whether or not a head is fitted. It is
+                      never probed here, and a Mantis setup leaves it alone.
       channel 3    -> the port marked "Jelly". It is treated exactly like a
                       single-channel adapter (probed for the wheels, the
                       lift or both, then named can_alm_axol_b or _c).
@@ -110,6 +113,7 @@ from ...constants import (
     CAN_BASE,
     CAN_BRINGUP_SCRIPT,
     CAN_CHEST,
+    CAN_HEAD,
     CAN_LEFT,
     CAN_MANTIS_LEFT,
     CAN_MANTIS_RIGHT,
@@ -149,6 +153,7 @@ _CAN_L = CAN_LEFT
 _CAN_R = CAN_RIGHT
 _CAN_B = CAN_BASE
 _CAN_C = CAN_CHEST
+_CAN_H = CAN_HEAD
 _BITRATE = 1_000_000
 _TXQUEUELEN = 512
 
@@ -526,7 +531,8 @@ class _BusChannel(NamedTuple):
     whole adapter (a hub's arm pair, a single-channel adapter), or
     ``<serial>#3`` for a rev 2 hub's Jelly port. ``channel`` is the channel
     within that key (0/1 of an arm pair, 0 of a single bus). A rev 2 head
-    channel has ``key`` None: axol never touches it. ``resolved`` is False for
+    channel has ``key`` None: no role is ever probed or assigned to it, its
+    name follows from its hub (see :func:`_head_hub_serials`). ``resolved`` is False for
     every channel of a rev 2 hub that does not show exactly channels 0-3.
     """
 
@@ -1573,6 +1579,9 @@ _JELLY_SET_RATE_OFF = bytes([0x05, 0x00, 0x00])
 # 60 (VBUS) is read-only.
 _DAMIAO_CFG_ID = 0x7FF
 _DAMIAO_WHEEL_IDS = (0x01, 0x02, 0x03, 0x04)
+# The wheels that prove a bus is Jelly's. The head's pan and tilt motors are
+# the same kind of Damiao at 0x01 and 0x02, so those two IDs say nothing.
+_DAMIAO_WHEEL_PROOF_IDS = (0x03, 0x04)
 _DAMIAO_FEEDBACK_BASE = 0x10
 _PROBE_ATTEMPTS = 3
 _PROBE_WINDOW_S = 0.4
@@ -1694,7 +1703,10 @@ def _probe_chest(iface: str) -> bool:
 
 
 def _probe_wheels(iface: str) -> bool:
-    """True when a Damiao wheel motor (ID 0x01-0x04) answers on ``iface``.
+    """True when a back wheel's Damiao motor (ID 0x03 or 0x04) answers on ``iface``.
+
+    Only the back pair is asked: the head's motors sit at 0x01 and 0x02, and
+    a head on its own adapter must never be named, and then driven, as wheels.
 
     The reply must arrive on the motor's own feedback ID as well as carry the
     register-read signature: on a bus shared with the jelly_legs board, a
@@ -1703,7 +1715,7 @@ def _probe_wheels(iface: str) -> bool:
     """
     frames = [
         (_DAMIAO_CFG_ID, bytes([mid, 0x00, 0x33, 60, 0, 0, 0, 0]))
-        for mid in _DAMIAO_WHEEL_IDS
+        for mid in _DAMIAO_WHEEL_PROOF_IDS
     ]
 
     def is_reply(can_id: int, data: bytes) -> bool:
@@ -1711,7 +1723,7 @@ def _probe_wheels(iface: str) -> bool:
             len(data) == 8
             and data[2] == 0x33
             and data[1] == 0x00
-            and data[0] in _DAMIAO_WHEEL_IDS
+            and data[0] in _DAMIAO_WHEEL_PROOF_IDS
             and can_id == _DAMIAO_FEEDBACK_BASE + data[0]
         )
 
@@ -2134,6 +2146,34 @@ def _publish_privileged_text(path: Path, content: str, *, mode: str = "0644") ->
             run_root(["rm", "-f", str(destination_temp)], check=False)
 
 
+def _head_hub_serials(
+    hub_serial: str | None, wheels_serial: str | None, chest_serial: str | None
+) -> list[str]:
+    """USB serials of the hubs whose channel 2, if they have one, is the head bus.
+
+    The hub carrying the arms, or the one whose Jelly port is in use. A rev 1
+    hub and a single-channel adapter have no channel 2, so naming it matches
+    nothing there. At most one hub can own the name, and the arms' hub wins.
+    """
+    if hub_serial:
+        return [hub_serial]
+    for key in (wheels_serial, chest_serial):
+        if key is not None and _is_hub_port_key(key):
+            return [_usb_serial_of_key(key)]
+    return []
+
+
+def _head_channel_misnamed(hub_serial: str | None) -> bool:
+    """True when an attached rev 2 hub's head channel lacks its name."""
+    return hub_serial is not None and any(
+        bus.serial == hub_serial
+        and bus.key is None
+        and bus.resolved
+        and bus.name != _CAN_H
+        for bus in _scan_bus_channels()
+    )
+
+
 def _write_udev_rules(
     hub_serial: str | None,
     wheels_serial: str | None = None,
@@ -2190,6 +2230,12 @@ def _write_udev_rules(
             continue
         hotplug_serials.add(serial)
         content += f'SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", ACTION=="add", ATTR{{serial}}=="{serial}", TAG+="systemd", ENV{{SYSTEMD_WANTS}}+="{profile.hotplug_unit}"\n'
+    if profile is _AXOL_PROFILE:
+        for serial in _head_hub_serials(hub_serial, wheels_serial, chest_serial):
+            content += (
+                f"# Head bus ({CAN_HUB_REV2.label} channel {REV2_HEAD_CHANNEL}, absent on other hubs)\n"
+                f'SUBSYSTEM=="net", ACTION=="add", ATTRS{{idVendor}}=="{_VID}", ATTRS{{idProduct}}=="{_PID}", ATTRS{{serial}}=="{serial}", ATTR{{dev_id}}=="{REV2_HEAD_CHANNEL:#x}", NAME="{_CAN_H}"\n'
+            )
     _publish_privileged_text(profile.rules_file, content)
     print("  Done.")
 
@@ -2374,16 +2420,27 @@ def _rename_interfaces(
         target[(wheels_serial, 0)] = _CAN_B
     if chest_serial:
         target[(chest_serial, 0)] = _CAN_C
+    head_hubs: list[str] = []
+    if profile == _AXOL_PROFILE:
+        head_hubs = _head_hub_serials(hub_serial, wheels_serial, chest_serial)
 
     net_dir = Path("/sys/class/net")
     records: list[tuple[str, str, int]] = []
     physical_records: dict[tuple[str, str, int], tuple[str, str] | None] = {}
     for bus in _scan_bus_channels():
-        if bus.key is None:
-            # A rev 2 head channel keeps its kernel name: never renamed,
-            # staged or evicted.
-            continue
-        record = (bus.name, bus.key, bus.channel)
+        key = bus.key
+        if key is None:
+            # A rev 2 head channel. Its hub's Axol setup names it; any other
+            # one keeps its kernel name, and gives up the head's name if it
+            # still has it from an earlier setup.
+            wanted = bus.resolved and bus.serial in head_hubs
+            stale = profile == _AXOL_PROFILE and bus.name == _CAN_H
+            if not wanted and not stale:
+                continue
+            key = f"{bus.serial}#{REV2_HEAD_CHANNEL}"
+            if wanted:
+                target[(key, bus.channel)] = _CAN_H
+        record = (bus.name, key, bus.channel)
         records.append(record)
         # An unresolved rev 2 hub has no trusted physical topology.
         physical_records[record] = (
@@ -2442,7 +2499,7 @@ def _rename_interfaces(
     # buses), and vice versa. Wheel/chest names belong only to the Axol pass.
     managed_names = {profile.left, profile.right}
     if profile == _AXOL_PROFILE:
-        managed_names.update({_CAN_B, _CAN_C})
+        managed_names.update({_CAN_B, _CAN_C, _CAN_H})
 
     temporary_stage, final_stage = _interface_rename_plan(
         records,
@@ -2592,10 +2649,10 @@ def _cron_script_text(profile: _Profile = _AXOL_PROFILE) -> str:
     )
     if profile is _AXOL_PROFILE:
         script += (
-            f"\n# Wheel and chest buses: their own single-channel adapters, so no\n"
+            f"\n# Wheel, chest and head buses: each cycles on its own, with no\n"
             f"# flap-together dance — and each skipped when absent, so an\n"
             f"# unplugged adapter never blocks the others' bring-up.\n"
-            f"for IFACE in {_CAN_B} {_CAN_C}; do\n"
+            f"for IFACE in {_CAN_B} {_CAN_C} {_CAN_H}; do\n"
             f'    if ip link show "${{IFACE}}" >/dev/null 2>&1; then\n'
             f'        if is_bridged "${{IFACE}}"; then\n'
             f'            echo "${{IFACE}} bridged over Ethernet — left alone"\n'
@@ -3205,7 +3262,7 @@ def tx_backlog(channel: str) -> int | None:
 
 # Interfaces the generated bring-up script configures itself, so flapping
 # them is one granted command instead of four ungranted ones.
-_SCRIPT_MANAGED_CHANNELS = frozenset({_CAN_L, _CAN_R, _CAN_B, _CAN_C})
+_SCRIPT_MANAGED_CHANNELS = frozenset({_CAN_L, _CAN_R, _CAN_B, _CAN_C, _CAN_H})
 
 
 def _flap_for_purge(channels: list[str]) -> None:
@@ -3927,7 +3984,10 @@ def _setup_detected_hubs_locked() -> HeadlessHubSetupResult:
         strict_before.get("mantis") != desired_mantis or legacy_mantis_config
     )
     repair_axol_names = positive_axol and (
-        desired_axol in candidate_serials or axol_name_mismatch
+        desired_axol in candidate_serials
+        or axol_name_mismatch
+        # A hub set up before its head bus had a name.
+        or _head_channel_misnamed(desired_axol)
     )
     repair_mantis_names = positive_mantis and (
         desired_mantis in candidate_serials or mantis_name_mismatch
@@ -4838,6 +4898,8 @@ def _run_locked(args: object = None) -> None:
         print(f"  Chest    : {_CAN_C} (Jelly lift)")
     elif lift_on_wheel_bus:
         print(f"  Lift     : {_CAN_B} (Jelly lift shares the wheel bus)")
+    if (Path("/sys/class/net") / _CAN_H).exists():
+        print(f"  Head     : {_CAN_H} (pan and tilt motors, when a head is fitted)")
     if hub_serial or arms.serials or wheels_serial or chest_serial:
         print(f"  Startup  : {_CRON_SCRIPT} (runs at @reboot via root crontab)")
         print(

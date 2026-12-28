@@ -640,6 +640,7 @@ class McapSession:
             "gripper": config.get("gripper") or "",
             **finger_metadata(scene.finger),
             "jelly": "yes" if (scene.jelly_wheels or scene.jelly_lift) else "no",
+            "motorized_head": "yes" if config.get("motorized_head") else "no",
             "software_version": config.get("software_version") or "",
             "hostname": config.get("hostname") or socket.gethostname(),
             "compute_serial": self.compute_serial,

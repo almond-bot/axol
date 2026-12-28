@@ -98,6 +98,20 @@ describe("ActionDialog", () => {
     })
   }
 
+  it("a mode that hides the arm launches without a bus", () => {
+    const head: ActionMode = {
+      key: "head",
+      label: "Head",
+      presetArgs: { head: true, guided: true },
+      hideKeys: ["arm", "channel", "id"],
+    }
+    render({ modes: [...MODES, head], busOptions: BUS_OPTIONS })
+    act(() => button("Head").click())
+    expect(container.querySelector("#cfg-bus")).toBeNull()
+    act(() => button(" Run").click())
+    expect(onLaunch).toHaveBeenCalledWith({ head: true, guided: true, web_prompts: true })
+  })
+
   it("guided mode offers only the arms and sends the chosen arm", () => {
     render({ modes: MODES, busOptions: BUS_OPTIONS })
     act(() => button("Guided").click())

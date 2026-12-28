@@ -3232,7 +3232,11 @@ class VRTeleopCore:
         )
 
     def maybe_broadcast_joints(
-        self, out: np.ndarray, robot: object, lift: float | None = None
+        self,
+        out: np.ndarray,
+        robot: object,
+        lift: float | None = None,
+        head: Any = None,
     ) -> None:
         """Push the joint state and pair status to the headset, throttled.
 
@@ -3242,7 +3246,10 @@ class VRTeleopCore:
         ``positions``), falling back to the command in sim. ``lift`` is
         Jelly's lift height as a fraction of its travel (1 = fully raised,
         :attr:`~almond_axol.robot.jelly.Jelly.lift_raised`), ``None`` without
-        one. The message also names this Axol's URDF (under the VR server's
+        one. ``head`` is the running motorized head
+        (:class:`~almond_axol.robot.head.Head`) or ``None``; its measured pan
+        and tilt go out so the headset can keep the head camera's picture
+        where the camera points. The message also names this Axol's URDF (under the VR server's
         ``/urdf`` mount), so the headset can draw the robot as it stands.
         Both teleop adapters (``axol teleop`` and collect-data) send it, so
         the headset's robot model and box readout work in each.
@@ -3290,6 +3297,14 @@ class VRTeleopCore:
                     "lift": (
                         round(float(lift), 4)
                         if lift is not None and math.isfinite(lift)
+                        else None
+                    ),
+                    "head": (
+                        {
+                            "pan": round(head.position.pan, 4),
+                            "tilt": round(head.position.tilt, 4),
+                        }
+                        if head is not None and head.running
                         else None
                     ),
                     # Gripper-pair geometry from the IK worker: the headset

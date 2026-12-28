@@ -22,7 +22,7 @@ export const SETTINGS_SCOPES: { key: SettingsScope; label: string; title: string
 
 /** Schema categories that configure the Axol arms; every other category (and
  *  any a newer host adds) is a host-wide setting under General. */
-export const AXOL_CATEGORY_KEYS = new Set(["robot", "teleop", "kinematics"])
+export const AXOL_CATEGORY_KEYS = new Set(["robot", "teleop", "kinematics", "head"])
 /** The Jelly switches (wheels / lift) — the Jelly scope's first tab. */
 export const JELLY_CATEGORY_KEYS = new Set(["jelly"])
 /** The Jelly config tree (speeds, slew, heading hold) rendered as its own

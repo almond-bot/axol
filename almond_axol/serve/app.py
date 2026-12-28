@@ -471,27 +471,39 @@ def _prepare_two_side_motor_args(
 _OFF_ARM_MOTOR_COMMANDS = frozenset({"motor.set-zero-pos"})
 
 
+def _arm_channels(status: dict[str, Any]) -> set[str]:
+    """Every CAN interface an arm or a Mantis may be on."""
+    channels = {CAN_LEFT, CAN_RIGHT, CAN_MANTIS_LEFT, CAN_MANTIS_RIGHT}
+    reported = status.get("channels")
+    if isinstance(reported, dict):
+        channels |= {str(v) for v in reported.values() if v}
+    return channels
+
+
 def _off_arm_motor_launch(
     command_id: str, args: dict[str, Any], status: dict[str, Any]
 ) -> bool:
-    """A single-motor launch on a CAN interface that belongs to no arm.
+    """A launch on the head, or on a CAN interface that belongs to no arm.
 
     Guided zeroing walks a whole arm, so it never qualifies. A channel that
     any arm uses, or one of the hub's arm interface names, keeps the arm
     survey and fault gate, so this can never skip them for arm hardware.
     """
-    if command_id not in _OFF_ARM_MOTOR_COMMANDS or args.get("guided"):
+    if command_id not in _OFF_ARM_MOTOR_COMMANDS:
+        return False
+    if flag_enabled(args.get("head")):
+        # The motorized head is on a bus of its own. The command refuses the
+        # arms' interfaces, and an arm picked alongside it.
+        channel = str(args.get("channel") or "").strip()
+        return not channel or channel not in _arm_channels(status)
+    if args.get("guided"):
         return False
     if str(args.get("arm") or "").strip():
         return False
     channel = str(args.get("channel") or "").strip()
     if not channel:
         return False
-    reported = status.get("channels")
-    arm_channels = {CAN_LEFT, CAN_RIGHT, CAN_MANTIS_LEFT, CAN_MANTIS_RIGHT}
-    if isinstance(reported, dict):
-        arm_channels |= {str(v) for v in reported.values() if v}
-    return channel not in arm_channels
+    return channel not in _arm_channels(status)
 
 
 def _prepare_motor_launch_args(
@@ -3566,6 +3578,20 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             return _jog_not_running()
         return {"stopped": session.cancel()}
 
+    @app.post("/api/jog/head/center", response_model=None)
+    async def jog_head_center() -> dict[str, Any] | JSONResponse:
+        """Turn the head back to straight ahead."""
+        from ..jog.session import JogError
+
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        try:
+            session.center_head()
+        except JogError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        return {"ok": True}
+
     @app.websocket("/api/jog/ws")
     async def jog_ws(ws: WebSocket) -> None:
         """Hold commands and previews in, jog state out.
@@ -3573,9 +3599,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         The page sends ``{"type": "hold", "drive": [vx, vy, wz], "lift": d,
         "arms": {"left": [x, y, z, roll, pitch, yaw]}, "armFrame": "torso",
         "armSpeed": s}`` every 50 ms while it is connected, zeros included
-        (``arms``, ``armFrame`` and ``armSpeed`` are optional). Silence for
-        longer than the session's hold timeout stops the base, lift and
-        arms, as does closing the socket. State goes out at 20 Hz.
+        (``arms``, ``armFrame``, ``armSpeed`` and ``head``, the head's
+        ``[pan, tilt]`` turn, are optional). Silence for longer than the
+        session's hold timeout stops the base, lift, arms and head, as does
+        closing the socket. State goes out at 20 Hz.
 
         ``{"type": "preview", "seq": n, "arm": a, "position": p,
         "quaternion": q}`` asks for the IK preview of a target; the answer
@@ -3612,6 +3639,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                             arms=message.get("arms"),
                             frame=message.get("armFrame", "torso"),
                             speed=message.get("armSpeed", 1.0),
+                            head=message.get("head"),
                         )
                     except (JogError, TypeError) as exc:
                         await ws.send_json({"type": "error", "error": str(exc)})
