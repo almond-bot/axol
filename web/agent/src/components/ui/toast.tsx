@@ -112,7 +112,7 @@ function ToastViewport({
   onClose: (id: number) => void
 }) {
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-4 z-[100] flex flex-col items-center gap-2 px-4">
+    <div className="pointer-events-none fixed inset-x-0 top-4 z-[100] max-xl:top-(--bar-b) flex flex-col items-center gap-2 px-4">
       {toasts.map((t) => (
         <Toast key={t.id} toast={t} onClose={() => onClose(t.id)} />
       ))}
@@ -149,7 +149,7 @@ function Toast({ toast, onClose }: { toast: ToastItem; onClose: () => void }) {
         type="button"
         onClick={onClose}
         aria-label="Dismiss"
-        className="shrink-0 opacity-60 transition-opacity hover:opacity-100"
+        className="flex shrink-0 items-center justify-center opacity-60 pointer-coarse:-my-3 pointer-coarse:-mr-3 transition-opacity hover:opacity-100"
       >
         <X className="size-4" />
       </button>

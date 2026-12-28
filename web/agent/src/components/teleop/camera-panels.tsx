@@ -16,6 +16,7 @@ import {
   defaultPlace,
   dragPanel,
   placeOf,
+  panelTop,
   resizePanel,
   resolvePanel,
   type Bounds,
@@ -157,7 +158,7 @@ function CameraPanel({
         title="Hide this camera"
         onPointerDown={(event) => event.stopPropagation()}
         onClick={() => onPlace({ ...place, hidden: true })}
-        className="absolute top-1 right-1 rounded bg-black/60 p-0.5 text-white/60 opacity-70 transition-opacity group-hover:opacity-100 hover:text-white"
+        className="absolute top-1 right-1 flex items-center justify-center rounded bg-black/60 p-0.5 text-white/60 pointer-coarse:top-0 pointer-coarse:right-0 pointer-coarse:bg-transparent opacity-70 transition-opacity group-hover:opacity-100 hover:text-white"
       >
         <X className="size-3.5" />
       </button>
@@ -166,7 +167,7 @@ function CameraPanel({
         aria-label={`Resize ${label}`}
         title="Drag to resize"
         onPointerDown={(event) => begin("resize", event)}
-        className="absolute right-0 bottom-0 size-4 cursor-nwse-resize"
+        className="absolute right-0 bottom-0 size-4 cursor-nwse-resize pointer-coarse:size-9"
       >
         <span className="absolute right-1 bottom-1 size-2 border-r-2 border-b-2 border-white/60" />
       </span>
@@ -201,7 +202,7 @@ export function CameraPanels({
     if (!fresh.length) return
     const next = { ...layout }
     feeds.forEach((f, i) => {
-      if (!next[f.name]) next[f.name] = defaultPlace(i, bounds, FEED_ASPECT)
+      if (!next[f.name]) next[f.name] = defaultPlace(i, bounds, FEED_ASPECT, panelTop())
     })
     onLayout(next)
   }, [bounds, feeds, layout, onLayout])

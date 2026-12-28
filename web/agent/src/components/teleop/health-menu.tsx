@@ -171,7 +171,11 @@ export function HealthMenu({
   return (
     <OverlayPopover
       label={
-        <span data-testid="health-label">
+        <span
+          data-testid="health-label"
+          // A healthy robot is an icon on a small screen; a fault keeps its words.
+          className={cn(summary.tone === "ok" && "compact:sr-only")}
+        >
           {summary.label}
           {summary.hottest != null && summary.tone !== "bad" && (
             <span className="ml-1.5 font-mono text-white/45 tabular-nums">

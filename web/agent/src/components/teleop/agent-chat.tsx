@@ -60,6 +60,7 @@ import {
   type AgentItem,
 } from "@/lib/agent"
 import { cn } from "@/lib/utils"
+import { isCompact } from "@/lib/view-insets"
 
 type AgentConnection = [AgentState, { current: AgentSocket | null }]
 
@@ -177,7 +178,7 @@ function KeyFields({ state }: { state: AgentState }) {
 /** What the chat shows until the robot has a key for the chosen model. */
 function KeyForm({ state }: { state: AgentState }) {
   return (
-    <div className="flex flex-col gap-3 p-3 text-xs text-white/65">
+    <div className="flex flex-col gap-3 overflow-y-auto p-3 text-xs text-white/65">
       <p>
         Tell Axol what to do in plain words, and an AI model does it with the robot. Add an
         Anthropic or OpenAI API key to start.
@@ -231,7 +232,7 @@ function SettingsMenu({ state, keys }: { state: AgentState; keys: boolean }) {
         <div
           role="dialog"
           aria-label="Agent settings"
-          className="absolute top-full right-2 left-2 z-30 mt-1.5 flex max-h-[70vh] cursor-auto flex-col gap-2 overflow-y-auto rounded-lg border border-white/15 bg-[#141416]/95 p-3 text-xs text-white/70 shadow-xl shadow-black/50 backdrop-blur select-text"
+          className="absolute top-full right-2 left-2 z-30 mt-1.5 flex max-h-[min(70vh,calc(var(--view-h)-var(--bar-b)-5rem))] cursor-auto short:max-h-[calc(var(--view-h)-5rem)] flex-col gap-2 overflow-y-auto rounded-lg border border-white/15 bg-[#141416]/95 p-3 text-xs text-white/70 shadow-xl shadow-black/50 backdrop-blur select-text"
         >
           <label className="flex flex-col gap-1">
             Model
@@ -370,7 +371,8 @@ export function AgentBubble({
   }, [])
 
   const startDrag = (event: ReactPointerEvent<HTMLElement>) => {
-    if (event.button !== 0) return
+    // On a small screen the chat is a sheet with one place.
+    if (event.button !== 0 || isCompact()) return
     if ((event.target as HTMLElement).closest(NOT_A_HANDLE)) return
     const el = wrapperRef.current?.firstElementChild
     const box = container()?.getBoundingClientRect()
@@ -417,13 +419,18 @@ export function AgentBubble({
           ref={wrapperRef}
           data-testid="agent-window"
           className={cn(
-            "pointer-events-none absolute z-30 flex flex-col",
+            // Under the toolbars, so it never covers the stop controls.
+            "pointer-events-none absolute z-25 flex flex-col",
             place
               ? null
               : cn(
-                  "top-14 right-3 bottom-[4.5rem] w-[min(380px,calc(100%-1.5rem))] justify-end",
+                  "top-(--bar-b) right-(--edge-r) bottom-[4.5rem] w-[min(380px,calc(100%-1.5rem))] justify-end",
                   panelClassName
-                )
+                ),
+            // A sheet over the controls on a phone, and in place of their
+            // column on a phone on its side. Also after a drag on a wider screen.
+            "phone:top-(--bar-b)! phone:right-(--edge-r)! phone:bottom-(--edge-b)! phone:left-(--edge-l)! phone:h-auto! phone:w-auto! phone:justify-end",
+            "short:top-(--edge-t)! short:right-(--edge-r)! short:bottom-(--edge-b)! short:left-auto! short:h-auto! short:w-(--side-w)!"
           )}
           style={
             place ? { left: place.x, top: place.y, width: place.w, height: place.h } : undefined
@@ -432,7 +439,7 @@ export function AgentBubble({
           <ChatWindow
             agent={agent}
             onClose={() => onOpenChange(false)}
-            className={place ? "h-full" : "h-[min(560px,100%)]"}
+            className={cn(place ? "h-full" : "h-[min(560px,100%)]", "short:h-full")}
             onHeaderPointerDown={startDrag}
             onHeaderDoubleClick={(event) => {
               if (!(event.target as HTMLElement).closest(NOT_A_HANDLE)) setPlace(null)
@@ -453,9 +460,10 @@ export function AgentBubble({
         }
         onClick={() => onOpenChange(!open)}
         className={cn(
-          "pointer-events-auto absolute right-3 bottom-3 z-30 flex size-12 items-center justify-center rounded-full border shadow-lg shadow-black/40 backdrop-blur transition-colors",
+          "pointer-events-auto absolute right-(--view-r) bottom-(--edge-b) z-30 flex size-12 compact:z-25 phone:bottom-[calc(var(--dock-t)+0.5rem)] items-center justify-center rounded-full border shadow-lg shadow-black/40 backdrop-blur transition-colors",
           open
-            ? "border-[#eff483] bg-[#eff483] text-black hover:bg-[#f4f7a8]"
+            ? // The chat's own close button does it on a small screen.
+              "border-[#eff483] bg-[#eff483] text-black hover:bg-[#f4f7a8] compact:hidden"
             : "border-[#eff483]/50 bg-black/75 text-[#eff483] hover:border-[#eff483] hover:bg-black/90"
         )}
       >
@@ -533,14 +541,15 @@ function ChatWindow({
         onPointerDown={onHeaderPointerDown}
         onDoubleClick={onHeaderDoubleClick}
         className={cn(
-          "relative flex items-center gap-2 border-b border-white/10 px-3 py-2",
-          onHeaderPointerDown && "cursor-grab touch-none select-none active:cursor-grabbing"
+          "relative flex items-center gap-2 compact:gap-1 border-b border-white/10 px-3 py-2",
+          onHeaderPointerDown &&
+            "cursor-grab touch-none select-none active:cursor-grabbing compact:cursor-default"
         )}
       >
         <Bot className="size-4 text-[#eff483]" />
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium text-white/90">Agent</p>
-          <p className="text-[11px] text-white/40">
+          <p className="truncate text-[11px] text-white/40">
             {state.connected ? `Powered by ${brand}` : "Connecting to the robot…"}
           </p>
         </div>
@@ -590,7 +599,7 @@ function ChatWindow({
           <div
             ref={list}
             data-testid="agent-messages"
-            className="flex min-h-24 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3"
+            className="flex min-h-24 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-3 py-3 compact:min-h-0"
           >
             {count === 0 && (
               <p className="text-xs text-white/45">

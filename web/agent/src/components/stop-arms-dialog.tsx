@@ -43,7 +43,7 @@ export function StopArmsDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="stop-arms-title"
-        className="w-full max-w-sm gap-4 bg-[#1a1a1a] p-5"
+        className="max-h-full w-full max-w-sm gap-4 overflow-y-auto bg-[#1a1a1a] p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex flex-col gap-1">

@@ -75,6 +75,7 @@ import { useVrSocket, vrHostname } from "@/lib/vr-socket"
 import {
   anyPanelShown,
   defaultPlace,
+  panelTop,
   loadPanelLayout,
   savePanelLayout,
   toggleAllPanels,
@@ -133,6 +134,7 @@ import {
   type Vec3,
 } from "@/lib/jog"
 import { useHeldRobot, type HostRobot } from "@/lib/held-robot"
+import { useKeyboardFit, useViewInsets } from "@/lib/view-insets"
 import { nudgePose, rpyDegrees } from "@/lib/jog-pose"
 import {
   apiUrl,
@@ -319,7 +321,7 @@ function LayerChip({
       title={title}
       onClick={() => onChange(!on)}
       className={cn(
-        "rounded-full border px-2.5 py-1 text-xs transition-colors",
+        "rounded-full border px-2.5 py-1 text-xs transition-colors pointer-coarse:px-4",
         on
           ? "border-[#eff483]/50 bg-[#eff483]/15 text-[#eff483]"
           : "border-white/15 text-white/55 hover:border-white/30 hover:text-white/80"
@@ -360,6 +362,24 @@ function Kbd({ children }: { children: ReactNode }) {
   )
 }
 
+/**
+ * Let go of a held control that leaves the page. A second finger can switch
+ * the tab or fold the controls during a hold, and the removed control never
+ * hears its pointer go up.
+ */
+function useReleaseOnUnmount(held: boolean, release: () => void) {
+  const latest = useRef({ held, release })
+  useLayoutEffect(() => {
+    latest.current = { held, release }
+  })
+  useLayoutEffect(
+    () => () => {
+      if (latest.current.held) latest.current.release()
+    },
+    []
+  )
+}
+
 /** A button that acts only while it is pressed, and always lets go. */
 function HoldButton({
   label,
@@ -384,6 +404,7 @@ function HoldButton({
     setHeld(value)
     onHold(value)
   }
+  useReleaseOnUnmount(held, () => onHold(false))
   return (
     <Button
       type="button"
@@ -392,7 +413,7 @@ function HoldButton({
       aria-pressed={held}
       aria-label={ariaLabel}
       className={cn(
-        "h-11 flex-1 touch-none select-none",
+        "h-11 flex-1 touch-none select-none [-webkit-touch-callout:none]",
         (held || active) && "border-[#eff483]/60 bg-[#eff483]/15",
         className
       )}
@@ -403,6 +424,8 @@ function HoldButton({
       onPointerUp={() => set(false)}
       onPointerCancel={() => set(false)}
       onLostPointerCapture={() => held && set(false)}
+      // A long press on a touch screen is a hold, not a menu.
+      onContextMenu={(event) => event.preventDefault()}
       onKeyDown={(event) => {
         if ((event.key === " " || event.key === "Enter") && !event.repeat) set(true)
       }}
@@ -447,6 +470,7 @@ function DrivePad({
     setKnob(null)
     onDrive([0, 0, 0])
   }
+  useReleaseOnUnmount(knob !== null, () => onDrive([0, 0, 0]))
   return (
     <div
       ref={pad}
@@ -454,7 +478,7 @@ function DrivePad({
       aria-label="Drive pad"
       aria-disabled={disabled}
       className={cn(
-        "relative size-52 shrink-0 touch-none rounded-full border border-white/15 bg-white/[0.03] select-none",
+        "relative size-52 shrink-0 touch-none rounded-full border border-white/15 bg-white/[0.03] select-none [-webkit-touch-callout:none] [--throw:5rem] compact:size-44 compact:[--throw:4rem]",
         disabled ? "opacity-40" : "cursor-grab active:cursor-grabbing"
       )}
       onPointerDown={(event) => {
@@ -468,6 +492,7 @@ function DrivePad({
       onPointerUp={release}
       onPointerCancel={release}
       onLostPointerCapture={() => knob && release()}
+      onContextMenu={(event) => event.preventDefault()}
     >
       <span className="absolute inset-x-6 top-1/2 h-px bg-white/10" />
       <span className="absolute inset-y-6 left-1/2 w-px bg-white/10" />
@@ -491,11 +516,11 @@ function DrivePad({
             : "border-white/20 bg-white/[0.06]"
         )}
         style={{
-          // The pad is 13rem across: an outside control's full deflection
-          // puts the knob 5rem from the centre.
+          // An outside control's full deflection puts the knob near the
+          // pad's edge: 5rem out on the 13rem pad, 4rem on the small one.
           transform: knob
             ? `translate(calc(-50% + ${knob[0]}px), calc(-50% + ${knob[1]}px))`
-            : `translate(calc(-50% + ${-shown[1] * 5}rem), calc(-50% + ${-shown[0] * 5}rem))`,
+            : `translate(calc(-50% + ${-shown[1]} * var(--throw)), calc(-50% + ${-shown[0]} * var(--throw)))`,
         }}
       />
     </div>
@@ -510,22 +535,28 @@ function JogButtons({
   disabled: boolean
   onJog: (axis: number, sign: 1 | -1, held: boolean) => void
 }) {
-  return JOG_AXES.map((names, group) => (
-    <div key={group} className="grid grid-cols-2 gap-1.5">
-      {names.map((name, i) =>
-        ([-1, 1] as const).map((sign) => (
-          <HoldButton
-            key={`${name}${sign}`}
-            label={`${name} ${sign > 0 ? "+" : "−"}`}
-            aria-label={`Jog ${name} ${sign > 0 ? "plus" : "minus"}`}
-            className="h-9 flex-none text-sm"
-            disabled={disabled}
-            onHold={(held) => onJog(group * 3 + i, sign, held)}
-          />
-        ))
-      )}
+  // On a small screen the moves and the turns sit side by side, so all
+  // twelve fit without scrolling.
+  return (
+    <div className="contents compact:grid compact:grid-cols-2 compact:gap-3">
+      {JOG_AXES.map((names, group) => (
+        <div key={group} className="grid grid-cols-2 gap-1.5">
+          {names.map((name, i) =>
+            ([-1, 1] as const).map((sign) => (
+              <HoldButton
+                key={`${name}${sign}`}
+                label={`${name} ${sign > 0 ? "+" : "−"}`}
+                aria-label={`Jog ${name} ${sign > 0 ? "plus" : "minus"}`}
+                className="h-9 flex-none text-sm compact:px-1"
+                disabled={disabled}
+                onHold={(held) => onJog(group * 3 + i, sign, held)}
+              />
+            ))
+          )}
+        </div>
+      ))}
     </div>
-  ))
+  )
 }
 
 const deg = (rad: number, digits = 1) => `${((rad * 180) / Math.PI).toFixed(digits)}°`
@@ -1406,12 +1437,21 @@ export default function TeleopWorkspace({
   }, [])
   const feedNames = useMemo(() => feeds.map((f) => f.name), [feeds])
   const panelsShown = anyPanelShown(panels, feedNames)
-  const stage = useRef<HTMLDivElement>(null)
+  const layout = useRef<HTMLDivElement>(null)
+  const bar = useRef<HTMLDivElement>(null)
+  const dock = useRef<HTMLElement>(null)
+  useViewInsets(bar, dock)
+  useKeyboardFit(layout)
+  // Where the camera panels may go: the whole view, down from the toolbars'
+  // last line. On a small screen, what the toolbars and controls leave of it.
+  const panelArea = useRef<HTMLDivElement>(null)
   const toggleCameras = () => {
-    const rect = stage.current?.getBoundingClientRect()
+    const rect = panelArea.current?.getBoundingClientRect()
     const bounds = { width: rect?.width || 800, height: rect?.height || 600 }
     changePanels(
-      toggleAllPanels(panels, feedNames, (_name, i) => defaultPlace(i, bounds, FEED_ASPECT))
+      toggleAllPanels(panels, feedNames, (_name, i) =>
+        defaultPlace(i, bounds, FEED_ASPECT, panelTop())
+      )
     )
   }
 
@@ -1634,7 +1674,7 @@ export default function TeleopWorkspace({
     : null
   const targetShown = target && !driving
   const footer = (viewHint || targetShown || plan || previewArms.length > 0) && (
-    <div className="pointer-events-none absolute bottom-3 left-1/2 z-10 flex max-w-[min(44rem,calc(100%-9rem))] -translate-x-1/2 flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-lg border border-white/10 bg-black/65 px-3 py-1.5 text-xs text-white/50 backdrop-blur">
+    <div className="pointer-events-none absolute bottom-(--edge-b) left-1/2 z-10 flex max-w-[min(44rem,calc(100%-9rem))] -translate-x-1/2 compact:right-[calc(var(--view-r)+3.75rem)] compact:left-(--edge-l) compact:max-w-none compact:translate-x-0 phone:bottom-[calc(var(--dock-t)+0.5rem)] flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-lg border border-white/10 bg-black/65 px-3 py-1.5 text-xs text-white/50 backdrop-blur">
       {viewHint && (
         <span className="flex items-center gap-1.5">
           <Video className="size-4 shrink-0" />
@@ -1699,14 +1739,24 @@ export default function TeleopWorkspace({
     <>
       {/* The view fills the window and the column of controls floats on
           its right edge. */}
-      <div data-testid="teleop-layout" className="fixed inset-0 bg-[#0d0d0f]">
+      <div
+        ref={layout}
+        data-testid="teleop-layout"
+        className="fixed inset-0 touch-manipulation bg-[#0d0d0f]"
+      >
         <div className="absolute inset-0">
           <div
-            ref={stage}
             data-testid="teleop-stage"
             className={cn("relative h-full", (placing || scenePicking) && "cursor-crosshair")}
           >
-            <div className="absolute inset-0 overflow-hidden">
+            {/* On a small screen the view ends where the controls begin, so the
+                robot in its middle isn't behind them. */}
+            <div
+              className={cn(
+                "absolute inset-0 overflow-hidden phone:bottom-(--dock-t)",
+                (dockOpen || agentOpen) && "short:right-[calc(var(--view-r)-0.5rem)]"
+              )}
+            >
               <Suspense
                 fallback={
                   <div className="flex h-full items-center justify-center gap-2 text-sm text-white/45">
@@ -1739,36 +1789,47 @@ export default function TeleopWorkspace({
                 />
               </Suspense>
             </div>
-            {showCameras && (
-              <CameraPanels
-                feeds={feeds}
-                layout={panels}
-                onLayout={changePanels}
-                container={stage}
-                notices={cameraNotices}
-              />
-            )}
+            <div
+              ref={panelArea}
+              className="pointer-events-none absolute inset-0 top-[calc(var(--bar-b)-3.5rem)] compact:top-[calc(var(--bar-b)-0.5rem)] phone:bottom-(--dock-t) short:right-(--view-r)"
+            >
+              {showCameras && (
+                <CameraPanels
+                  feeds={feeds}
+                  layout={panels}
+                  onLayout={changePanels}
+                  container={panelArea}
+                  notices={cameraNotices}
+                />
+              )}
+            </div>
 
             {/* The toolbars along the top edge. */}
-            <div className="pointer-events-none absolute inset-x-3 top-3 z-30 flex flex-wrap items-start gap-2">
-              <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+            <div
+              ref={bar}
+              className="pointer-events-none absolute top-(--edge-t) right-(--view-r) left-(--edge-l) z-30 flex flex-wrap items-start gap-2 compact:gap-1.5"
+            >
+              {/* On a small screen both groups wrap as one. The Motors switch
+                  and the stop buttons come first, always in view. */}
+              <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 compact:contents">
                 {toolbarStart}
                 {offeredViews.length > 0 && (
                   <label
                     className={cn(
                       TOOLBAR_BUTTON,
-                      "pr-1",
+                      // On a small screen the icon opens the menu.
+                      "relative pr-1 compact:pr-2.5",
                       shownView !== "free" && "border-[#eff483]/50 text-[#eff483]"
                     )}
                     title="Look at the scene from one of the robot's cameras"
                   >
                     <Video />
-                    View from
+                    <span className="compact:hidden">View from</span>
                     <select
                       aria-label="View from"
                       value={shownView}
                       onChange={(event) => chooseView(event.target.value as ViewFrom)}
-                      className="h-6 cursor-pointer rounded bg-white/[0.06] px-1 text-xs text-white outline-none"
+                      className="h-6 cursor-pointer rounded bg-white/[0.06] px-1 text-xs text-white outline-none compact:absolute compact:inset-0 compact:size-full compact:opacity-0"
                     >
                       <option value="free" className="bg-[#1a1a1a]">
                         Free
@@ -1783,7 +1844,7 @@ export default function TeleopWorkspace({
                 )}
                 {layersAvailable && (
                   <OverlayPopover
-                    label="Layers"
+                    label={<span className="compact:sr-only">Layers</span>}
                     icon={<LayersIcon />}
                     title="Choose what the 3D view shows"
                     {...popoverProps("layers")}
@@ -1801,7 +1862,9 @@ export default function TeleopWorkspace({
                       className={TOOLBAR_BUTTON}
                     >
                       {panelsShown ? <VideoOff /> : <Video />}
-                      {panelsShown ? "Hide cameras" : "Show cameras"}
+                      <span className="compact:sr-only">
+                        {panelsShown ? "Hide cameras" : "Show cameras"}
+                      </span>
                     </button>
                   ) : feedState.certHint ? (
                     <button
@@ -1825,11 +1888,11 @@ export default function TeleopWorkspace({
                     </span>
                   ))}
               </div>
-              <div className="pointer-events-auto ml-auto flex flex-wrap items-center justify-end gap-1.5">
+              <div className="pointer-events-auto ml-auto flex flex-wrap items-center justify-end gap-1.5 compact:contents">
                 {toolbarEnd}
                 {settings && (
                   <OverlayPopover
-                    label="Settings"
+                    label={<span className="compact:sr-only">Settings</span>}
                     icon={<Settings2 />}
                     align="right"
                     title="Settings for this session and for the robot"
@@ -1865,16 +1928,25 @@ export default function TeleopWorkspace({
                     type="button"
                     onClick={stopMotion}
                     title="Stop an arm move or a drive to a goal. Held controls stop when you let go."
-                    className="flex h-8 items-center gap-1.5 rounded-md border border-red-400/60 bg-red-600/90 px-3 text-xs font-medium text-white shadow-lg shadow-black/40 transition-colors hover:bg-red-600 [&_svg]:size-3.5"
+                    className="flex h-8 items-center gap-1.5 rounded-md border border-red-400/60 bg-red-600/90 px-3 text-xs font-medium whitespace-nowrap compact:order-first text-white shadow-lg shadow-black/40 transition-colors hover:bg-red-600 [&_svg]:size-3.5"
                   >
-                    <OctagonX /> Stop motion <Kbd>Esc</Kbd>
+                    <OctagonX /> Stop motion{" "}
+                    <span className="compact:hidden pointer-coarse:hidden">
+                      <Kbd>Esc</Kbd>
+                    </span>
                   </button>
                 )}
               </div>
             </div>
 
             {/* Status, centred under the toolbars and above the footer. */}
-            <div className="pointer-events-none absolute inset-x-3 top-14 z-10 flex flex-col items-center gap-2">
+            <div
+              className={cn(
+                "pointer-events-none absolute top-(--bar-b) right-(--view-r) left-(--edge-l) z-10 flex flex-col items-center gap-2",
+                // Where the open controls would cover its middle, beside them.
+                dockOpen && "min-[720px]:max-xl:right-[calc(360px+1.5rem)] short:right-(--view-r)!"
+              )}
+            >
               {runProblem && (
                 <span
                   role="alert"
@@ -1884,9 +1956,10 @@ export default function TeleopWorkspace({
                 </span>
               )}
               {scenePicking && (
-                <span className="flex items-center gap-2 rounded-full border border-[#eff483]/40 bg-black/70 px-3 py-1.5 text-xs text-[#eff483]">
-                  <Crosshair className="size-3.5" /> Click a point on the scene to plan a move of
-                  the {arm} gripper there.
+                // The Arm tab says it too: on a small screen, leave the view free.
+                <span className="flex items-center gap-2 rounded-full border border-[#eff483]/40 compact:hidden bg-black/70 px-3 py-1.5 text-xs text-[#eff483]">
+                  <Crosshair className="size-3.5 shrink-0" /> Click a point on the scene to plan a
+                  move of the {arm} gripper there.
                 </span>
               )}
               {running && !ready && (
@@ -1895,7 +1968,14 @@ export default function TeleopWorkspace({
                 </span>
               )}
             </div>
-            <div className="pointer-events-none absolute inset-x-3 bottom-14 z-10 flex justify-center">
+            <div
+              className={cn(
+                "pointer-events-none absolute right-(--view-r) bottom-14 left-(--edge-l) z-10 flex justify-center compact:right-[calc(var(--view-r)+3.75rem)]",
+                footer
+                  ? "phone:bottom-[calc(var(--dock-t)+3.5rem)]"
+                  : "phone:bottom-[calc(var(--dock-t)+0.5rem)]"
+              )}
+            >
               {lostLink ? (
                 <span className="flex items-center gap-2 rounded-full border border-amber-400/30 bg-black/70 px-3 py-1.5 text-xs text-amber-200">
                   <Loader2 className="size-3.5 animate-spin" /> Reconnecting to the robot…
@@ -1905,7 +1985,7 @@ export default function TeleopWorkspace({
                 idleHint && (
                   <span
                     data-testid="idle-hint"
-                    className="rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70"
+                    className="rounded-2xl border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70"
                   >
                     {idleHint}
                   </span>
@@ -1918,18 +1998,30 @@ export default function TeleopWorkspace({
             <AgentBubble
               open={agentOpen}
               onOpenChange={toggleAgent}
-              panelClassName={dockOpen ? "min-[800px]:right-[calc(360px+1.5rem)]" : "top-32"}
+              panelClassName={
+                dockOpen
+                  ? "min-[720px]:right-[calc(360px+1.5rem)] min-[720px]:w-[min(380px,calc(100%-360px-2.25rem))]"
+                  : "top-[calc(var(--bar-b)+4.5rem)]"
+              }
             />
             {footer}
           </div>
         </div>
 
         <aside
+          ref={dock}
           aria-label="Controls"
-          className="pointer-events-none absolute top-14 right-3 bottom-[4.5rem] z-20 flex w-[min(360px,calc(100%-1.5rem))] min-w-0 flex-col gap-3 overflow-y-auto"
+          className={cn(
+            "pointer-events-none absolute top-(--bar-b) right-(--edge-r) bottom-[4.5rem] z-20 flex w-[min(360px,calc(100%-1.5rem))] min-w-0 flex-col gap-3 overflow-y-auto overscroll-contain",
+            // A phone: a sheet along the bottom, with the view above it.
+            "phone:top-auto phone:bottom-(--edge-b) phone:left-(--edge-l) phone:max-h-[52%] phone:w-auto",
+            // A phone on its side: a column on the right, beside the toolbars.
+            "short:top-(--edge-t) short:bottom-(--edge-b) short:w-(--side-w) compact:gap-2"
+          )}
         >
-          <Card className={cn("gap-3 p-4", overlayCard)}>
-            <div className="flex items-center gap-1.5">
+          <Card className={cn("gap-3 p-4 compact:px-3 compact:py-0 compact:pb-3", overlayCard)}>
+            {/* The tabs stay in view while the rest scrolls. */}
+            <div className="flex items-center gap-1.5 compact:sticky compact:top-0 compact:z-10 compact:-mx-3 compact:-mb-3 compact:rounded-xl compact:bg-[#121214] compact:px-3 compact:py-2">
               <div
                 role="tablist"
                 aria-label="Controls"
@@ -1949,7 +2041,7 @@ export default function TeleopWorkspace({
                       }
                     }}
                     className={cn(
-                      "min-w-0 flex-auto rounded-md px-2 py-1.5 text-xs whitespace-nowrap transition-colors",
+                      "min-w-0 flex-auto rounded-md px-2 py-1.5 text-xs whitespace-nowrap transition-colors compact:px-1",
                       shownTab === t.key
                         ? "bg-[#eff483]/10 text-[#eff483]"
                         : "text-white/55 hover:bg-white/[0.05] hover:text-white/85"
@@ -2316,7 +2408,11 @@ export default function TeleopWorkspace({
                 )}
 
                 {shownTab === "jog" && (
-                  <div role="tabpanel" aria-label="Jog" className="flex flex-col gap-4">
+                  <div
+                    role="tabpanel"
+                    aria-label="Jog"
+                    className="flex flex-col gap-4 select-none compact:gap-3 short:gap-2 short:[&>p]:text-[11px]"
+                  >
                     <p className="text-xs text-white/50">
                       Hold a button to move the {arm} gripper. It stops when you let go.
                     </p>
@@ -2363,7 +2459,11 @@ export default function TeleopWorkspace({
                 )}
 
                 {shownTab === "lift" && (
-                  <div role="tabpanel" aria-label="Lift" className="flex flex-col gap-4">
+                  <div
+                    role="tabpanel"
+                    aria-label="Lift"
+                    className="flex flex-col gap-4 select-none compact:gap-3"
+                  >
                     <p className="text-xs text-white/50">
                       Hold a button to raise or lower the lift. It stops when you let go.
                     </p>
@@ -2404,11 +2504,15 @@ export default function TeleopWorkspace({
                 )}
 
                 {shownTab === "drive" && (
-                  <div role="tabpanel" aria-label="Drive" className="flex flex-col gap-4">
+                  <div
+                    role="tabpanel"
+                    aria-label="Drive"
+                    className="flex flex-col gap-4 select-none compact:gap-3"
+                  >
                     <p className="text-xs text-white/50">
                       Hold the pad to drive Jelly. It speeds up and slows down smoothly.
                     </p>
-                    <div className="flex flex-col items-center gap-4">
+                    <div className="flex flex-col items-center gap-4 compact:grid compact:grid-cols-[auto_1fr] compact:gap-3">
                       <DrivePad
                         disabled={!canDrive}
                         speed={driveSpeed}
@@ -2418,8 +2522,8 @@ export default function TeleopWorkspace({
                           pushHold()
                         }}
                       />
-                      <div className="flex w-full flex-col gap-3">
-                        <label className="flex flex-col gap-1 text-xs text-white/55">
+                      <div className="flex w-full flex-col gap-3 compact:contents">
+                        <label className="flex flex-col gap-1 text-xs text-white/55 compact:order-last compact:col-span-2 compact:flex-row compact:items-center compact:gap-3 compact:whitespace-nowrap">
                           Speed limit
                           <Slider
                             aria-label="Speed limit"
@@ -2431,7 +2535,7 @@ export default function TeleopWorkspace({
                             format={(v) => `${Math.round(v * 100)} %`}
                           />
                         </label>
-                        <div className="flex gap-2">
+                        <div className="flex gap-2 compact:flex-col compact:self-stretch compact:[&>button]:h-auto compact:[&>button]:px-2">
                           <HoldButton
                             label="Turn left"
                             icon={<RotateCcw />}
@@ -2522,7 +2626,8 @@ export default function TeleopWorkspace({
               setTelemetryOpen(!telemetryOpen)
               saveSetting(TELEMETRY_KEY, telemetryOpen ? "0" : "1")
             }}
-            className={overlayCard}
+            // Folded away on a small screen, the controls are one row of tabs.
+            className={cn(overlayCard, !dockOpen && "compact:hidden")}
           />
         </aside>
       </div>

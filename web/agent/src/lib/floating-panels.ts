@@ -10,6 +10,8 @@
  * follows from the video's aspect.
  */
 
+import { isCompact } from "@/lib/view-insets"
+
 export interface PanelPlace {
   /** Across the free width: 0 at the left edge, 1 at the right. */
   fx: number
@@ -36,6 +38,8 @@ export interface Bounds {
 export const PANEL_MARGIN = 8
 /** Smallest panel width (px). */
 export const MIN_PANEL_W = 140
+/** Smallest panel in a view too narrow for three of those: three fit side by side. */
+const MIN_PANEL_SHARE = 0.3
 /** Largest share of the view a panel may cover, across or down. */
 const MAX_PANEL_SHARE = 0.9
 /** How far down the view the first default panel starts (px), clear of the toolbar. */
@@ -57,7 +61,7 @@ export function clampWidth(w: number, bounds: Bounds, aspect: number): number {
   const area = inner(bounds)
   const most = Math.min(area.width * MAX_PANEL_SHARE, area.height * MAX_PANEL_SHARE * aspect)
   // In a view too small for the smallest panel, the panel fills what there is.
-  return clamp(w, Math.min(MIN_PANEL_W, most), most)
+  return clamp(w, Math.min(MIN_PANEL_W, bounds.width * MIN_PANEL_SHARE, most), most)
 }
 
 /** Where a panel is drawn in a view of `bounds`, always inside it. */
@@ -124,15 +128,37 @@ export function resizePanel(
   return { left: start.left, top: start.top, width, height: width / aspect }
 }
 
-/** Where the `index`th panel starts: stacked down the left edge, under the toolbar. */
-export function defaultPlace(index: number, bounds: Bounds, aspect: number): PanelPlace {
-  const width = clampWidth(Math.min(240, Math.max(MIN_PANEL_W, bounds.width * 0.2)), bounds, aspect)
+/** Where the first default panel starts (px). A small screen's view is already below the toolbar. */
+export const panelTop = () => (isCompact() ? PANEL_MARGIN : DEFAULT_TOP)
+
+/**
+ * Where the `index`th panel starts: stacked down the left edge, under the
+ * toolbar, and in more columns when they don't all fit in one.
+ */
+export function defaultPlace(
+  index: number,
+  bounds: Bounds,
+  aspect: number,
+  firstTop = DEFAULT_TOP
+): PanelPlace {
+  const room = bounds.height - PANEL_MARGIN - firstTop
+  const rowsOf = (w: number) =>
+    Math.max(1, Math.floor((room + DEFAULT_GAP) / (w / aspect + DEFAULT_GAP)))
+  let width = clampWidth(Math.min(240, Math.max(MIN_PANEL_W, bounds.width * 0.2)), bounds, aspect)
+  // With room for one row, three panels share it.
+  const third = (bounds.width - 2 * PANEL_MARGIN - 2 * DEFAULT_GAP) / 3
+  if (rowsOf(width) === 1) width = clampWidth(Math.min(width, third), bounds, aspect)
   const height = width / aspect
+  const rows = rowsOf(width)
   const top = Math.min(
-    DEFAULT_TOP + index * (height + DEFAULT_GAP),
+    firstTop + (index % rows) * (height + DEFAULT_GAP),
     bounds.height - PANEL_MARGIN - height
   )
-  return placeOf({ left: PANEL_MARGIN, top, width, height }, bounds)
+  const left = Math.min(
+    PANEL_MARGIN + Math.floor(index / rows) * (width + DEFAULT_GAP),
+    bounds.width - PANEL_MARGIN - width
+  )
+  return placeOf({ left, top, width, height }, bounds)
 }
 
 /** Every panel's place, by camera name. */

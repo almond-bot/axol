@@ -62,6 +62,8 @@ export function RunMenu({
         }
         className={cn(
           "flex h-8 items-center gap-2 rounded-md border bg-black/65 pr-1.5 pl-2.5 text-xs backdrop-blur transition-colors",
+          // On a small screen the switch and the stop buttons share the first line.
+          "compact:order-first pointer-coarse:min-h-11",
           motorsOn ? "border-[#eff483]/50 text-[#eff483]" : "border-white/15 text-white/80"
         )}
       >

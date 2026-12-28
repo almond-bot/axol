@@ -3,6 +3,28 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /*
+ * Small screens. `phone` is a narrow window: the controls and the chat are
+ * sheets at the bottom. `short` is a phone on its side: they are a column on
+ * the right. `compact` is either. Keep them in step with COMPACT_QUERY in
+ * lib/view-insets.ts. Touch sizes go with `pointer-coarse`, at any width.
+ */
+@custom-variant compact {
+  @media (width < 40rem), (height < 31.25rem) {
+    @slot;
+  }
+}
+@custom-variant phone {
+  @media (width < 40rem) {
+    @slot;
+  }
+}
+@custom-variant short {
+  @media (width >= 40rem) and (height < 31.25rem) {
+    @slot;
+  }
+}
+
+/*
  * Almond dark theme, mapped into shadcn token names so the ui/* primitives
  * pick up the brand palette automatically. Canvas is near-black charcoal with
  * a single lime-yellow accent (#eff483), matching the marketing site.
@@ -37,6 +59,34 @@
   --ring: #eff483;
 
   --radius: 0.625rem;
+
+  /* Teleop's layout: the gap to each edge of the window, clear of a notch
+     and the home bar. */
+  --edge: 0.75rem;
+  --edge-l: max(var(--edge), env(safe-area-inset-left));
+  --edge-r: max(var(--edge), env(safe-area-inset-right));
+  --edge-t: max(var(--edge), env(safe-area-inset-top));
+  --edge-b: max(var(--edge), env(safe-area-inset-bottom));
+  /* Where the view's own controls end on the right: at the edge, or at the
+     column of a phone on its side. */
+  --view-r: var(--edge-r);
+  /* Measured by lib/view-insets.ts; these hold until then. */
+  --bar-b: 3.5rem;
+  --dock-t: 0px;
+  --view-h: 100dvh;
+}
+
+@media (width < 40rem), (height < 31.25rem) {
+  :root {
+    --edge: 0.5rem;
+  }
+}
+
+@media (width >= 40rem) and (height < 31.25rem) {
+  :root {
+    --side-w: min(360px, 44vw);
+    --view-r: calc(var(--side-w) + var(--edge-r) + 0.5rem);
+  }
 }
 
 @theme inline {
@@ -82,6 +132,7 @@ html,
 body,
 #root {
   min-height: 100vh;
+  min-height: 100dvh;
 }
 
 body {
@@ -92,6 +143,28 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+  /* A drag that starts on a control never pulls the page or reloads it. */
+  overscroll-behavior: none;
+}
+
+/* Fingers need bigger targets than a mouse. A switch and a slider grow
+   theirs in their own components. */
+@layer base {
+  @media (pointer: coarse) {
+    button:not([role="switch"]) {
+      min-width: 2.75rem;
+      min-height: 2.75rem;
+    }
+    select,
+    textarea,
+    input:not([type="checkbox"], [type="radio"], [type="range"]) {
+      min-height: 2.75rem;
+    }
+    input:is([type="checkbox"], [type="radio"]) {
+      width: 1.25rem;
+      height: 1.25rem;
+    }
+  }
 }
 
 /* Horizontal page padding that also clears the notch in landscape
@@ -117,6 +190,20 @@ select:not([multiple]):not([size]) {
   background-position: right 0.75rem center;
   background-size: 1rem;
   padding-right: 2.25rem;
+}
+
+/* iOS zooms the page in on a focused field with smaller text, which pushes
+   the stop controls off the screen. Unlayered so it beats the text-* utilities. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select:not([multiple]):not([size]) {
+    font-size: 1rem;
+  }
+  select:not([multiple]):not([size]) {
+    background-position: right 0.5rem center;
+    padding-right: 1.75rem;
+  }
 }
 
 /* The R3F canvas in the VR route fills its (fixed, full-screen) parent. */

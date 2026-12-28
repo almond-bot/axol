@@ -1804,8 +1804,9 @@ export default function JogViewer({
         onStopFollowing={stopFollowing}
         snap={snap}
       />
-      {/* Bottom left, clear of the page's toolbars and panels. */}
-      <div className="pointer-events-none absolute bottom-3 left-3 flex gap-1.5">
+      {/* Bottom left, clear of the page's toolbars and panels. On a small
+          screen, over the agent's button on the right. */}
+      <div className="pointer-events-none absolute bottom-3 left-(--edge-l) flex gap-1.5 compact:right-2 compact:bottom-[4.25rem] compact:left-auto phone:right-(--edge-r)">
         {followArm && !viewCamera && (
           <button
             type="button"
@@ -1835,10 +1836,10 @@ export default function JogViewer({
               invalidate()
             }}
             title="Center the view on the robot and follow it"
-            className="pointer-events-auto flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs text-white/80 backdrop-blur transition-colors hover:bg-black/80 hover:text-white"
+            className="pointer-events-auto flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs text-white/80 backdrop-blur transition-colors hover:bg-black/80 hover:text-white compact:size-12 compact:justify-center compact:rounded-full compact:p-0"
           >
-            <LocateFixed className="size-3.5" />
-            Follow robot
+            <LocateFixed className="size-3.5 compact:size-5" />
+            <span className="compact:sr-only">Follow robot</span>
           </button>
         )}
       </div>

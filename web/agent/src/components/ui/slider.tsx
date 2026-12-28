@@ -37,7 +37,7 @@ export function Slider({
         disabled={disabled}
         aria-label={ariaLabel}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/10 accent-[#eff483] disabled:cursor-not-allowed disabled:opacity-50"
+        className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/10 accent-[#eff483] disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-10 pointer-coarse:touch-pan-y pointer-coarse:bg-transparent pointer-coarse:bg-linear-to-r pointer-coarse:from-white/10 pointer-coarse:to-white/10 pointer-coarse:bg-[length:100%_0.375rem] pointer-coarse:bg-center pointer-coarse:bg-no-repeat"
       />
       <span className="w-14 shrink-0 text-right font-mono text-xs text-white/70 tabular-nums">
         {format(value)}

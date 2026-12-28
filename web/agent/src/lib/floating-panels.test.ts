@@ -103,6 +103,29 @@ describe("default places", () => {
     })
     expect(rects[1].top).toBeGreaterThan(rects[0].top + rects[0].height - 1e-9)
   })
+
+  it("starts three panels apart in the little a phone's view leaves them", () => {
+    for (const view of [
+      { width: 344, height: 190 },
+      { width: 374, height: 300 },
+      { width: 460, height: 280 },
+    ]) {
+      const rects = [0, 1, 2].map((i) =>
+        resolvePanel(defaultPlace(i, view, ASPECT, PANEL_MARGIN), view, ASPECT)
+      )
+      rects.forEach((r, i) => {
+        inside(r, view)
+        for (const o of rects.slice(i + 1)) {
+          const apart =
+            r.left + r.width <= o.left + 1e-6 ||
+            o.left + o.width <= r.left + 1e-6 ||
+            r.top + r.height <= o.top + 1e-6 ||
+            o.top + o.height <= r.top + 1e-6
+          expect(apart).toBe(true)
+        }
+      })
+    }
+  })
 })
 
 describe("persistence and hiding", () => {

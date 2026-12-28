@@ -144,7 +144,7 @@ export function SafetyControl({
   const startLabel = pending === "start" ? "Restoring power…" : "Restore power"
 
   return (
-    <div ref={ref} className="relative flex shrink-0 items-center gap-2">
+    <div ref={ref} className="relative flex shrink-0 items-center gap-2 compact:contents">
       {(showMotorFault || cycling) && (
         <button
           type="button"
@@ -171,7 +171,7 @@ export function SafetyControl({
           // off keeps it off.
           disabled={pending === "stop" || pending === "start"}
           title="Cuts power to Axol, like the E-Stop."
-          className="flex h-8 items-center gap-1.5 rounded-full bg-red-600 px-3 text-xs font-semibold text-white shadow-sm transition-colors outline-none hover:bg-red-500 focus-visible:ring-2 focus-visible:ring-red-300 disabled:opacity-60"
+          className="flex h-8 items-center gap-1.5 rounded-full bg-red-600 compact:order-first px-3 text-xs font-semibold text-white shadow-sm transition-colors outline-none hover:bg-red-500 focus-visible:ring-2 focus-visible:ring-red-300 disabled:opacity-60"
         >
           <OctagonX className="size-4" aria-hidden />
           {stopLabel}
@@ -182,7 +182,7 @@ export function SafetyControl({
           onClick={() => void run("start")}
           disabled={pending !== null}
           title="Switches Axol's power back on."
-          className="flex h-8 items-center gap-1.5 rounded-full bg-emerald-600 px-3 text-xs font-semibold text-white shadow-sm transition-colors outline-none hover:bg-emerald-500 focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:opacity-60"
+          className="flex h-8 items-center gap-1.5 rounded-full bg-emerald-600 compact:order-first px-3 text-xs font-semibold text-white shadow-sm transition-colors outline-none hover:bg-emerald-500 focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:opacity-60"
         >
           <Power className="size-4" aria-hidden />
           {startLabel}
@@ -198,6 +198,7 @@ export function SafetyControl({
           aria-haspopup="dialog"
           className={cn(
             "flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors outline-none hover:brightness-125 focus-visible:ring-2 focus-visible:ring-white/60",
+            "compact:order-first",
             PILL_TONE[view.tone]
           )}
         >
@@ -212,10 +213,9 @@ export function SafetyControl({
           aria-label="Power"
           className={cn(
             "z-40 flex flex-col gap-3 rounded-xl border border-white/15 bg-[#181818] p-4 text-sm shadow-2xl",
-            // Below sm the control isn't at the screen edge, so the panel
-            // spans the screen under the header instead of hanging off it.
-            "fixed inset-x-4 top-[calc(3.75rem+env(safe-area-inset-top))]",
-            "sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:w-72"
+            "absolute top-full right-0 mt-2 w-72",
+            // On a small screen it hangs from the toolbars, as wide as they are.
+            "compact:inset-x-0 compact:max-h-[calc(var(--view-h)-var(--bar-b)-0.5rem)] compact:w-auto compact:overflow-y-auto"
           )}
         >
           {panel === "motors" ? (

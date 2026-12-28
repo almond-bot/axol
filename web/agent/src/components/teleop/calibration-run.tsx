@@ -482,7 +482,7 @@ export function ActionDialog({
       onClick={onClose}
     >
       <Card
-        className="max-h-[85vh] w-full max-w-md gap-4 overflow-auto bg-[#1a1a1a] p-5"
+        className="max-h-[85dvh] w-full max-w-md gap-4 overflow-auto bg-[#1a1a1a] p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start gap-2">

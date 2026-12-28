@@ -462,7 +462,7 @@ export default function TeleopPage() {
     <>
       <Suspense
         fallback={
-          <div className="flex min-h-screen items-center justify-center gap-2 text-sm text-white/45">
+          <div className="flex min-h-dvh items-center justify-center gap-2 text-sm text-white/45">
             <Loader2 className="size-4 animate-spin" /> Loading Teleop…
           </div>
         }
@@ -500,7 +500,7 @@ export default function TeleopPage() {
               {battery && (
                 <span
                   data-testid="battery"
-                  className="flex h-8 items-center rounded-md border border-white/15 bg-black/65 px-2.5 backdrop-blur"
+                  className="flex h-8 items-center rounded-md border border-white/15 bg-black/65 px-2.5 backdrop-blur pointer-coarse:min-h-11"
                 >
                   <BatteryIndicator battery={battery} />
                 </span>
@@ -539,7 +539,7 @@ export default function TeleopPage() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="connect-title"
-            className="w-full max-w-sm gap-4 bg-[#1a1a1a] p-5"
+            className="max-h-full w-full max-w-sm gap-4 overflow-y-auto bg-[#1a1a1a] p-5"
             onKeyDown={(event) => {
               if (canCancel && event.key === "Escape") cancelHost()
             }}
