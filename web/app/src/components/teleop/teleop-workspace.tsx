@@ -370,6 +370,24 @@ function Kbd({ children }: { children: ReactNode }) {
   )
 }
 
+/**
+ * Let go of a held control that leaves the page. A second finger can switch
+ * the tab or fold the controls during a hold, and the removed control never
+ * hears its pointer go up.
+ */
+function useReleaseOnUnmount(held: boolean, release: () => void) {
+  const latest = useRef({ held, release })
+  useLayoutEffect(() => {
+    latest.current = { held, release }
+  })
+  useLayoutEffect(
+    () => () => {
+      if (latest.current.held) latest.current.release()
+    },
+    []
+  )
+}
+
 /** A button that acts only while it is pressed, and always lets go. */
 function HoldButton({
   label,
@@ -394,6 +412,7 @@ function HoldButton({
     setHeld(value)
     onHold(value)
   }
+  useReleaseOnUnmount(held, () => onHold(false))
   return (
     <Button
       type="button"
@@ -457,6 +476,7 @@ function DrivePad({
     setKnob(null)
     onDrive([0, 0, 0])
   }
+  useReleaseOnUnmount(knob !== null, () => onDrive([0, 0, 0]))
   return (
     <div
       ref={pad}

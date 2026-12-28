@@ -3,7 +3,7 @@ import { act, type ComponentProps } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { HeadsetState, JogPose, JogState } from "@/lib/jog"
+import type { HeadsetState, JogHold, JogPose, JogState } from "@/lib/jog"
 import type { SceneSnapshot } from "@/lib/scene-stream"
 import type { SessionInfo } from "@/lib/supervisor"
 import type { NavLayerInput } from "@/components/nav/use-nav-controller"
@@ -16,18 +16,23 @@ const fake = vi.hoisted(() => ({
   viewer: null as Record<string, unknown> | null,
   mapStatus: null as Record<string, unknown> | null,
   cancelled: 0,
+  /** What the page tells the robot to hold, as the link would send it. */
+  hold: { current: null } as unknown as { current: JogHold },
   feeds: [] as { name: string; stream: MediaStream; leftHalf: boolean }[],
 }))
 
 vi.mock("@/lib/jog", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jog")>()),
-  useJogLink: () => ({
-    state: fake.state,
-    connected: true,
-    error: null,
-    previews: {},
-    requestPreview: () => {},
-  }),
+  useJogLink: (_enabled: boolean, hold: { current: JogHold }) => {
+    fake.hold = hold
+    return {
+      state: fake.state,
+      connected: true,
+      error: null,
+      previews: {},
+      requestPreview: () => {},
+    }
+  },
   cancelJogMove: async () => {
     fake.cancelled += 1
   },
@@ -705,5 +710,68 @@ describe("TeleopWorkspace", () => {
     expect([...select.options].map((o) => o.textContent)).toEqual(["Free", "Head camera"])
     // No video in the test: the toolbar says the cameras are on their way.
     expect(container.textContent).toContain("Waiting for cameras")
+  })
+})
+
+describe("held controls", () => {
+  const onJelly = {
+    simRobot: { model: "mobile", gripper: "parallel", jelly: "v1" },
+  } as const
+  const moving = () =>
+    fake.hold.current.lift !== 0 ||
+    fake.hold.current.drive.some((v) => v !== 0) ||
+    Object.values(fake.hold.current.arms ?? {}).some((twist) => twist.some((v) => v !== 0))
+  const press = (el: Element, type: string) => {
+    // The pad reads the direction from its size, which jsdom doesn't lay out.
+    el.getBoundingClientRect = () => new DOMRect(0, 0, 200, 200)
+    const event = new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      clientX: 40,
+      clientY: 10,
+    })
+    Object.defineProperty(event, "pointerId", { value: 1 })
+    el.dispatchEvent(event)
+    return event
+  }
+  const tab = (name: string) =>
+    [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (t) => t.textContent === name
+    )!
+
+  beforeEach(() => {
+    Element.prototype.setPointerCapture = () => {}
+    fake.state = liveState({
+      owner: "page",
+      base: { x: 0, y: 0, yaw: 0, velocity: [0, 0, 0] },
+      lift: { raised: 0.5, velocity: 0 },
+    } as Partial<JogState>)
+  })
+
+  const CONTROLS = [
+    ["Lift", () => button("Raise")!],
+    ["Drive", () => button("Turn left")!],
+    ["Drive", () => container.querySelector('[aria-label="Drive pad"]')!],
+    ["Jog", () => container.querySelector('[aria-label="Jog X plus"]')!],
+  ] as const
+
+  it("stop when a second finger switches the tab or folds the controls", async () => {
+    await render(onJelly)
+    // The controls fold in full screen only.
+    await act(async () => button("Full screen")!.click())
+    for (const [name, control] of CONTROLS) {
+      await act(async () => tab(name).click())
+      await act(async () => void press(control(), "pointerdown"))
+      expect(moving(), name).toBe(true)
+      await act(async () => tab("Arm").click())
+      expect(moving(), name).toBe(false)
+
+      await act(async () => tab(name).click())
+      await act(async () => void press(control(), "pointerdown"))
+      expect(moving(), name).toBe(true)
+      const fold = container.querySelector<HTMLButtonElement>('[aria-label="Hide controls"]')!
+      await act(async () => fold.click())
+      expect(moving(), name).toBe(false)
+    }
   })
 })
