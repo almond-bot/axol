@@ -58,6 +58,27 @@ The report is also saved as `cameras_<time>.txt` under `~/.almond/diagnostics/ca
 
 After a camera stops, check that camera's cable at the joint the report names, then run the test again to see if it stops at the same sweep. The 5-second [`diag.zed-cable`](/cli/diag-zed-cable) check tests one camera on a still robot.
 
+## Torque check
+
+After the first cycle, the test compares the torque each motor reported with the weight of the arm it was lifting. It checks `shoulder_1`, `shoulder_2` and `elbow`, and prints one line for each. A correct motor reads close to `1.00x`. The other joints carry too little weight to check.
+
+A motor outside `0.75x` to `1.25x` fails the test. Its current sample resistor setting is most likely wrong, so it pushes harder or softer than Axol asks. The test then:
+
+1. returns the arms home,
+2. asks you to take the item out of each gripper,
+3. turns the motors off,
+4. changes the setting on that motor and prints the old and new value.
+
+Turn Axol off and on, then run the test again to confirm. The new run passes when every joint reads close to `1.00x`.
+
+The test changes a setting only when the rest of that arm reads correctly. Otherwise it leaves the setting alone and prints what to do next. The most common cause is a payload that doesn't match what the grippers hold. To check an elbow, run the test with empty grippers and `--payload-kg 0`.
+
+<Warning>
+  Axol doesn't check this setting when it starts. After you replace a motor, run this test with empty grippers before you use the arms. Keep the E-Stop within reach.
+</Warning>
+
+A partial arm on the bench and Mantis skip this check.
+
 ## Testing part of an arm
 
 With `--joints`, the command first checks which motors answer on each bus.

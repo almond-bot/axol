@@ -117,6 +117,12 @@ _MA_LOW_VOLTAGE_TOL_V = 0.05
 # Pause before enable() retries a capability read the motor didn't answer.
 _MA_DETECT_RETRY_S = 0.5
 
+# How long a 0xC0 write and the 0xC1 ROM commit may take to answer. Both can
+# take longer than the 0.1 s a read gets: a CURRENT_SAMPLE_RES write applied
+# but answered late, so the caller failed before the commit and the value was
+# lost at the next power cycle (2026-12-23).
+_MA_PARAM_WRITE_TIMEOUT_S = 1.0
+
 # Attempts per 0xB5 model block before it counts as unanswered.
 _MA_MODEL_READ_TRIES = 3
 
@@ -280,49 +286,6 @@ def _model_rated_torque(model: str | None) -> float | None:
                 if variant is not None:
                     return variant
             return _MA_SERIES_MAX_TORQUE.get(series)
-    return None
-
-
-# The current-sense resistor (mOhm) each X series' drive is built with, which
-# CURRENT_SAMPLE_RES must match: every X8-P20 on Axol reads 2 and every
-# X6-P20 reads 3. The drive scales its measured current by the setting, so a
-# wrong value scales every torque it delivers while it still reports the
-# torque it was asked for: an X8 shoulder_2 set to an X6's 3 pushed 1.5x its
-# command and lifted the arm in gravity comp. Mirrors proto::ma_sample_res.
-_MA_SERIES_SAMPLE_RES: dict[int, float] = {
-    6: 3.0,
-    8: 2.0,
-}
-
-# Variants whose drive differs from their series, keyed by (series, model
-# suffix) as in _MA_VARIANT_MAX_TORQUE. The RMD-X8-P20-150 (firmware
-# 2026083101, factory-dated 2026-09) ships at 1 where every X8-P20-120 reads 2,
-# with the -120's current ratings, KT_OUT and MAX_TORQUE otherwise unchanged.
-# All four seen arrived that way, so 1 is taken as the drive's resistor.
-# Checked on the assembled arms (2026-11-13/14): the torque the motor reports
-# while holding is 0.95-1.00x the gravity model on six shoulder joints of
-# four arms, where a wrong resistor would read 0.5x or 2x.
-_MA_VARIANT_SAMPLE_RES: dict[tuple[int, int], float] = {
-    (8, 150): 1.0,
-}
-
-
-def _model_sample_res(model: str | None) -> float | None:
-    """The CURRENT_SAMPLE_RES (mOhm) a model's drive needs, else None.
-
-    A model missing its suffix (the third 0xB5 block unanswered) gets its
-    series value, so an X8-P20-150 read as "RMD-X8-P20" is refused rather
-    than driven.
-    """
-    if model:
-        match = re.search(r"X(\d+)(?:-[^-]*-(\d+))?", model.strip().upper())
-        if match is not None:
-            series = int(match.group(1))
-            if match.group(2) is not None:
-                variant = _MA_VARIANT_SAMPLE_RES.get((series, int(match.group(2))))
-                if variant is not None:
-                    return variant
-            return _MA_SERIES_SAMPLE_RES.get(series)
     return None
 
 
@@ -573,13 +536,13 @@ class MyActuatorMotor(MotorDriver):
         data = bytes([_MA_PARAM_ACCESS, 0x00, index, _MA_PARAM_WRITE]) + struct.pack(
             "<f", value
         )
-        await self._request(data)
+        await self._request(data, _MA_PARAM_WRITE_TIMEOUT_S)
         if commit:
             await self._commit_params()
 
     async def _commit_params(self) -> None:
         """Commit every 0xC0 write made since the last commit to ROM."""
-        await self._request(self._cmd(_MA_PARAM_SAVE))
+        await self._request(self._cmd(_MA_PARAM_SAVE), _MA_PARAM_WRITE_TIMEOUT_S)
 
     async def _apply_low_voltage_threshold(self) -> None:
         """Bring the undervoltage threshold to :data:`_MA_LOW_VOLTAGE_THRESHOLD_V`.
@@ -726,32 +689,6 @@ class MyActuatorMotor(MotorDriver):
         if problem is not None:
             raise MotorError(problem)
 
-    async def _check_sample_res(self) -> None:
-        """Refuse a motor whose CURRENT_SAMPLE_RES doesn't match its model.
-
-        Never written here: a wrong value means the motor's settings were
-        copied from another model, so a person checks it first. Models
-        outside ``_model_sample_res`` and an unanswered read pass.
-        """
-        expected = _model_sample_res(self._model)
-        if expected is None:
-            return
-        try:
-            configured = await self._read_param(MyActuatorParam.CURRENT_SAMPLE_RES)
-        except MotorError:
-            return
-        if abs(configured - expected) < 1e-3:
-            return
-        raise MotorError(
-            f"Motor {self._motor_id:#04x} on {self._bus.channel} has its current "
-            f"sample resistor set to {configured:g} mOhm, but an {self._model} "
-            f"uses {expected:g}, so it would deliver the wrong torque. Its other "
-            f"settings may have been copied from another motor too. Run `axol "
-            f"motor.set-config --channel {self._bus.channel} --id "
-            f"{self._motor_id:#04x} --param CURRENT_SAMPLE_RES --value "
-            f"{expected:g} --force-protected`, power-cycle Axol, then try again."
-        )
-
     # ------------------------------------------------------------------ #
     # Public API (implements MotorDriver)                                  #
     # ------------------------------------------------------------------ #
@@ -768,7 +705,7 @@ class MyActuatorMotor(MotorDriver):
     async def enable(self) -> None:
         # Detect firmware version + model so the MIT command and feedback decode
         # use the ranges this motor's firmware actually implements, and so the
-        # Max Torque and current-sense checks below can run. A motor still
+        # Max Torque check below can run. A motor still
         # booting gets one retry; one that won't say what it is isn't driven,
         # as in axol-rt's prepare.
         try:
@@ -785,7 +722,6 @@ class MyActuatorMotor(MotorDriver):
                 ) from exc
         await self._check_direction()
         await self._check_torque_scale(fix=True)
-        await self._check_sample_res()
         await self._apply_low_voltage_threshold()
         # The joints have no brake, so there is nothing to release: the motor
         # takes torque on its first motion command. Read status 1 so a motor
@@ -801,7 +737,6 @@ class MyActuatorMotor(MotorDriver):
         await self._detect_capabilities()
         await self._check_direction()
         await self._check_torque_scale(fix=False)
-        await self._check_sample_res()
         running, error_bits = await self._running_state()
         if error_bits:
             raise MotorError(

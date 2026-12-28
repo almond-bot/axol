@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import struct
 import unittest
 from unittest import mock
@@ -91,8 +92,6 @@ def _motor(firmware: int, **params: float) -> tuple[MyActuatorMotor, _FakeBus]:
     # Exchange Phase 1 is a motor that turns the fleet's way; the direction
     # tests pass 0 for one that turns the reverse.
     params.setdefault("EXCHANGE_PHASE", 1.0)
-    # The fake motor is an X6 unless a test changes bus.model.
-    params.setdefault("CURRENT_SAMPLE_RES", 3.0)
     values = {int(MyActuatorParam[k]): v for k, v in params.items()}
     bus = _FakeBus(0x01, firmware, values)
     return MyActuatorMotor(bus, 0x01, kt=1.0), bus  # type: ignore[arg-type]
@@ -257,60 +256,37 @@ class MyActuatorTorqueScaleTest(unittest.IsolatedAsyncioTestCase):
 
 
 class MyActuatorSampleResTest(unittest.IsolatedAsyncioTestCase):
-    """CURRENT_SAMPLE_RES must match the model: 2 on an X8, 1 on an X8-P20-150,
-    3 on an X6."""
+    """Bring-up leaves CURRENT_SAMPLE_RES alone: the model doesn't tell which
+    resistor a drive has, so ``diag.arm-cycle`` measures it instead."""
 
-    async def test_each_series_passes_with_its_own_value(self) -> None:
-        for model, res in (
-            ("RMD-X6-P20-60", 3.0),
-            ("RMD-X8-P20-120", 2.0),
-            ("RMD-X8-P20-150", 1.0),
-        ):
-            motor, bus = _motor(MYACTUATOR_FW_V44, CURRENT_SAMPLE_RES=res)
-            bus.model = model
-            bus.params[MyActuatorParam.MAX_TORQUE] = 60.0 if "X6" in model else 129.0
+    async def test_an_x8_p20_120_starts_with_either_resistor(self) -> None:
+        for res in (1.0, 2.0):
+            motor, bus = _motor(
+                MYACTUATOR_FW_V44, MAX_TORQUE=129.0, CURRENT_SAMPLE_RES=res
+            )
+            bus.model = "RMD-X8-P20-120"
             await motor.enable()
             await motor.attach()
-
-    async def test_an_x8_with_an_x6_value_is_refused_and_not_written(self) -> None:
-        motor, bus = _motor(MYACTUATOR_FW_V44, MAX_TORQUE=129.0)
-        bus.model = "RMD-X8-P20-120"
-        for bring_up in (motor.enable, motor.attach):
-            with self.assertRaises(MotorError) as ctx:
-                await bring_up()
-            message = str(ctx.exception)
-            self.assertIn("current sample resistor set to 3 mOhm", message)
-            self.assertIn(
-                "--param CURRENT_SAMPLE_RES --value 2 --force-protected", message
+            self.assertNotIn(
+                MyActuatorParam.CURRENT_SAMPLE_RES, [i for i, _ in bus.writes]
             )
-        self.assertNotIn(MyActuatorParam.CURRENT_SAMPLE_RES, [i for i, _ in bus.writes])
 
-    async def test_an_x8_p20_150_with_the_x8_p20_120_value_is_refused(self) -> None:
-        motor, bus = _motor(MYACTUATOR_FW_V44, MAX_TORQUE=129.0, CURRENT_SAMPLE_RES=2.0)
-        bus.model = "RMD-X8-P20-150"
-        with self.assertRaises(MotorError) as ctx:
-            await motor.enable()
-        self.assertIn(
-            "--param CURRENT_SAMPLE_RES --value 1 --force-protected", str(ctx.exception)
-        )
+    async def test_a_late_write_reply_still_saves_the_value(self) -> None:
+        motor, bus = _motor(MYACTUATOR_FW_V44, CURRENT_SAMPLE_RES=2.0)
+        send = bus._send
 
-    async def test_an_x8_p20_150_read_without_its_suffix_is_refused(self) -> None:
-        # The -150 at 1 mOhm, but only "RMD-X8-P20" came back: the series
-        # value applies, so the motor is refused rather than driven.
-        motor, bus = _motor(MYACTUATOR_FW_V44, MAX_TORQUE=129.0, CURRENT_SAMPLE_RES=1.0)
-        bus.model = "RMD-X8-P20"
-        with self.assertRaises(MotorError):
-            await motor.enable()
+        async def slow(arbitration_id: int, data: bytes) -> None:
+            if data[0] == 0xC1 or (data[0] == 0xC0 and data[3] == 0x00):
+                asyncio.get_running_loop().call_later(
+                    0.2, lambda: asyncio.ensure_future(send(arbitration_id, data))
+                )
+            else:
+                await send(arbitration_id, data)
 
-    async def test_an_x6_with_an_x8_value_is_refused(self) -> None:
-        motor, _ = _motor(MYACTUATOR_FW_V44, MAX_TORQUE=60.0, CURRENT_SAMPLE_RES=2.0)
-        with self.assertRaises(MotorError):
-            await motor.enable()
-
-    async def test_unknown_models_pass(self) -> None:
-        motor, bus = _motor(MYACTUATOR_FW_V44, CURRENT_SAMPLE_RES=7.0)
-        bus.model = "RMD-L-7015"
-        await motor.enable()
+        with mock.patch.object(bus, "_send", slow):
+            await motor.write_config(MyActuatorParam.CURRENT_SAMPLE_RES, 1.0)
+        self.assertEqual(bus.params[MyActuatorParam.CURRENT_SAMPLE_RES], 1.0)
+        self.assertEqual(bus.commits, 1)
 
 
 def _direction_writes(bus: _FakeBus) -> list[float]:

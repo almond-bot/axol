@@ -82,6 +82,13 @@ the report prints, the arms return home and the process exits with an error.
 A run whose camera check failed always exits with an error, also when the
 operator stopped it, so the dashboard's run history never shows it as passed.
 
+After the first cycle the test compares the torque each shoulder_1, shoulder_2
+and elbow reported with the arm's weight
+(:mod:`almond_axol.diagnostics.rom.torque_check`). When one is off, the test
+stops, has the operator release the items, disables the motors, corrects that
+motor's current sample resistor setting and exits with an error that asks for
+another run. A bench run (gravity off) and Mantis skip the check.
+
 Run via the CLI or directly:
     axol diag.arm-cycle
     uv run -m almond_axol.diagnostics.rom.enable
@@ -119,10 +126,16 @@ from ...robot.axol import (
 )
 from ...robot.axol import LIMITS as _AXOL_LIMITS
 from ...robot.config import ArmConfig, AxolConfig, FrictionParams
-from ...robot.gravity import MAX_PAYLOAD_KG
+from ...robot.gravity import MAX_PAYLOAD_KG, GravityCompensator
 from ...rt import Axol, Mantis
 from ...settings import resolve_gripper
 from ..telemetry_log import TelemetryCsvLogger
+from .torque_check import (
+    TorqueCheckFailed,
+    TorqueSampler,
+    correct_motors,
+    print_readings,
+)
 
 if TYPE_CHECKING:
     from ..zed.stream_check import CameraStreamCheck
@@ -973,6 +986,33 @@ async def _confirm(
             pass
 
 
+async def release_items(
+    robot: Axol | Mantis, sides: Iterable[str], web_prompts: bool
+) -> None:
+    """Open each gripper in ``sides`` once the operator is ready to catch."""
+    gripper_i = JOINT_INDEX[Joint.GRIPPER]
+    left_q = home_pose()
+    right_q = home_pose()
+    for side in ("right", "left"):
+        if side not in sides:
+            continue
+        await _confirm(
+            f"Get ready to catch the item, then open the {side.upper()} gripper.",
+            web_prompts,
+            robot,
+            left_q,
+            right_q,
+        )
+        left_q, right_q = await move_grippers(
+            robot,
+            left_q,
+            right_q,
+            1.0 if side == "left" else left_q[gripper_i],
+            1.0 if side == "right" else right_q[gripper_i],
+            GRIPPER_SPEED,
+        )
+
+
 async def _positions(robot: Axol | Mantis) -> tuple[np.ndarray, np.ndarray]:
     """Measured positions as (left, right); an absent arm reports home."""
     left, right = await robot.get_positions()
@@ -1151,6 +1191,9 @@ async def _run_axol(
             left_joints=arm_joints["left"],
             right_joints=arm_joints["right"],
         )
+    # Built before the motors are enabled: it takes long enough to stall the
+    # target stream.
+    gravity = None if bench or target == "mantis" else GravityCompensator(config)
     await robot.enable()
     print("Motors enabled (realtime core armed).")
 
@@ -1183,6 +1226,8 @@ async def _run_axol(
     model_payload = 0.0 if bench else payload_kg
     keep_enabled = False
     grip_lost: GripLost | None = None
+    torque_failed: TorqueCheckFailed | None = None
+    released = False
 
     try:
         gripper_i = JOINT_INDEX[Joint.GRIPPER]
@@ -1254,6 +1299,26 @@ async def _run_axol(
         else:
             await hold_pose(robot, left_q, right_q, 5.0)
 
+        async def check_torque(
+            sampler: TorqueSampler,
+            left_q: np.ndarray,  # rad
+            right_q: np.ndarray,  # rad
+        ) -> None:
+            fit = asyncio.ensure_future(asyncio.to_thread(sampler.readings))
+            while not fit.done():
+                await _stream(robot, left_q, right_q)
+                await asyncio.wait({fit}, timeout=1.0 / CONTROL_RATE_HZ)
+            readings = fit.result()
+            print_readings(readings)
+            if any(not r.ok for r in readings):
+                raise TorqueCheckFailed(readings)
+
+        async def read_state() -> tuple[
+            tuple[np.ndarray | None, np.ndarray | None],
+            tuple[np.ndarray | None, np.ndarray | None],
+        ]:
+            return await robot.get_positions(), await robot.get_torques()
+
         async def soak_cycles() -> tuple[np.ndarray, np.ndarray, int]:
             left_q, right_q = home_with_grippers_closed()
             deadline = (
@@ -1274,22 +1339,51 @@ async def _run_axol(
 
                 left_q, right_q = home_with_grippers_closed()
 
-                left_q, right_q = await run_rom_cycle(
-                    robot,
-                    left_q,
-                    right_q,
-                    speed=AXOL_SPEED,
-                    pre_pose_speed=AXOL_PRE_POSE_SPEED,
-                    pause=AXOL_WAYPOINT_PAUSE,
-                    shoulder3_mirror=False,
-                    present=present,
-                    run_left=run_left,
-                    run_right=run_right,
-                    sweep_gripper=sweep_gripper,
-                    on_step=lambda label, c=cycle: note(f"cycle {c}, {label}"),
-                )
+                sampler: TorqueSampler | None = None
+                sampling: asyncio.Future[None] | None = None
+                if cycle == 1 and gravity is not None:
+                    sides = [
+                        side
+                        for side, run in (("left", run_left), ("right", run_right))
+                        if run
+                    ]
+                    for side in sides:
+                        if side in grasp_sides and model_payload > 0.0:
+                            gravity.set_payload(
+                                model_payload,
+                                GRIPPER_TIP_OFFSET,
+                                is_left=side == "left",
+                            )
+                    sampler = TorqueSampler(gravity, read_state, sides)
+                    sampling = asyncio.ensure_future(sampler.run())
+                try:
+                    left_q, right_q = await run_rom_cycle(
+                        robot,
+                        left_q,
+                        right_q,
+                        speed=AXOL_SPEED,
+                        pre_pose_speed=AXOL_PRE_POSE_SPEED,
+                        pause=AXOL_WAYPOINT_PAUSE,
+                        shoulder3_mirror=False,
+                        present=present,
+                        run_left=run_left,
+                        run_right=run_right,
+                        sweep_gripper=sweep_gripper,
+                        on_step=lambda label, c=cycle: note(f"cycle {c}, {label}"),
+                    )
+                finally:
+                    if sampling is not None:
+                        sampling.cancel()
+                        (stopped,) = await asyncio.gather(
+                            sampling, return_exceptions=True
+                        )
+                        if isinstance(stopped, Exception):
+                            print(f"The torque check stopped early: {stopped}")
 
                 print(f"\nCycle {cycle} complete.")
+                if sampler is not None:
+                    note(f"cycle {cycle}, torque check")
+                    await check_torque(sampler, left_q, right_q)
                 if time.monotonic() < deadline:
                     note(f"cycle {cycle}, pause between cycles")
                     print(f"Waiting {CYCLE_PAUSE}s ...")
@@ -1362,6 +1456,18 @@ async def _run_axol(
             await return_home(robot)
             keep_enabled = grasp
 
+    except TorqueCheckFailed as exc:
+        torque_failed = exc
+        print(f"\n{exc} Stopping the test.")
+        await report_cameras()
+        if robot.limp is None:
+            # Until every item is out, a stop must leave the grippers holding.
+            keep_enabled = grasp
+            await return_home(robot)
+            await release_items(robot, grasp_sides, web_prompts)
+            keep_enabled = False
+            released = robot.limp is None
+
     finally:
         if logger is not None:
             await logger.stop()
@@ -1380,6 +1486,33 @@ async def _run_axol(
         else:
             await robot.disable()
             print("Motors disabled.")
+
+    if torque_failed is not None:
+        corrected = False
+        if released:
+            print("\nCorrecting the motor settings ...")
+            corrected = await correct_motors(
+                torque_failed.readings,
+                {
+                    side: channel
+                    for side, channel, run in (
+                        ("left", left_channel, run_left),
+                        ("right", right_channel, run_right),
+                    )
+                    if run
+                },
+                payload_kg,
+            )
+        raise SystemExit(
+            f"Test failed: {torque_failed} "
+            + (
+                "The settings are corrected. Turn Axol off and on, then run this "
+                "test again to confirm."
+                if corrected
+                else "Don't use the arms until this test passes. See the torque "
+                "check above for what to do next."
+            )
+        )
 
     if grip_lost is not None:
         raise SystemExit(
