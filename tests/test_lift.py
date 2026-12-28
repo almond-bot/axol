@@ -661,6 +661,114 @@ class LiftStatusModeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._motion_frames(lift._send), [call(lift_module._OP_STOP)])
         self.assertFalse(lift._one_shot_active)
 
+    def _status_frame(
+        self, lift: Lift, drift: int, *, flags: int = 0x83, state: int = 0x03
+    ) -> None:
+        lift._on_message(
+            SimpleNamespace(
+                arbitration_id=lift_module._ID_STATUS,
+                data=struct.pack("<HhBbBB", 700, -500, flags, drift, 0, state),
+            )
+        )
+
+    async def test_legs_apart_stop_the_jog_until_they_are_level(self) -> None:
+        """Firmware before v0.10 hides the stall: drift is the only sign."""
+        lift = Lift()
+        lift._send = AsyncMock()  # type: ignore[method-assign]
+        stop = call(lift_module._OP_STOP)
+
+        lift.command(lift_module.DOWN)
+        await self._run_ticks(lift, 1)
+        self._status_frame(lift, -127)
+        self._status_frame(lift, -127)
+        lift._send.reset_mock()
+        with self.assertLogs(lift_module._logger, "ERROR") as logs:
+            await self._run_ticks(lift, 3)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(self._motion_frames(lift._send), [stop, stop, stop])
+
+        # Releasing and pressing again, either way, must not restart the legs.
+        for direction in (lift_module.DOWN, lift_module.UP):
+            lift.command(lift_module.STOP)
+            lift.command(direction)
+            lift._send.reset_mock()
+            await self._run_ticks(lift, 2)
+            self.assertEqual(self._motion_frames(lift._send), [stop, stop])
+
+        # Levelled by a technician: motion is allowed again.
+        self._status_frame(lift, 1, flags=0x01)
+        lift.command(lift_module.STOP)
+        await self._run_ticks(lift, 1)
+        lift.command(lift_module.UP)
+        lift._send.reset_mock()
+        await self._run_ticks(lift, 1)
+        self.assertEqual(
+            self._motion_frames(lift._send),
+            [call(lift_module._OP_JOG, struct.pack("<h", lift_module.JOG_SPEED))],
+        )
+
+    async def test_every_jog_is_preceded_by_a_status_request(self) -> None:
+        """Older firmware clears its stall flag on the next JOG."""
+        lift = Lift()
+        lift._send = AsyncMock()  # type: ignore[method-assign]
+        lift.command(lift_module.DOWN)
+        await self._run_ticks(lift, 3)
+        ops = [
+            c.args[0]
+            for c in lift._send.await_args_list
+            if c.args[0] in (lift_module._OP_GET_STATUS, lift_module._OP_JOG)
+        ]
+        self.assertEqual(ops, [lift_module._OP_GET_STATUS, lift_module._OP_JOG] * 3)
+
+    async def test_one_high_drift_reading_is_not_a_fault(self) -> None:
+        lift = Lift()
+        self._status_frame(lift, 125)
+        self.assertFalse(lift.legs_uneven)
+        self._status_frame(lift, 60)
+        self._status_frame(lift, 125)
+        self.assertFalse(lift.legs_uneven)
+        self._status_frame(lift, 125)
+        self.assertTrue(lift.legs_uneven)
+
+    async def test_firmware_uneven_bit_counts_at_once(self) -> None:
+        lift = Lift()
+        self._status_frame(lift, 104, state=0x83)
+        self.assertTrue(lift.legs_uneven)
+
+    async def test_uneven_legs_refuse_moves_but_allow_independent_homing(self) -> None:
+        lift = Lift()
+        lift._bus = SimpleNamespace()
+        lift._send = AsyncMock()  # type: ignore[method-assign]
+        self._status_frame(lift, 127, flags=0x01)
+        self._status_frame(lift, 127, flags=0x01)
+
+        with self.assertRaises(lift_module.LegsUnevenError):
+            await lift.set_position(500)
+        with self.assertRaises(lift_module.LegsUnevenError):
+            await lift.home()
+        self.assertEqual(
+            {c.args[0] for c in lift._send.await_args_list}, {lift_module._OP_STOP}
+        )
+
+        await lift.home(independent=True)
+        lift._send.reset_mock()
+        await self._run_ticks(lift, 2)
+        self.assertEqual(self._motion_frames(lift._send), [])
+        # Counts are not heights while homing, so drift is ignored there.
+        self._status_frame(lift, 127, flags=0x42, state=0x43)
+        self.assertFalse(lift.legs_uneven)
+
+    async def test_legs_apart_abort_a_position_move(self) -> None:
+        lift = Lift()
+        lift._bus = SimpleNamespace()
+        lift._send = AsyncMock()  # type: ignore[method-assign]
+        await lift.set_position(100)
+        for _ in range(2):
+            self._status_frame(lift, 127, flags=0x07)
+        lift._send.reset_mock()
+        await self._run_ticks(lift, 1)
+        self.assertEqual(self._motion_frames(lift._send), [call(lift_module._OP_STOP)])
+
     async def test_rejects_out_of_range_status_periods(self) -> None:
         with self.assertRaisesRegex(ValueError, "0 and 65535"):
             Lift(status_period_ms=-1)

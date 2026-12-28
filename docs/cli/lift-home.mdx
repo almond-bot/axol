@@ -12,11 +12,15 @@ axol lift.home --independent    # each leg to its own stops (loose legs only)
 
 There are two modes:
 
-- **Together** (default): for legs bolted to the base, with or without Axol on top. The legs move as one, and when the first leg reaches a stop, both stop, so the frame is never twisted. Any height difference the legs start with is kept.
+- **Together** (default): for legs bolted to the base, with or without Axol on top. The legs move as one, and when the first leg reaches a stop, both stop, so the frame is never twisted. Any height difference the legs start with is kept, so the command refuses to start when the legs are clearly uneven.
 - **Independent** (`--independent`, or the **Independent** toggle in the dashboard dialog): for loose legs, for example before mounting or after you replace a leg. Each leg runs to its own stops and is zeroed at its own bottom, so legs that start at different heights end up level.
 
 <Warning>
   Never home independently with the legs mounted. After the first leg reaches its stop, the other keeps pushing against the frame until its stall protection cuts it off.
+</Warning>
+
+<Warning>
+  Never home the lift to fix legs that are at different heights while Axol is mounted. Stop using the lift, inspect both columns, and contact support@almond.bot.
 </Warning>
 
 Lift firmware older than v0.9 ignores the mode and always homes each leg independently.

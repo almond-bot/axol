@@ -386,6 +386,7 @@ class _LiftDevice:
                     "moving": status.moving,
                     "homing": status.homing,
                     "stallFault": status.stall_fault,
+                    "legsUneven": status.legs_uneven,
                     "atLower": status.at_lower,
                     "atUpper": status.at_upper,
                     "driversEnabled": status.drivers_enabled,

@@ -49,6 +49,7 @@ def fmt_status(st: LiftStatus) -> str:
             ("moving", st.moving),
             ("pos_move", st.pos_move),
             ("STALL", st.stall_fault),
+            ("UNEVEN", st.legs_uneven),
             ("at_lower", st.at_lower),
             ("at_upper", st.at_upper),
             ("homing", st.homing),
@@ -120,8 +121,13 @@ def require_motion_preflight(
     *,
     operation: str,
     require_homed: bool,
+    allow_uneven: bool = False,
 ) -> LiftStatus:
-    """Fail closed on stale, faulted, or already-moving lift state."""
+    """Fail closed on stale, faulted, or already-moving lift state.
+
+    ``allow_uneven`` is for homing each leg on its own, which is what levels
+    legs that are at different heights.
+    """
     st = lift.status
     if st is None or not lift.status_is_fresh(STATUS_STALE_S):
         raise SystemExit(
@@ -146,7 +152,15 @@ def require_motion_preflight(
             f"ERROR: cannot start {operation}: DRV8245 fault mask "
             f"0x{st.driver_fault_mask:02x} is active."
         )
-    if st.stall_fault:
+    if st.legs_uneven and not allow_uneven:
+        raise SystemExit(
+            f"ERROR: cannot start {operation}: the lift's legs are at different "
+            "heights, so moving them together would twist the frame. Inspect "
+            "both columns and contact support@almond.bot before you use the "
+            "lift again."
+        )
+    # The firmware reports uneven legs as a stall too.
+    if st.stall_fault and not st.legs_uneven:
         raise SystemExit(
             f"ERROR: cannot start {operation}: a leg stall fault is latched; "
             "inspect and clear the obstruction first."

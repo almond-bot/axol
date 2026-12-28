@@ -23,11 +23,13 @@ def _status(
     save_pending: bool | None = False,
     fw_trial: bool | None = False,
     fw_updating: bool | None = False,
+    drift: int = 0,
+    uneven_fault: bool | None = False,
 ) -> LiftStatus:
     return LiftStatus(
         position_permille=500,
         velocity=0,
-        drift=0,
+        drift=drift,
         homed=homed,
         moving=moving,
         pos_move=moving,
@@ -43,6 +45,7 @@ def _status(
         save_pending=save_pending,
         fw_trial=fw_trial,
         fw_updating=fw_updating,
+        uneven_fault=uneven_fault,
     )
 
 
@@ -78,6 +81,8 @@ class LiftCliPreflightTest(unittest.TestCase):
     def test_every_controller_fault_blocks_direct_motion(self) -> None:
         cases = (
             (_status(stall_fault=True), "stall"),
+            (_status(stall_fault=True, uneven_fault=True), "different heights"),
+            (_status(drift=-127), "different heights"),
             (_status(driver_fault_mask=1), "fault mask"),
             (_status(drivers_enabled=False), "disabled"),
             (_status(vm_present=False), "24 V"),
@@ -99,6 +104,14 @@ class LiftCliPreflightTest(unittest.TestCase):
                     operation="position move",
                     require_homed=True,
                 )
+
+    def test_independent_homing_may_start_with_uneven_legs(self) -> None:
+        lift_cli.require_motion_preflight(
+            FakeLift(_status(stall_fault=True, uneven_fault=True)),
+            operation="homing",
+            require_homed=False,
+            allow_uneven=True,
+        )
 
     def test_stale_status_blocks_direct_motion(self) -> None:
         lift = FakeLift(_status())
