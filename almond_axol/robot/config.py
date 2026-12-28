@@ -796,9 +796,9 @@ class ArmConfig:
     # Folder with this arm's Joint Tracker models. Unset turns Joint Tracker off.
     joint_tracker_model_dir: str | None = None
     # Rate [Hz] that Joint Tracker assumes between commands, so its time step is
-    # 1 / joint_tracker_hz seconds. It is also how often Joint Tracker solves and
-    # sends a command, whatever rate commands come in at. Each solve takes about
-    # 2 ms of CPU per arm, so a lower rate uses less CPU.
+    # 1 / joint_tracker_hz seconds. Match it to the rate commands come in at: then
+    # every command is solved in order. At another rate, Joint Tracker solves the
+    # newest command, or repeats the last one, joint_tracker_hz times a second.
     joint_tracker_hz: float = 120.0
 
     def __post_init__(self) -> None:

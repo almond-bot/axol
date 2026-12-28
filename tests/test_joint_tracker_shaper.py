@@ -345,6 +345,103 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         # Tick 2 is half an interval away, so the send came on arrival.
         self.assertLess(sent_at_s[1] - submitted_at_s, GRID_SAMPLE_TIME_S / 4)
 
+    def seed_submit_rate(
+        self, shaper: JointTrackerShaper, intervals: float = 1.0, count: int = 32
+    ) -> None:
+        """Make the shaper see `count` past submits, `intervals` samples apart."""
+        now_s = time.monotonic()
+        step_s = intervals * shaper._sample_time_s
+        shaper._submit_times.clear()
+        shaper._submit_times.extend(now_s - (count - i) * step_s for i in range(count))
+
+    def test_the_submit_rate_picks_the_mode(self) -> None:
+        """Only a caller at the sample rate counts, and a stall does not end that."""
+        shaper = JointTrackerShaper(MODEL_DIR, SAMPLE_TIME_S, self.send, label="left")
+        self.assertFalse(shaper._submits_at_sample_rate())  # no submits yet
+        for intervals, expected in (
+            (1.0, True),
+            (1.05, True),
+            (0.5, False),
+            (2, False),
+        ):
+            with self.subTest(intervals=intervals):
+                self.seed_submit_rate(shaper, intervals)
+                self.assertEqual(shaper._submits_at_sample_rate(), expected)
+        self.seed_submit_rate(shaper, count=5)
+        self.assertFalse(shaper._submits_at_sample_rate())  # too few to tell
+        self.seed_submit_rate(shaper)
+        late_s = shaper._submit_times[-1] + 10 * SAMPLE_TIME_S
+        shaper._submit_times.extend([late_s] * 10)  # a stall, then its burst
+        self.assertTrue(shaper._submits_at_sample_rate())
+
+    async def test_at_the_sample_rate_every_target_is_solved_in_order(self) -> None:
+        """A burst after a delay is solved in full, and only its last point is sent."""
+        shaper = self.make_shaper(GRID_SAMPLE_TIME_S)
+        self.seed_submit_rate(shaper)
+        for value in (1.0, 2.0, 3.0, 4.0):  # all waiting when the worker first runs
+            shaper.submit(np.full(8, value))
+        out = await self.next_output()
+        np.testing.assert_allclose(out[:7], 4.0 + COMPENSATION_RAD)
+        shaper.submit(np.full(8, 5.0))  # solved on arrival
+        out = await asyncio.wait_for(self.outbox.get(), GRID_SAMPLE_TIME_S)
+        np.testing.assert_allclose(out[:7], 5.0 + COMPENSATION_RAD)
+        rows = [row[0] for row in self.tracker.streams[0].rows]
+        self.assertEqual(rows, [1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertTrue(self.outbox.empty())
+
+    async def test_at_the_sample_rate_the_last_target_is_held_until_a_reset(
+        self,
+    ) -> None:
+        """One late target adds no repeat. A longer gap repeats the last target."""
+        shaper = self.make_shaper(GRID_SAMPLE_TIME_S)
+        self.seed_submit_rate(shaper)
+        shaper.submit(np.full(8, 1.0))
+        await self.next_output()
+        await asyncio.sleep(1.5 * GRID_SAMPLE_TIME_S)
+        self.assertEqual(len(self.tracker.streams[0].rows), 1)
+        for _ in range(2):
+            out = await self.next_output()
+            np.testing.assert_allclose(out[:7], 1.0 + COMPENSATION_RAD)
+        shaper.reset()
+        while not self.outbox.empty():
+            self.outbox.get_nowait()
+        await asyncio.sleep(3 * GRID_SAMPLE_TIME_S)
+        self.assertTrue(self.outbox.empty())
+
+    async def test_at_the_sample_rate_a_long_backlog_keeps_only_the_newest(
+        self,
+    ) -> None:
+        """Past the in-order limit the worker drops to the newest target and warns."""
+        shaper = self.make_shaper(GRID_SAMPLE_TIME_S)
+        self.seed_submit_rate(shaper)
+        with (
+            patch.object(shaper, "_submits_at_sample_rate", return_value=True),
+            self.assertLogs(LOG_NAME, "WARNING") as logs,
+        ):
+            for value in range(40):
+                shaper.submit(np.full(8, float(value)))
+            out = await self.next_output()
+        np.testing.assert_allclose(out[:7], 39.0 + COMPENSATION_RAD)
+        self.assertEqual(len(self.tracker.streams[0].rows), 1)
+        self.assertIn("fell behind", logs.output[0])
+
+    async def test_at_the_sample_rate_an_error_is_raised_by_the_next_submit(
+        self,
+    ) -> None:
+        """A failed in-order solve stops the worker and reaches the caller once."""
+        shaper = self.make_shaper(GRID_SAMPLE_TIME_S)
+        self.seed_submit_rate(shaper)
+        self.tracker.on_solve = raise_once(RuntimeError("boom"))
+        with self.assertLogs(LOG_NAME, "ERROR"):
+            shaper.submit(np.full(8, 1.0))
+            assert shaper._worker is not None
+            await asyncio.wait_for(shaper._worker, TIMEOUT_S)
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            shaper.submit(np.full(8, 2.0))
+        shaper.submit(np.full(8, 3.0))
+        out = await self.next_output()
+        np.testing.assert_allclose(out[:7], 3.0 + COMPENSATION_RAD)
+
     async def test_worker_error_is_raised_once_then_the_worker_restarts(self) -> None:
         """Raises a solve or send error once, then restarts the worker on submit."""
         for stage in ("solve", "send"):

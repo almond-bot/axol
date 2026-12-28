@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import statistics
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,20 @@ _N_APPLY_SCALE = 1.0e-9
 # A folder to trace each arm's Joint Tracker into, for comparing what goes in with
 # what comes out. Unset, nothing is traced.
 TRACE_DIR_ENV = "AXOL_JOINT_TRACKER_TRACE_DIR"
+# The caller counts as running at the sample rate when the median of its last
+# _RATE_WINDOW submit intervals is within _RATE_TOLERANCE of the sample interval.
+# The median ignores a stall and the burst that follows it.
+_RATE_WINDOW = 31
+_RATE_MIN_INTERVALS = 15
+_RATE_TOLERANCE = 0.1
+# In order, time without a target [s] before the last one is solved again, and at
+# least two sample intervals. A repeat ahead of a target that is only late kicks the
+# arm, so this outlasts the event loop's usual stalls. It stays under axol-rt's 150 ms
+# watchdog, which would report a stalled stream.
+_HOLD_AFTER_S = 0.1
+# In order, the most waiting targets solved in one pass. With more, the arm would
+# trail the caller too far, so only the newest is solved.
+_MAX_IN_ORDER = 24
 
 
 class _Trace:
@@ -59,9 +75,19 @@ class _Trace:
 
 
 class JointTrackerShaper:
-    """Shape one arm's position targets with Joint Tracker, at most one per interval.
+    """Shape one arm's position targets with Joint Tracker.
 
-    The worker solves and sends one compensated target per sample interval of
+    Joint Tracker models consecutive references as one sample interval apart. A
+    caller that submits at the sample rate produces such a sequence, one step per
+    target, however unevenly the calls land. Dropping or repeating one of its
+    targets makes the reference step by two intervals or by none, and the
+    compensation turns that into a kick of several degrees. For that caller the
+    worker therefore solves every target once, in order, as it arrives. After a
+    delay it solves all that are waiting and sends only the last result. If targets
+    stop, it solves the last one again each interval.
+
+    At any other submit rate, targets are not one interval apart, and the worker
+    uses a tick grid instead, with at most one target per interval. The worker solves and sends one compensated target per sample interval of
     `sample_time_s`. The first target it takes starts a tick grid at that time, and
     tick k falls k intervals later. In each interval the worker solves the newest
     target waiting at its tick. If none is waiting, it waits until the next tick and
@@ -130,8 +156,11 @@ class JointTrackerShaper:
         self._generation = 0
         # True once the current stream holds a point, so reset() must replace it.
         self._stream_used = False
-        # Newest target the worker has not taken yet. A newer submit overwrites it.
-        self._latest: np.ndarray | None = None
+        # Targets the worker has not taken yet, oldest first. The bound only matters
+        # while the worker cannot run; _MAX_IN_ORDER is applied on the take.
+        self._pending: deque[np.ndarray] = deque(maxlen=_MAX_IN_ORDER + 1)
+        # Times of the last submits [s], for the submit rate.
+        self._submit_times: deque[float] = deque(maxlen=_RATE_WINDOW + 1)
         # Last target the worker took. A tick with no new target solves it again.
         self._hold: np.ndarray | None = None
         # The worker and the Event that wakes it belong to one event loop. A submit
@@ -153,8 +182,8 @@ class JointTrackerShaper:
     def submit(self, q: np.ndarray) -> None:
         """Queue one arm target for the worker, without waiting for the solve.
 
-        A target that is still waiting is replaced, so only the newest one can be
-        solved at the next tick. The first submit on an event loop starts the worker
+        At the sample rate every target is solved in order. At other rates only the
+        newest waiting target is solved at the next tick. The first submit on an event loop starts the worker
         there. A submit from another loop replaces the worker and its Event, which
         cannot be used on a second loop.
 
@@ -182,7 +211,8 @@ class JointTrackerShaper:
         target = np.array(q, dtype=np.float64)
         if self._trace is not None:
             self._trace.write("in", target)
-        self._latest = target
+        self._submit_times.append(loop.time())
+        self._pending.append(target)
         self._wake.set()
 
     def reset(self) -> None:
@@ -201,7 +231,7 @@ class JointTrackerShaper:
         with self._lock:
             # The worker takes its target under this lock, so a take never straddles a
             # reset.
-            self._latest = None
+            self._pending.clear()
             self._hold = None
             self._generation += 1
             if self._stream_used:
@@ -230,7 +260,10 @@ class JointTrackerShaper:
             self._trace.close()
 
     async def _run(self) -> None:
-        """Solve and send at most one target per sample interval until cancelled.
+        """Solve and send targets until cancelled.
+
+        While the caller submits at the sample rate, `_run_in_order_pass` solves
+        every target. Otherwise at most one target per sample interval is solved:
 
         Tick k of the grid falls at `t0 + k * sample_time_s`, where `t0` is the loop
         time at which the grid's first target is taken. Interval k runs from tick k
@@ -256,6 +289,14 @@ class JointTrackerShaper:
         generation = 0  # generation the grid started in
         k = 0  # interval whose solve comes next
         while True:
+            if self._submits_at_sample_rate():
+                t0_s = None  # a later return to the grid starts a new one
+                try:
+                    await self._run_in_order_pass()
+                except Exception as exc:
+                    self._stop_after_error(exc)
+                    return
+                continue
             deadline_s: float | None = None  # no grid: wait with no deadline
             if t0_s is not None:
                 tick_s = t0_s + k * dt_s
@@ -281,18 +322,84 @@ class JointTrackerShaper:
             if t0_s is None:  # the first target starts the grid, as interval 0
                 t0_s, generation, k = loop.time(), generation_now, 0
             try:
-                compensated = await loop.run_in_executor(
-                    None, self._solve, generation, target
-                )
-                # reset() ran during the solve, so this result must not be sent.
-                if compensated is not None and generation == self._generation:
-                    if self._trace is not None:
-                        self._trace.write("out", compensated)
-                    await self._send(compensated)
+                await self._solve_and_send(generation, [target])
             except Exception as exc:
                 self._stop_after_error(exc)
                 return
             k += 1
+
+    def _submits_at_sample_rate(self) -> bool:
+        """Whether the caller's recent submits are one sample interval apart."""
+        if len(self._submit_times) <= _RATE_MIN_INTERVALS:
+            return False
+        times = list(self._submit_times)
+        interval_s = statistics.median(b - a for a, b in zip(times, times[1:]))
+        return (
+            abs(interval_s - self._sample_time_s)
+            <= _RATE_TOLERANCE * self._sample_time_s
+        )
+
+    async def _run_in_order_pass(self) -> None:
+        """Wait for targets, solve all that are waiting in order, send the last.
+
+        Without a target for `_HOLD_AFTER_S`, the held target is solved again, then
+        once per interval until a target arrives. With no held target, which is the
+        case after a reset, it waits for a target.
+        """
+        dt_s = self._sample_time_s
+        wait_s = max(_HOLD_AFTER_S, 2 * dt_s)
+        while True:
+            # Clear before the check, so a submit in between is not missed.
+            self._wake.clear()
+            with self._lock:
+                generation = self._generation
+                targets = list(self._pending)
+                self._pending.clear()
+                if targets:
+                    self._hold = targets[-1]
+                hold = self._hold
+            if targets:
+                break
+            try:
+                await asyncio.wait_for(
+                    self._wake.wait(), None if hold is None else wait_s
+                )
+            except TimeoutError:
+                if hold is not None:
+                    await self._solve_and_send(generation, [hold])
+                wait_s = dt_s
+        if len(targets) > _MAX_IN_ORDER:
+            _logger.warning(
+                "Joint Tracker on the %s arm fell behind and dropped at least %d "
+                "target(s). The arm may jump.",
+                self._label,
+                len(targets) - 1,
+            )
+            targets = targets[-1:]
+        await self._solve_and_send(generation, targets)
+
+    async def _solve_and_send(self, generation: int, targets: list[np.ndarray]) -> None:
+        """Solve targets in order off the event loop, then send the last result.
+
+        Args:
+            generation: Generation the targets were taken in. After a reset, nothing
+                is sent.
+            targets: Raw arm targets [rad], each of shape `(8,)`, oldest first.
+        """
+
+        def solve_all() -> np.ndarray | None:
+            """Solve every target and return the last compensated one."""
+            compensated = None
+            for target in targets:
+                compensated = self._solve(generation, target)
+            return compensated
+
+        compensated = await asyncio.get_running_loop().run_in_executor(None, solve_all)
+        # reset() ran during the solve, so this result must not be sent.
+        if compensated is not None and generation == self._generation:
+            if self._trace is not None:
+                self._trace.write("out", compensated)
+            await self._send(compensated)
 
     async def _take_point(
         self, grid_generation: int | None, deadline_s: float | None
@@ -322,8 +429,9 @@ class JointTrackerShaper:
                 generation = self._generation
                 if grid_generation is not None and generation != grid_generation:
                     return generation, None
-                if self._latest is not None:
-                    self._hold, self._latest = self._latest, None
+                if self._pending:
+                    self._hold = self._pending[-1]
+                    self._pending.clear()
                     return generation, self._hold
                 if deadline_s is not None and loop.time() >= deadline_s:
                     return generation, self._hold  # no new target: the filler
