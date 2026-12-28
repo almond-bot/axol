@@ -95,7 +95,9 @@ class AttachedHubStateTest(unittest.TestCase):
                     chest="SINGLE" if role == "chest" else None,
                 )
                 self.assertEqual(state.candidate_count, 0)
-                self.assertEqual(state.validation_identity, ())
+                self.assertEqual(state.configured_profiles, frozenset())
+                # Checked once all the same: its cable may have moved.
+                self.assertTrue(state.validation_identity)
 
     def test_unpinned_single_channel_adapter_starts_discovery(self) -> None:
         # A fresh Jelly wheel-bus or chest-bus adapter enumerates as an

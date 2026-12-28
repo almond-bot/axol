@@ -40,7 +40,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Any
 
 from .. import progress
@@ -686,9 +686,17 @@ class OperationRunner:
     """Runs one core operation in-process at a time, with log capture."""
 
     def __init__(
-        self, robot_link: Any = None, settings: Any = None, jelly_link: Any = None
+        self,
+        robot_link: Any = None,
+        settings: Any = None,
+        jelly_link: Any = None,
+        misplaced_interfaces: Callable[[set[str]], list[str]] | None = None,
     ) -> None:
         self._robot_link = robot_link
+        # Which of the free CAN interfaces carry the wrong device (see
+        # cli.can.wiring); asked once per real Axol run, with the interfaces a
+        # link still holds. None skips the check.
+        self._misplaced_interfaces = misplaced_interfaces
         # Idle links to Jelly's wheel bus and lift controller
         # (serve.jelly_link.JellyLink). Released for every hardware run that
         # could drive Jelly (teleop drives it whenever it is attached) and
@@ -1071,6 +1079,19 @@ class OperationRunner:
                 session.close_stream()
                 return session
 
+        if needs_jelly and self._cables_moved(needs_robot):
+            from ..cli.can.wiring import CABLES_MOVED
+
+            session.status = "error"
+            session.error = CABLES_MOVED
+            session.emit(f"[serve] error: {CABLES_MOVED}")
+            if needs_robot and self._robot_link is not None:
+                self._robot_link.reacquire()
+            self._jelly_link.reacquire()
+            self._jelly_released = False
+            session.close_stream()
+            return session
+
         if cmd.execution == "async":
             target = self._run_async
         else:
@@ -1085,6 +1106,24 @@ class OperationRunner:
         )
         self._thread.start()
         return session
+
+    def _cables_moved(self, arms_released: bool) -> bool:
+        """True when a free CAN bus carries a different device than saved."""
+        if self._misplaced_interfaces is None:
+            return False
+        link = self._robot_link
+        owned: set[str] = set()
+        if (
+            link is not None
+            and not arms_released
+            and link.status().get("state") != "disconnected"
+        ):
+            owned = {channel for channel in link.channels() if channel}
+        try:
+            return bool(self._misplaced_interfaces(owned))
+        except Exception:  # noqa: BLE001 - only a positive finding may block
+            _logger.exception("CAN wiring check failed")
+            return False
 
     def _start_stall_watchdog(self, session: Session, needs_robot: bool) -> None:
         """Watch the CAN buses for a power loss while this operation runs."""

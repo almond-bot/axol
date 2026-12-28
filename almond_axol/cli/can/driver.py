@@ -367,14 +367,53 @@ def _load_available_driver() -> None:
     )
 
 
+def _runs_serial_firmware(device: Path) -> bool:
+    """True for a CAN adapter that enumerates as a serial port, not as gs_usb.
+
+    A CANable 2.0 keeps the same 16d0:117e IDs under its slcan firmware, but
+    presents a CDC ACM interface (class 02). No gs_usb can drive that, so it
+    must not make the kernel's own driver look outdated.
+    """
+    for class_file in device.parent.glob(f"{device.name}:*/bInterfaceClass"):
+        try:
+            if class_file.read_text().strip() == "02":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def serial_firmware_adapters() -> list[str]:
+    """Attached CAN adapters running serial firmware, by USB serial (or port)."""
+    found: list[str] = []
+    for vendor_file in _USB_DEVICES.glob("*/idVendor"):
+        device = vendor_file.parent
+        try:
+            usb_id = (
+                vendor_file.read_text().strip().lower(),
+                device.joinpath("idProduct").read_text().strip().lower(),
+            )
+        except OSError:
+            continue
+        if usb_id not in _OPTIONAL_USB_ALIASES or not _runs_serial_firmware(device):
+            continue
+        try:
+            found.append(device.joinpath("serial").read_text().strip() or device.name)
+        except OSError:
+            found.append(device.name)
+    return sorted(found)
+
+
 def _attached_usb_ids() -> set[tuple[str, str]]:
-    """Lowercase ``(vendor, product)`` IDs for attached USB devices."""
+    """Lowercase ``(vendor, product)`` IDs of attached devices gs_usb may drive."""
     ids: set[tuple[str, str]] = set()
     for vendor_file in _USB_DEVICES.glob("*/idVendor"):
         try:
             vendor = vendor_file.read_text().strip().lower()
             product = (vendor_file.parent / "idProduct").read_text().strip().lower()
         except OSError:
+            continue
+        if _runs_serial_firmware(vendor_file.parent):
             continue
         ids.add((vendor, product))
     return ids
@@ -393,7 +432,7 @@ def _attached_driver_devices() -> tuple[
         except OSError:
             continue
         expected = _EXPECTED_USB_TOPOLOGIES.get((vendor, product))
-        if expected is not None:
+        if expected is not None and not _runs_serial_firmware(device):
             devices.append((device.name, vendor, product, expected))
     return tuple(sorted(devices))
 
