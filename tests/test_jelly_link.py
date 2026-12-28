@@ -370,6 +370,7 @@ class LiftDeviceSnapshotTest(unittest.TestCase):
         self.assertFalse(board["moving"])
         self.assertFalse(board["homing"])
         self.assertFalse(board["stallFault"])
+        self.assertFalse(board["legsUneven"])
         self.assertFalse(board["atLower"])
         self.assertTrue(board["atUpper"])
         self.assertTrue(board["driversEnabled"])

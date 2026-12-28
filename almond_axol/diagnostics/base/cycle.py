@@ -448,10 +448,16 @@ class BaseCycle:
         deadline = self._timeout(span / 100.0 * self._lift_travel_s)
         while True:
             status = self.jelly.lift_status
+            if status is not None and status.legs_uneven:
+                raise DiagnosticFailure(
+                    "The lift's legs are at different heights. Don't move the "
+                    "lift. Inspect both columns and contact support@almond.bot."
+                )
             if status is not None and status.stall_fault:
                 raise DiagnosticFailure(
-                    "The lift stalled. Check for anything blocking it, then run "
-                    "axol lift.home and run the test again."
+                    "The lift stalled. Check for anything blocking it and that "
+                    "both columns are at the same height, then run the test "
+                    "again."
                 )
             height = self.lift_height()
             if move.direction == UP:

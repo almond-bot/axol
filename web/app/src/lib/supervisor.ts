@@ -794,6 +794,8 @@ export interface LiftBoardStatus {
   moving: boolean
   homing: boolean
   stallFault: boolean
+  /** The legs are at different heights; the lift refuses to move. */
+  legsUneven?: boolean
   atLower: boolean
   atUpper: boolean
   /** Firmware v0.4+ driver health; null on legacy frames. */
@@ -1158,12 +1160,13 @@ export function wheelFaults(status: JellyWheelsStatus | null | undefined): Wheel
   return status.motors.filter((m) => m.reachable != null && !wheelMotorHealthy(m))
 }
 
-/** Lift board problems worth a red dot: silent board, stall, or driver fault. */
+/** Lift board problems worth a red dot: silent board, uneven legs, stall, or driver fault. */
 export function liftFaultLabel(status: JellyLiftStatus | null | undefined): string | null {
   if (!status || status.state !== "connected") return null
   if (status.reachable === false) return "Lift board not answering"
   const board = status.status
   if (!board) return null
+  if (board.legsUneven) return "Lift legs uneven"
   if (board.stallFault) return "Lift stalled"
   if (board.driverFaultMask) return "Lift driver fault"
   if (board.vmPresent === false) return "No power to lift motors"
