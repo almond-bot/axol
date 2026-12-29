@@ -1794,6 +1794,7 @@ class SettingsStore:
                 if not self._strict:
                     self._repair_axol_channels(values)
                 return {"values": values, "cameras": raw.get("cameras")}
+            raise ValueError(f"{self._path} does not hold a settings object")
         except FileNotFoundError:
             pass
         return {"values": {}, "cameras": None}
