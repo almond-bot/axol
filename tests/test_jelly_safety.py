@@ -167,6 +167,12 @@ class JellyCanTimeoutConfigTest(unittest.IsolatedAsyncioTestCase):
         await self._assert_refused("link_timeout", link_timeout=float("nan"))
         await self._assert_refused("link_timeout", link_timeout=float("inf"))
 
+    async def test_a_long_command_timeout_alone_still_starts(self) -> None:
+        jelly = Jelly(JellyConfig(channel=None, lift=False, command_timeout=1.5))
+        await jelly.enable()
+        await jelly.disable()
+        self.assertEqual(jelly.config.link_timeout, 1.5)
+
     def test_default_timeout_is_200ms(self) -> None:
         self.assertEqual(JellyConfig().can_timeout_ms, 200.0)
 

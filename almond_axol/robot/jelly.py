@@ -809,6 +809,10 @@ class Jelly:
             raise ValueError("Jelly command_timeout must be a positive number")
         if not math.isfinite(cfg.stop_slew) or cfg.stop_slew <= 0.0:
             raise ValueError("Jelly stop_slew must be a positive number")
+        if cfg.link_timeout == JellyConfig.link_timeout < cfg.command_timeout:
+            # Only command_timeout was set (before link_timeout existed it was
+            # the only one): the wheels turn off when it passes, as then.
+            cfg = self._config = replace(cfg, link_timeout=cfg.command_timeout)
         if (
             not math.isfinite(cfg.link_timeout)
             or cfg.link_timeout < cfg.command_timeout
