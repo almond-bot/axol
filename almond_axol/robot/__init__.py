@@ -8,6 +8,7 @@ from ..rt.robot import Axol
 from .axol import (
     EITHER_STOP_JOINTS,
     AxolArm,
+    UnknownJointPositionError,
     arm_limits,
     closer_end_stop,
     end_stop_offset_from_position,
@@ -36,6 +37,7 @@ __all__ = [
     "closer_end_stop",
     "EITHER_STOP_JOINTS",
     "end_stop_offset_from_position",
+    "UnknownJointPositionError",
     "ArmConfig",
     "AxolConfig",
     "Jelly",

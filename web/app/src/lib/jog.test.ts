@@ -16,8 +16,10 @@ import {
   padCommand,
   planJogMove,
   PreviewQueue,
+  recoveryJointLabel,
   STICK_DEADZONE,
   withArmJog,
+  withJointTurn,
   type JogPose,
   type JogState,
 } from "./jog"
@@ -192,6 +194,26 @@ describe("withArmJog", () => {
       armSpeed: 0.3,
     })
     expect(holdMessage(IDLE_HOLD)).toEqual({ type: "hold", drive: [0, 0, 0], lift: 0 })
+  })
+})
+
+describe("withJointTurn", () => {
+  it("adds a held joint turn to the hold message, and none leaves it out", () => {
+    const turn = { arm: "right", joint: "wrist_3", direction: -1 } as const
+    expect(holdMessage(withJointTurn(IDLE_HOLD, turn))).toEqual({
+      type: "hold",
+      drive: [0, 0, 0],
+      lift: 0,
+      joint: { arm: "right", joint: "wrist_3", direction: -1 },
+    })
+    expect(withJointTurn(IDLE_HOLD, null)).toBe(IDLE_HOLD)
+  })
+
+  it("names the joint the way the page does", () => {
+    expect(recoveryJointLabel({ arm: "right", joint: "wrist_3" })).toBe("Right wrist 3")
+    expect(recoveryJointLabel({ arm: "left", joint: "wrist_2" })).toBe("Left wrist 2")
+    expect(recoveryJointLabel({ arm: "left", joint: "shoulder_1" })).toBe("Left shoulder 1")
+    expect(recoveryJointLabel({ arm: "right", joint: "elbow" })).toBe("Right elbow")
   })
 })
 
