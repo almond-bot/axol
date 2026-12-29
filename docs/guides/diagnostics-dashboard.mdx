@@ -14,7 +14,7 @@ The dashboard has four pages, listed under **Diagnostics** in the sidebar:
 | **Tuning** | The [tuning](#tuning) workbench. |
 | **Run history** | Past runs and their output. See [Run history](#run-history). |
 
-The **Hardware** section at the top of **Live** lists each device on CAN (Axol or Mantis, and Jelly's wheels and lift), and lets you connect or disconnect each one.
+The **Hardware** section at the top of **Live** lists each device on CAN (Axol or Mantis, and Jelly's wheels and lift), and lets you connect or disconnect each one. When each arm has its own CAN adapter, press **Identify arms** here after you move a CAN cable or change the robot. See [Axol and Mantis](/guides/control-panel#axol-and-mantis).
 
 On Axol on Jelly, the **Battery packs** row shows the paired packs and their charge over Bluetooth. Press **Find packs** or **Details** to open the battery packs dialog. See [Battery packs](/hardware-setup/jelly#battery-packs).
 
@@ -44,7 +44,7 @@ The buttons above the motor cards run these commands:
 
 | Button | What it does |
 |---|---|
-| **CAN setup** | Finds and sets up the Axol or Mantis hub ([`can.setup`](/cli/can-setup)). |
+| **CAN setup** | Finds and sets up the Axol or Mantis hub, or separate arm adapters ([`can.setup`](/cli/can-setup)). |
 | **CAN enable** | Opens the CAN adapter picker. See [Choose CAN adapters](#choose-can-adapters). |
 | **Set CAN ID** | Changes a motor's CAN ID ([`motor.set-can-id`](/cli/motor-set-can-id)). |
 | **Set zero position** | Sets one motor's zero, or walks you through zeroing each joint against its end stop ([`motor.set-zero-pos`](/cli/motor-set-zero-pos)). Axol only. |

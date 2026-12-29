@@ -17,6 +17,7 @@ import {
   isMcapRun,
   isModified,
   isRobotFreeRun,
+  liftFaultLabel,
   loadLocalHardwareProfile,
   loadOpSettings,
   missingCameraSerials,
@@ -39,6 +40,8 @@ import {
   type CameraSpec,
   type CommandSpec,
   type DatasetEpisode,
+  type JellyLiftStatus,
+  type LiftBoardStatus,
   type OperationId,
   type RobotStatus,
   type SchemaField,
@@ -570,6 +573,17 @@ describe("robotReadiness", () => {
   it("calls a single fault a motor problem", () => {
     const faults = [{ arm: "left", joint: "elbow", problem: "overheat", temperature: 80 }]
     expect(check({ robot: robot({ faults }) }).short).toBe("Check the motors")
+  })
+})
+
+describe("liftFaultLabel", () => {
+  const lift = (board: Partial<LiftBoardStatus>) =>
+    ({ state: "connected", reachable: true, status: board }) as JellyLiftStatus
+
+  it("names uneven legs ahead of the stall the board reports with them", () => {
+    expect(liftFaultLabel(lift({ stallFault: true, legsUneven: true }))).toBe("Lift legs uneven")
+    expect(liftFaultLabel(lift({ stallFault: true, legsUneven: false }))).toBe("Lift stalled")
+    expect(liftFaultLabel(lift({ stallFault: false }))).toBeNull()
   })
 })
 
