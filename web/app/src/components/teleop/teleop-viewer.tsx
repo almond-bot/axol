@@ -614,7 +614,7 @@ function LidarLayer({
         </MapLayer>
       )}
       <group ref={group} matrixAutoUpdate={false} visible={lidar.showScan !== false}>
-        <LidarPoints cloud={lidar.cloud} settings={lidar.settings} />
+        <LidarPoints cloud={lidar.cloud} settings={lidar.settings} hide={hide} />
         {lidar.mount && <LidarMarker mount={lidar.mount} />}
         {lidar.mount && (
           <group

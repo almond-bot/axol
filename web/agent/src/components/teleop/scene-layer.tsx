@@ -174,15 +174,19 @@ function CloudView({ view }: { view: CloudViewUniforms }) {
 }
 
 /**
- * The live view: each depth camera's newest frame as points. The first
+ * The live view: each depth camera's newest frame as points, the wrist
+ * cameras lined up with the head camera, and each surface drawn from the
+ * nearest camera that sees it. The first
  * `MAX_LIVE_CLOUDS` cameras (by slot) also hide what they cover in the
  * voxels and the kept views.
  */
 function LiveLayer({
+  stream,
   clouds,
   view,
   hide,
 }: {
+  stream: SceneStream
   clouds: LiveClouds
   view: CloudViewUniforms
   hide: CloudHideUniforms
@@ -203,7 +207,7 @@ function LiveLayer({
     }, 250)
     return () => clearInterval(timer)
   }, [live])
-  useFrame(() => live.sync(clouds, performance.now()))
+  useFrame(() => live.sync(clouds, performance.now(), stream.cameras))
   return <primitive object={live.group} />
 }
 
@@ -556,7 +560,7 @@ export function SceneLayer({
           cloudHide={hide}
         />
       )}
-      {live && <LiveLayer clouds={stream.clouds} view={cloudView} hide={hide} />}
+      {live && <LiveLayer stream={stream} clouds={stream.clouds} view={cloudView} hide={hide} />}
       {frusta && <CameraFrusta stream={stream} />}
       {shown && <PickMarker pick={shown} />}
       <ViewReporter cloud={cloud} stream={stream} frame={frame} live={live} views={views} />

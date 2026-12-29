@@ -1,4 +1,4 @@
-import { PerspectiveCamera, Vector4 } from "three"
+import { Matrix4, Object3D, PerspectiveCamera, Vector4 } from "three"
 import { describe, expect, it } from "vitest"
 import {
   CLOUD_HIDE_GLSL,
@@ -8,7 +8,9 @@ import {
   cloudBounds,
   cloudHideUniforms,
   cloudViewUniforms,
+  liveHide,
   poseMatrix,
+  scanHideShader,
   setCloudView,
 } from "./cloud-points"
 import type { CloudFrame, LiveClouds } from "./scene-clouds"
@@ -110,6 +112,59 @@ describe("LiveCloudPoints", () => {
     expect(depth[0]).toBe(3)
     live.dispose()
     expect(hide.uCloudOn.value).toEqual([0, 0, 0])
+  })
+
+  it("lines a camera up with its fix, and leaves the others where they are", () => {
+    const hide = cloudHideUniforms()
+    const live = new LiveCloudPoints(cloudViewUniforms(), hide)
+    const s = store(["left_arm", "overhead"])
+    live.sync(s, 0)
+    const before = live.get("left_arm")!.points.matrix.clone()
+    const fix = [1, 0, 0, 0.01, 0, 1, 0, 0, 0, 0, 1, 0.02]
+    live.sync(s, 0, [{ slot: "left_arm", fix }, { slot: "overhead" }])
+    const at = live.get("left_arm")!.points.matrix
+    expect(at.elements).toEqual(before.clone().multiply(poseMatrix(fix)).elements)
+    // What it hides, and the points it draws, move with it.
+    expect(hide.uCloudFromScene.value[0].elements).toEqual(at.clone().invert().elements)
+    expect(live.get("left_arm")!.uniforms.uSceneFromCam.value.elements).toEqual(at.elements)
+    expect(live.get("overhead")!.points.matrix.elements).toEqual(before.elements)
+    // The server stopped sending it: back to the camera's own pose.
+    live.sync(s, 0, [{ slot: "left_arm" }])
+    expect(live.get("left_arm")!.points.matrix.elements).toEqual(before.elements)
+  })
+
+  it("draws a surface two cameras see from the nearer one only", () => {
+    const hide = cloudHideUniforms()
+    const live = new LiveCloudPoints(cloudViewUniforms(), hide)
+    live.sync(store(["left_arm", "overhead"]), 0)
+    const head = live.get("overhead")!.points.material
+    // It looks at the other clouds, through the same uniforms, never at its own.
+    expect(head.defines).toEqual({ LIVE: 1 })
+    expect(head.uniforms.uSelf.value).toBe(1)
+    expect(head.uniforms.uCloudDepth0).toBe(hide.uCloudDepth0)
+    expect(head.vertexShader).toContain("cloudShown(at, z, uSelf)")
+    expect(head.vertexShader).toContain("c.z >= z")
+  })
+
+  it("leaves out lidar points on a surface a camera shows", () => {
+    const hide = liveHide()
+    const own = { uToScene: { value: new Matrix4() }, uHideOn: { value: 0 } }
+    const shader = {
+      uniforms: {} as Record<string, unknown>,
+      vertexShader: "void main() {\n#include <fog_vertex>\n}",
+    }
+    scanHideShader(hide, own)(shader as never)
+    expect(shader.uniforms.uToScene).toBe(own.uToScene)
+    expect(shader.uniforms.uCloudDepth0).toBe(hide.uniforms.uCloudDepth0)
+    expect(shader.vertexShader).toContain("cloudShown((uToScene")
+    // Placed in its own frame; without a scene drawn, nothing is left out.
+    const scan = new Object3D()
+    hide.place(scan, own)
+    expect(own.uHideOn.value).toBe(0)
+    hide.attach(new Object3D())
+    hide.place(scan, own)
+    expect(own.uHideOn.value).toBe(1)
+    expect(hide.toScene.uHideOn.value).toBe(0)
   })
 
   it("hides a stale camera's cloud, and it stops hiding the voxels", () => {

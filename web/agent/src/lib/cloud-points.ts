@@ -90,6 +90,14 @@ export const MAX_LIVE_CLOUDS = 3
 export const CLOUD_HIDE_MARGIN = 0.03
 export const CLOUD_HIDE_FRAC = 0.02
 
+/**
+ * Two live clouds show the same surface where they are this close (m, or
+ * this share of the depth). Only the nearer camera's points draw there, so
+ * one object never shows twice.
+ */
+export const CLOUD_SAME_MARGIN = 0.04
+export const CLOUD_SAME_FRAC = 0.03
+
 /** The uniforms a shader needs to hide what the live clouds cover. */
 export interface CloudHideUniforms {
   [name: string]: { value: unknown }
@@ -293,15 +301,15 @@ export class LiveHide {
     if (this.frame === frame) this.frame = null
   }
 
-  /** Place `object`'s frame in the scene's, once per frame before drawing it. */
-  place(object: Object3D | null) {
+  /**
+   * Place `object`'s frame in the scene's, once per frame before drawing it.
+   * `toScene` are the drawing shader's uniforms, for a layer with its own.
+   */
+  place(object: Object3D | null, toScene = this.toScene) {
     const on = this.frame !== null && object !== null
-    this.toScene.uHideOn.value = on ? 1 : 0
+    toScene.uHideOn.value = on ? 1 : 0
     if (on)
-      this.toScene.uToScene.value
-        .copy(this.frame!.matrixWorld)
-        .invert()
-        .multiply(object!.matrixWorld)
+      toScene.uToScene.value.copy(this.frame!.matrixWorld).invert().multiply(object!.matrixWorld)
   }
 }
 
@@ -321,6 +329,27 @@ export function mapHideShader(hide: LiveHide) {
         if ((uHideOn > 0.5 && cloudHides((uToScene * vec4(transformed, 1.0)).xyz)) ||
             coverHides((modelMatrix * vec4(transformed, 1.0)).xyz) ||
             rangeHides((modelMatrix * vec4(transformed, 1.0)).xyz)) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          gl_PointSize = 0.0;
+        }`
+      )
+  }
+}
+
+/** The live lidar points' shader change: skip a point on a surface a live
+ * camera cloud shows, so nothing shows twice. What only the lidar sees stays. */
+export function scanHideShader(hide: LiveHide, toScene: LiveHide["toScene"]) {
+  return (shader: WebGLProgramParametersWithUniforms) => {
+    Object.assign(shader.uniforms, hide.uniforms, toScene)
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "void main() {",
+        `uniform mat4 uToScene;\nuniform float uHideOn;\n${CLOUD_HIDE_GLSL}\n${CLOUD_SAME_GLSL}\nvoid main() {`
+      )
+      .replace(
+        "#include <fog_vertex>",
+        `#include <fog_vertex>
+        if (uHideOn > 0.5 && cloudShown((uToScene * vec4(transformed, 1.0)).xyz, 1.0e9, -1.0)) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           gl_PointSize = 0.0;
         }`
@@ -377,6 +406,29 @@ export const CLOUD_HIDE_GLSL = /* glsl */ `
   }
 `
 
+/**
+ * GLSL for a shader with {@link CLOUD_HIDE_GLSL}: `cloudShown(p, z, self)` is
+ * true where a live cloud other than `self` shows the surface at `p` (scene
+ * frame) from nearer than `z`. Unlike `cloudHides`, a point well in front of
+ * that surface stays: it may be something the camera missed.
+ */
+export const CLOUD_SAME_GLSL = /* glsl */ `
+  bool cloudShows(int i, sampler2D depth, mat4 fromScene, vec4 k, vec2 size, vec3 p, float z, float self) {
+    if (uCloudOn[i] < 0.5 || float(i) == self) return false;
+    vec4 c = fromScene * vec4(p, 1.0);
+    if (c.z < 0.05 || c.z >= z) return false;
+    vec2 px = vec2(k.x * c.x / c.z + k.z, k.y * c.y / c.z + k.w);
+    if (px.x < -0.5 || px.y < -0.5 || px.x > size.x - 0.5 || px.y > size.y - 0.5) return false;
+    float d = texelFetch(depth, clamp(ivec2(floor(px + 0.5)), ivec2(0), ivec2(size) - 1), 0).r;
+    return d > 0.0 && abs(c.z - d) < max(${CLOUD_SAME_MARGIN.toFixed(4)}, ${CLOUD_SAME_FRAC.toFixed(4)} * d);
+  }
+  bool cloudShown(vec3 p, float z, float self) {
+    return cloudShows(0, uCloudDepth0, uCloudFromScene[0], uCloudK[0], uCloudSize[0], p, z, self) ||
+        cloudShows(1, uCloudDepth1, uCloudFromScene[1], uCloudK[1], uCloudSize[1], p, z, self) ||
+        cloudShows(2, uCloudDepth2, uCloudFromScene[2], uCloudK[2], uCloudSize[2], p, z, self);
+  }
+`
+
 const vertexShader = /* glsl */ `
   uniform sampler2D uDepth;
   uniform vec2 uDepthSize;
@@ -390,9 +442,13 @@ const vertexShader = /* glsl */ `
   uniform float uTile;
   uniform float uNow;
   uniform float uMaxAge;
-  uniform mat4 uSceneFromCam;
   out float vAge;
+  #endif
+  uniform mat4 uSceneFromCam;
   ${CLOUD_HIDE_GLSL}
+  #ifdef LIVE
+  uniform float uSelf;
+  ${CLOUD_SAME_GLSL}
   #endif
   // The cell's centre in the image (px), the map from a fragment's offset
   // (px) to its place on the cell's patch (cells), and the point's size (px).
@@ -437,6 +493,13 @@ const vertexShader = /* glsl */ `
       return;
     }
     vAge = age;
+    #endif
+    #ifdef LIVE
+    vec3 at = (uSceneFromCam * vec4(p, 1.0)).xyz;
+    if (cloudShown(at, z, uSelf)) {
+      drop();
+      return;
+    }
     #endif
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
@@ -593,8 +656,9 @@ export function setCloudView(
 }
 
 /**
- * One cloud as three.js points. `kept` draws a kept view: tiles, age and
- * hiding under the live clouds (`hide`).
+ * One cloud as three.js points, hiding with the live clouds (`hide`). `kept`
+ * draws a kept view: tiles, age, and nothing a live cloud covers. A live
+ * cloud leaves out what another one shows from nearer ({@link setSelf}).
  */
 export class CloudPoints {
   readonly points: Points<BufferGeometry, ShaderMaterial>
@@ -621,16 +685,20 @@ export class CloudPoints {
         uTile: { value: 16 },
         uNow: { value: 0 },
         uMaxAge: { value: Infinity },
-        uSceneFromCam: { value: new Matrix4() },
-        ...(options.hide ?? cloudHideUniforms()),
       })
+    } else {
+      uniforms.uSelf = { value: -1 }
     }
+    Object.assign(uniforms, {
+      uSceneFromCam: { value: new Matrix4() },
+      ...(options.hide ?? cloudHideUniforms()),
+    })
     const material = new ShaderMaterial({
       glslVersion: GLSL3,
       vertexShader,
       fragmentShader,
       uniforms,
-      defines: kept ? { KEPT: 1 } : {},
+      defines: kept ? { KEPT: 1 } : { LIVE: 1 },
     })
     this.points = new Points(geometry, material)
     this.points.matrixAutoUpdate = false
@@ -673,9 +741,20 @@ export class CloudPoints {
     if (this.points.frustumCulled) {
       this.points.geometry.boundingSphere = cloudBounds(data) ?? new Sphere(new Vector3(), 0)
     }
-    poseMatrix(data.m, this.points.matrix)
+    this.setPose(data.m)
+  }
+
+  /** Place the cloud at `m`, moved by `fix` in the camera's own frame. */
+  setPose(m: readonly number[], fix?: readonly number[] | null) {
+    poseMatrix(m, this.points.matrix)
+    if (fix) this.points.matrix.multiply(poseMatrix(fix))
     this.points.matrixWorldNeedsUpdate = true
-    if (u.uSceneFromCam) (u.uSceneFromCam.value as Matrix4).copy(this.points.matrix)
+    ;(this.uniforms.uSceneFromCam.value as Matrix4).copy(this.points.matrix)
+  }
+
+  /** Which of the hiding live clouds this one is (-1: none of them). */
+  setSelf(i: number) {
+    if (this.uniforms.uSelf) this.uniforms.uSelf.value = i
   }
 
   /** The image over the grid (a decoded JPEG). The caller keeps it until replaced. */
@@ -737,7 +816,10 @@ export class CloudPoints {
  */
 export class LiveCloudPoints {
   readonly group = new Group()
-  private readonly items = new Map<string, { points: CloudPoints; frame: CloudFrame | null }>()
+  private readonly items = new Map<
+    string,
+    { points: CloudPoints; frame: CloudFrame | null; fix: readonly number[] | null }
+  >()
   private readonly view: CloudViewUniforms
   private readonly hide: CloudHideUniforms
 
@@ -751,8 +833,15 @@ export class LiveCloudPoints {
     return this.items.size
   }
 
-  /** Match `store` at time `now` (ms, its clock): a stale camera's cloud hides. */
-  sync(store: LiveClouds, now: number) {
+  /**
+   * Match `store` at time `now` (ms, its clock): a stale camera's cloud hides.
+   * `fixes` line cameras up with the head camera, by slot.
+   */
+  sync(
+    store: LiveClouds,
+    now: number,
+    fixes: readonly { slot: string; fix?: readonly number[] }[] = []
+  ) {
     for (const [slot, item] of this.items) {
       if (!store.clouds.has(slot)) {
         item.points.dispose()
@@ -762,14 +851,20 @@ export class LiveCloudPoints {
     for (const [slot, cloud] of store.clouds) {
       let item = this.items.get(slot)
       if (!item) {
-        item = { points: new CloudPoints(this.view), frame: null }
+        item = { points: new CloudPoints(this.view, { hide: this.hide }), frame: null, fix: null }
         this.items.set(slot, item)
         this.group.add(item.points.points)
       }
-      if (item.frame !== cloud.frame) {
+      const fix = fixes.find((c) => c.slot === slot)?.fix ?? null
+      const fresh = item.frame !== cloud.frame
+      if (fresh) {
         item.frame = cloud.frame
         item.points.setDepth(cloud.frame)
         item.points.setImage(cloud.image)
+      }
+      if (fresh || item.fix !== fix) {
+        item.fix = fix
+        item.points.setPose(cloud.frame.m, fix)
       }
       item.points.points.visible = item.points.ready && store.fresh(slot, now)
     }
@@ -778,6 +873,7 @@ export class LiveCloudPoints {
       const item = i < slots.length ? this.items.get(slots[i]) : undefined
       setCloudHide(this.hide, i, item?.points ?? null)
     }
+    slots.forEach((slot, i) => this.items.get(slot)?.points.setSelf(i < MAX_LIVE_CLOUDS ? i : -1))
   }
 
   /** The drawn cloud of `slot`, if any. */

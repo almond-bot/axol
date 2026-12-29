@@ -270,6 +270,12 @@ export interface SceneCameraPose {
   m: ScenePose12
   /** Horizontal and vertical field of view (degrees). */
   fov: [number, number]
+  /**
+   * The move that lines a wrist camera up with the head camera, in the
+   * camera's frame: its live cloud draws at the cloud's pose times this.
+   * Older servers never send it.
+   */
+  fix?: ScenePose12
 }
 
 /** The server's 2 Hz camera poses, for drawing frusta. */

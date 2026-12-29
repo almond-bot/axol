@@ -92,7 +92,9 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
 ``camera_poses() -> list[dict]``
     ``[{"slot", "m": [12], "fov": [h, v]}]`` for the ``cameras`` message:
     each depth camera's latest pose in the scene frame (top 3 rows of the 4x4,
-    row-major) and its field of view in degrees.
+    row-major) and its field of view in degrees. A wrist camera lined up
+    with the head camera (:mod:`almond_axol.scene.agree`) also has ``fix``,
+    12 numbers: a viewer draws its live cloud at the cloud's pose times it.
 ``torso_from_scene() -> list[float] | None``
     ``T_torso_scene`` (12 numbers) at the latest pose: maps scene-frame points
     into the torso (URDF ``root``) frame, for pick replies.
@@ -162,6 +164,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .agree import EVERY_S, LOAD, Agreement
 from .clouds import CloudPublisher, cloud_slot
 from .coverage import OBSERVE_EVERY_S, Coverage
 from .feed import BaseSample, FeedBatch, JointSample
@@ -508,6 +511,11 @@ class SceneEngine:
             else None
         )
         self.clouds = CloudPublisher() if self.options.clouds else None
+        # Lines the wrist cameras up with the head camera, on a thread of its
+        # own that starts with the first real wrist camera's frame.
+        self.agreement = Agreement(HEAD_SLOT)
+        self._agree_thread: threading.Thread | None = None
+        self._agree_stop = threading.Event()
         # Whether anyone watches the live view and the clouds (set_outputs).
         self.want_live = True
         self.want_clouds = True
@@ -626,6 +634,7 @@ class SceneEngine:
         self._stop_intake_for(cam)
         if self.clouds is not None:
             self.clouds.forget(cam.slot)
+        self.agreement.forget(cam.slot)
         if cam.reader is not None:
             with contextlib.suppress(Exception):
                 cam.reader.close()
@@ -850,8 +859,10 @@ class SceneEngine:
                 depth = np.where(guard, np.float32(0.0), depth)
         T_world_cam = base.T_world_base @ T_base_cam
         cut = (frame.depth > 0) & (masked <= 0)
+        C = self.agreement.correction(cam.slot, T_base_cam)
+        T_shown = T_world_cam if C is None else T_world_cam @ C
         if live_on and live.publish(  # type: ignore[union-attr]
-            cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch, cut
+            cam.spec, depth, frame.K, T_shown, frame.t, self.scene.epoch, cut
         ):
             cam.live_t = frame.t
             cam.live.append((now, now - frame.t))
@@ -1158,6 +1169,10 @@ class SceneEngine:
                     depth = depth.copy()
                 depth[guard] = 0.0
                 self.floor_dropped_px += dropped
+        # The camera as it is on the robot, for the clouds the agent measures
+        # with, and lined up with the head camera, for everything drawn.
+        T_exact = T_world_cam
+        T_world_cam = self._lined_up(cam, frame, depth, T_world_cam, T_base_cam)
         # ``depth`` is the frame as fused: robot and below-floor pixels at 0.
         # A frame the live view didn't get on arrival (a sim camera's) goes
         # to it now.
@@ -1183,7 +1198,7 @@ class SceneEngine:
             shown, cut = self._cloud_cut(
                 cam, frame, depth, cut, T_base_cam, joints, fix
             )
-            self._publish_cloud(cam, frame, shown, T_world_cam, cut)
+            self._publish_cloud(cam, frame, shown, T_exact, cut)
         if not fuses_into_scene(cam.spec):
             self._last_frame_ms = (time.perf_counter() - start) * 1e3
             cam.fused.append(now)
@@ -1258,6 +1273,49 @@ class SceneEngine:
         self._frames += 1
         self._collect()
         return 1
+
+    def _lined_up(
+        self,
+        cam: _Cam,
+        frame: DepthFrame,
+        depth: np.ndarray,
+        T_world_cam: np.ndarray,
+        T_base_cam: np.ndarray,
+    ) -> np.ndarray:
+        """The pose to draw and fuse ``frame`` with: a wrist camera's lined
+        up with the head camera (:mod:`almond_axol.scene.agree`). Hands the
+        frame to the next fit too, when the camera is steady."""
+        if cam.spec.kind == "sim":
+            return T_world_cam  # exactly where the model puts it
+        lin, ang = cam.speed
+        if lin <= STEADY_MPS and ang <= STEADY_RADPS:
+            self.agreement.see(
+                cam.slot, frame.t, depth, frame.K, T_world_cam, T_base_cam
+            )
+        if cam.slot == HEAD_SLOT:
+            return T_world_cam
+        self._start_agree()
+        C = self.agreement.correction(cam.slot, T_base_cam)
+        return T_world_cam if C is None else T_world_cam @ C
+
+    def _start_agree(self) -> None:
+        if self._agree_thread is not None or self._fusion is None:
+            return  # without a fusion thread, the caller steps the agreement
+        self._agree_stop.clear()
+        self._agree_thread = threading.Thread(
+            target=self._agree_loop, name="scene-agree", daemon=True
+        )
+        self._agree_thread.start()
+
+    def _agree_loop(self) -> None:
+        while not self._agree_stop.is_set():
+            start = time.perf_counter()
+            try:
+                self.agreement.step()
+            except Exception:  # noqa: BLE001 - the scene goes on without it
+                _logger.exception("scene: lining up the cameras failed")
+            took = time.perf_counter() - start
+            self._agree_stop.wait(max(EVERY_S / 2, took / LOAD))
 
     def _keeper(
         self,
@@ -1552,6 +1610,11 @@ class SceneEngine:
             "liveStepMs": round(self._last_live_ms, 1),
             "cloudMs": round(self._last_cloud_ms, 1),
             "floor": self._floor_status(),
+            "agree": {
+                slot: fit
+                for slot in self.cams
+                if (fit := self.agreement.status(slot)) is not None
+            },
             "fineVoxel": self.fine.voxel if self.fine is not None else None,
             "fineMs": round(self._last_fine_ms, 1),
             "fine": self.fine.status() if self.fine is not None else None,
@@ -1617,7 +1680,16 @@ class SceneEngine:
                     round(math.degrees(2 * math.atan(w / (2 * fx))), 2),
                     round(math.degrees(2 * math.atan(h / (2 * fy))), 2),
                 ]
-            out.append({"slot": cam.slot, "m": _rows12(T), "fov": fov})
+            pose = {"slot": cam.slot, "m": _rows12(T), "fov": fov}
+            _bs, base = self.history.base_at(t)
+            C = None
+            if base is not None:
+                C = self.agreement.correction(
+                    cam.slot, np.linalg.inv(base.T_world_base) @ T
+                )
+            if C is not None:
+                pose["fix"] = _rows12(C)
+            out.append(pose)
         return out
 
     def torso_from_scene(self, now: float | None = None) -> list[float] | None:
@@ -1731,6 +1803,10 @@ class SceneEngine:
             self._fusion_stop.set()
             self._fusion.join(timeout=5.0)
             self._fusion = None
+        if self._agree_thread is not None:
+            self._agree_stop.set()
+            self._agree_thread.join(timeout=5.0)
+            self._agree_thread = None
         if self.options.autosave and self.scene.voxel_count:
             try:
                 self.save(self.options.autosave)

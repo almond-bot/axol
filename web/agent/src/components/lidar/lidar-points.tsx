@@ -5,24 +5,32 @@
  */
 import { useEffect, useMemo, useRef } from "react"
 import { useFrame, useThree } from "@react-three/fiber"
-import { BufferAttribute, BufferGeometry, MathUtils } from "three"
+import { BufferAttribute, BufferGeometry, MathUtils, Matrix4, type Points } from "three"
+import { type LiveHide, scanHideShader } from "@/lib/cloud-points"
 import { discTexture } from "@/lib/disc-texture"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
 
 /**
  * The live scans, redrawn whenever a frame arrives or a setting changes.
  * With `mapEpoch`, they are drawn in that live map's frame (see
- * `LidarCloud.fill`).
+ * `LidarCloud.fill`). With `hide`, points on a surface a live camera cloud
+ * shows are not drawn.
  */
 export function LidarPoints({
   cloud,
   settings,
   mapEpoch = null,
+  hide,
 }: {
   cloud: LidarCloud
   settings: LidarSettings
   mapEpoch?: number | null
+  hide?: LiveHide
 }) {
+  const points = useRef<Points>(null)
+  // Where the points are in the 3D scene, for the shader.
+  const toScene = useMemo(() => ({ uToScene: { value: new Matrix4() }, uHideOn: { value: 0 } }), [])
+  const compile = useMemo(() => (hide ? scanHideShader(hide, toScene) : undefined), [hide, toScene])
   const invalidate = useThree((s) => s.invalidate)
   const geometry = useMemo(() => new BufferGeometry(), [])
   const texture = useMemo(() => discTexture(), [])
@@ -42,6 +50,7 @@ export function LidarPoints({
   useEffect(() => () => geometry.dispose(), [geometry])
 
   useFrame(() => {
+    hide?.place(points.current, toScene)
     const last = drawn.current
     if (
       last.revision === cloud.revision &&
@@ -66,13 +75,15 @@ export function LidarPoints({
   })
 
   return (
-    <points geometry={geometry} frustumCulled={false}>
+    <points ref={points} geometry={geometry} frustumCulled={false}>
       <pointsMaterial
         vertexColors
         sizeAttenuation
         map={texture}
         alphaTest={0.5}
         size={settings.pointSize / 100}
+        onBeforeCompile={compile}
+        customProgramCacheKey={hide ? () => "lidar-points-live" : undefined}
       />
     </points>
   )
