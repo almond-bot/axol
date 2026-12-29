@@ -321,6 +321,24 @@ class HeadRunTest(HeadCase):
             self.assertAlmostEqual(head.position.pan, stopped, delta=0.1 * DEG)
             self.assertAlmostEqual(head.position.tilt, 0.0, delta=0.2 * DEG)
 
+    def test_watching_reads_the_angles_without_power(self) -> None:
+        self.attach()
+        head = Head(HeadConfig())
+        head.watch()
+        try:
+            self.assertTrue(until(lambda: head.watching))
+            self.assertAlmostEqual(head.position.pan, 40 * DEG, delta=0.5 * DEG)
+            self.tilt.position = 30 * DEG  # turned by hand
+            self.assertTrue(
+                until(lambda: abs(head.position.tilt + 30 * DEG) < 0.5 * DEG)
+            )
+            self.assertFalse(head.running)
+            self.assertNotEqual(self.pan.status, 0x1)
+            self.assertNotEqual(self.tilt.status, 0x1)
+        finally:
+            head.stop()
+        self.assertFalse(head.watching)
+
     def test_an_unzeroed_head_is_never_powered(self) -> None:
         self.zero.unlink()
         with self.assertRaisesRegex(HeadError, "pan and tilt zero was never set"):

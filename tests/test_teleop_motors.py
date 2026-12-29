@@ -133,6 +133,22 @@ class TeleopMotorsTest(unittest.IsolatedAsyncioTestCase):
 
     # -- starting ------------------------------------------------------------------
 
+    async def test_the_motorized_head_follows_the_motors_switch(self) -> None:
+        """Opening the page must never power (and so turn) the head."""
+        head = SimpleNamespace(enable=AsyncMock(), disable=AsyncMock(), watch=Mock())
+        teleop = _teleop(start_motors=False)
+        teleop._head, teleop._live = head, Mock()
+        await teleop._connect_arms()
+        teleop._motors_on = False
+        await teleop._watch_head()
+        head.enable.assert_not_awaited()
+        head.watch.assert_called_once()
+
+        with patch.object(teleop_module, "enable_or_warn", AsyncMock()) as start:
+            await _switch(teleop, True)
+        self.assertTrue(teleop._motors_on)
+        start.assert_awaited_once_with(head)
+
     async def test_a_motors_off_start_only_opens_the_buses(self) -> None:
         teleop = _teleop(start_motors=False)
 
