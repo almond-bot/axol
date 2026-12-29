@@ -75,6 +75,8 @@ TOUCH_LIMP_FACTOR = 2.5
 _BASE_RATE_HZ = 100.0
 _BASE_FEED_HZ = 20.0
 _TIPS_HZ = 15.0
+# A planner that takes longer than this finishes while the session runs.
+_PLANNER_WAIT_S = 30.0
 # How long without a frame before the headset counts as gone from the page's
 # headset card (s).
 _HEADSET_STALE_S = 1.0
@@ -425,7 +427,8 @@ class TeleopArbiter:
     async def running(self) -> AsyncIterator[TeleopArbiter]:
         """Serve the page while the block runs.
 
-        Starts the page's planner and the base loop, and registers the
+        Starts the page's planner (waiting for it, unless it was started
+        earlier and is ready) and the base loop, and registers the
         arbiter as :func:`~almond_axol.jog.session.active_session`. Call it
         after Jelly is enabled. On exit navigation stops and nothing more
         is sent to Jelly.
@@ -434,6 +437,9 @@ class TeleopArbiter:
 
         self._link.enabled = True
         self.controller.start_planner()
+        # Building it takes the interpreter for a tenth of a second at a time,
+        # which would shake the arms of an operator who engages meanwhile.
+        await asyncio.to_thread(self.controller.wait_planner, _PLANNER_WAIT_S)
         stop = threading.Event()
         task = asyncio.create_task(self.run(stop), name="teleop-page")
         _set_active(self)

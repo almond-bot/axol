@@ -231,6 +231,7 @@ def _start_video_relay(
                 spec["stream_sbs"] = True
         specs[name] = spec
 
+    plain = {name: dict(spec) for name, spec in specs.items()}
     if depth:
         from ..video.depth_specs import apply_depth_specs
 
@@ -240,7 +241,17 @@ def _start_video_relay(
             getattr(cfg, "depth_models", None),
         )
 
-    relay = VideoRelayProcess(specs)
+    try:
+        relay = VideoRelayProcess(specs)
+    except RuntimeError as exc:
+        if specs == plain:
+            raise
+        _logger.warning(
+            "teleop: the cameras didn't start with depth (%s). Starting them "
+            "without it: no 3D scene in this session.",
+            exc,
+        )
+        relay = VideoRelayProcess(plain)
     if not relay.has_sources:
         relay.shutdown()
         return None
@@ -1085,6 +1096,8 @@ async def _run_teleop(
     from ..scene import feed
 
     async with teleop:
+        # While the cameras open: the control loop hasn't begun yet.
+        arbiter.controller.start_planner()
         # Prefer the out-of-process relay (gst-native cameras + WebRTC in
         # a subprocess, isolated from the control loops); fall back to
         # in-process sources when it isn't applicable.

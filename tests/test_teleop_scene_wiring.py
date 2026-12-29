@@ -50,6 +50,24 @@ def test_other_relays_get_no_depth(depth: bool | None) -> None:
     assert all("depth" not in spec for spec in specs.values())
 
 
+def test_cameras_that_fail_with_depth_start_without_it() -> None:
+    class NoDepth(_Relay):
+        def __init__(self, specs: dict[str, dict[str, Any]]) -> None:
+            if any("depth" in spec for spec in specs.values()):
+                raise RuntimeError("video relay did not become ready in time")
+            super().__init__(specs)
+
+    _Relay.instances = []
+    cfg = TeleopCmdConfig(cameras={"overhead": 41, "left_arm": 5})
+    with (
+        patch("almond_axol.video.video.webrtc_available", return_value=True),
+        patch("almond_axol.video.video_proc.VideoRelayProcess", NoDepth),
+    ):
+        relay = teleop_cli._start_video_relay(cfg, {41}, depth=True)  # noqa: SLF001
+    assert set(relay.specs) == {"overhead", "left_arm"}
+    assert relay.specs["overhead"]["stereo"] and "depth" not in relay.specs["overhead"]
+
+
 def _cfg(design: str, camera: str = "zed_x_one_s") -> TeleopCmdConfig:
     cfg = TeleopCmdConfig(sim=True)
     cfg.kinematics.robot_model = "mobile"
