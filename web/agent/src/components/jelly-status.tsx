@@ -130,7 +130,7 @@ export function BatteryIndicator({
       <BatteryIcon battery={battery} level={level} />
       <span className="font-mono text-xs tabular-nums">{batteryText(battery)}</span>
       {!battery.charging && (
-        <span className="font-mono text-[0.65rem] text-white/35 tabular-nums compact:hidden">
+        <span className="font-mono text-[0.65rem] text-white/35 tabular-nums compact:hidden bar-trim:hidden">
           {battery.voltage.toFixed(1)} V
         </span>
       )}

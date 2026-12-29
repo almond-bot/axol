@@ -63,7 +63,7 @@ export function RunMenu({
         className={cn(
           "flex h-8 items-center gap-2 rounded-md border bg-black/65 pr-1.5 pl-2.5 text-xs backdrop-blur transition-colors",
           // On a small screen the switch and the stop buttons share the first line.
-          "compact:order-first pointer-coarse:min-h-11",
+          "compact:order-first bar-flow:order-first pointer-coarse:min-h-11",
           motorsOn ? "border-[#eff483]/50 text-[#eff483]" : "border-white/15 text-white/80"
         )}
       >
@@ -77,7 +77,18 @@ export function RunMenu({
       </label>
 
       <OverlayPopover
-        label={view.label}
+        label={
+          // The switch and the dot say as much: leave the room to the stop buttons.
+          <span
+            className={cn(
+              view.motorsInTeleop &&
+                (view.tone === "ready" || view.tone === "idle") &&
+                "bar-flow:sr-only"
+            )}
+          >
+            {view.label}
+          </span>
+        }
         icon={
           working ? (
             <Loader2 className="animate-spin" />

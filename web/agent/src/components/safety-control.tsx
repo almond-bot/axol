@@ -144,7 +144,10 @@ export function SafetyControl({
   const startLabel = pending === "start" ? "Restoring power…" : "Restore power"
 
   return (
-    <div ref={ref} className="relative flex shrink-0 items-center gap-2 compact:contents">
+    <div
+      ref={ref}
+      className="relative flex shrink-0 items-center gap-2 compact:contents bar-flow:contents"
+    >
       {(showMotorFault || cycling) && (
         <button
           type="button"
@@ -160,7 +163,13 @@ export function SafetyControl({
           )}
         >
           <span className={cn("size-2 shrink-0 rounded-full", DOT_TONE.off)} />
-          {cycling ? "Power-cycling motors…" : "Motor fault"}
+          {cycling ? (
+            <span>
+              Power-cycling<span className="bar-trim:hidden"> motors</span>…
+            </span>
+          ) : (
+            "Motor fault"
+          )}
         </button>
       )}
       {view.tone === "on" || cycling ? (
@@ -171,7 +180,7 @@ export function SafetyControl({
           // off keeps it off.
           disabled={pending === "stop" || pending === "start"}
           title="Cuts power to Axol, like the E-Stop."
-          className="flex h-8 items-center gap-1.5 rounded-full bg-red-600 compact:order-first px-3 text-xs font-semibold text-white shadow-sm transition-colors outline-none hover:bg-red-500 focus-visible:ring-2 focus-visible:ring-red-300 disabled:opacity-60"
+          className="flex h-8 items-center gap-1.5 rounded-full bg-red-600 compact:order-first bar-flow:order-first px-3 text-xs font-semibold text-white shadow-sm transition-colors outline-none hover:bg-red-500 focus-visible:ring-2 focus-visible:ring-red-300 disabled:opacity-60"
         >
           <OctagonX className="size-4" aria-hidden />
           {stopLabel}
@@ -182,7 +191,7 @@ export function SafetyControl({
           onClick={() => void run("start")}
           disabled={pending !== null}
           title="Switches Axol's power back on."
-          className="flex h-8 items-center gap-1.5 rounded-full bg-emerald-600 compact:order-first px-3 text-xs font-semibold text-white shadow-sm transition-colors outline-none hover:bg-emerald-500 focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:opacity-60"
+          className="flex h-8 items-center gap-1.5 rounded-full bg-emerald-600 compact:order-first bar-flow:order-first px-3 text-xs font-semibold text-white shadow-sm transition-colors outline-none hover:bg-emerald-500 focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:opacity-60"
         >
           <Power className="size-4" aria-hidden />
           {startLabel}
@@ -198,7 +207,7 @@ export function SafetyControl({
           aria-haspopup="dialog"
           className={cn(
             "flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors outline-none hover:brightness-125 focus-visible:ring-2 focus-visible:ring-white/60",
-            "compact:order-first",
+            "compact:order-first bar-flow:order-first",
             PILL_TONE[view.tone]
           )}
         >

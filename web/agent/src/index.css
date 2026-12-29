@@ -25,6 +25,45 @@
 }
 
 /*
+ * Teleop's toolbar between a phone and a wide desktop. It stays on one line by
+ * giving up its least useful text first, a step at a time:
+ *
+ * - `bar-trim`: no **View from** label, temperature, battery voltage or key hint.
+ * - `bar-icons`: Layers, the cameras, Settings and healthy motors are icons.
+ * - `bar-tight`: **View from** is an icon too, and menus lose their arrow.
+ * - `bar-flow`: one run of buttons from the left, the switch and the stop
+ *   buttons first, as on a phone. Long warnings take a second line.
+ *
+ * Each width is what the longest state needs (motors moving, a motor fault).
+ * Touch targets are bigger, so a touch screen takes each step sooner. `compact`
+ * screens have their own rules and none of these.
+ */
+@custom-variant bar-trim {
+  @media (width >= 40rem) and (height >= 31.25rem) and (width < 96rem),
+    (pointer: coarse) and (width >= 40rem) and (height >= 31.25rem) and (width < 100rem) {
+    @slot;
+  }
+}
+@custom-variant bar-icons {
+  @media (width >= 40rem) and (height >= 31.25rem) and (width < 85rem),
+    (pointer: coarse) and (width >= 40rem) and (height >= 31.25rem) and (width < 90rem) {
+    @slot;
+  }
+}
+@custom-variant bar-tight {
+  @media (width >= 40rem) and (height >= 31.25rem) and (width < 74rem),
+    (pointer: coarse) and (width >= 40rem) and (height >= 31.25rem) and (width < 78rem) {
+    @slot;
+  }
+}
+@custom-variant bar-flow {
+  @media (width >= 40rem) and (height >= 31.25rem) and (width < 61rem),
+    (pointer: coarse) and (width >= 40rem) and (height >= 31.25rem) and (width < 64rem) {
+    @slot;
+  }
+}
+
+/*
  * Almond dark theme, mapped into shadcn token names so the ui/* primitives
  * pick up the brand palette automatically. Canvas is near-black charcoal with
  * a single lime-yellow accent (#eff483), matching the marketing site.

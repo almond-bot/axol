@@ -116,6 +116,20 @@ describe("HealthMenu", () => {
     )
   })
 
+  it("becomes an icon on a narrow toolbar, but keeps the words of a fault or a warning", async () => {
+    const classes = () => container.querySelector('[data-testid="health-label"]')!.className
+    await render({ robot: robot([motor()]) })
+    expect(classes()).toContain("bar-icons:sr-only")
+    await render({ robot: null })
+    expect(classes()).toContain("bar-icons:sr-only")
+    await render({ robot: robot([motor({ temperature: 72 })]) })
+    expect(label()).toContain("Motors warm")
+    expect(classes()).not.toContain("sr-only")
+    await render({ robot: robot([motor({ status: "OVER_TEMPERATURE" })]) })
+    expect(label()).toBe("1 fault")
+    expect(classes()).not.toContain("sr-only")
+  })
+
   it("says so when no motor has a reading, instead of empty rows", async () => {
     await render({
       robot: robot([motor({ status: null, temperature: null, voltage: null })]),

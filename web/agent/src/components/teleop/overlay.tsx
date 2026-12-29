@@ -44,7 +44,7 @@ export function OverlayPopover({
     return () => document.removeEventListener("pointerdown", onDown)
   }, [open, onOpenChange])
   return (
-    <div ref={box} className="relative compact:static">
+    <div ref={box} className="relative compact:static bar-flow:static">
       <button
         type="button"
         aria-expanded={open}
@@ -58,7 +58,12 @@ export function OverlayPopover({
       >
         {icon}
         {label}
-        <ChevronDown className={cn("transition-transform compact:hidden", open && "rotate-180")} />
+        <ChevronDown
+          className={cn(
+            "transition-transform compact:hidden bar-tight:hidden",
+            open && "rotate-180"
+          )}
+        />
       </button>
       {open && (
         <div

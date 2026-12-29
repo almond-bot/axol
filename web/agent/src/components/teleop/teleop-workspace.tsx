@@ -1840,29 +1840,29 @@ export default function TeleopWorkspace({
             {/* The toolbars along the top edge. */}
             <div
               ref={bar}
-              className="pointer-events-none absolute top-(--edge-t) right-(--view-r) left-(--edge-l) z-30 flex flex-wrap items-start gap-2 compact:gap-1.5"
+              className="pointer-events-none absolute top-(--edge-t) right-(--view-r) left-(--edge-l) z-30 flex flex-wrap items-start gap-2 compact:gap-1.5 bar-flow:gap-1.5"
             >
               {/* On a small screen both groups wrap as one. The Motors switch
                   and the stop buttons come first, always in view. */}
-              <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 compact:contents">
+              <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 compact:contents bar-flow:contents">
                 {toolbarStart}
                 {offeredViews.length > 0 && (
                   <label
                     className={cn(
                       TOOLBAR_BUTTON,
                       // On a small screen the icon opens the menu.
-                      "relative pr-1 compact:pr-2.5",
+                      "relative pr-1 compact:pr-2.5 bar-tight:pr-2.5",
                       shownView !== "free" && "border-[#eff483]/50 text-[#eff483]"
                     )}
                     title="Look at the scene from one of the robot's cameras"
                   >
                     <Video />
-                    <span className="compact:hidden">View from</span>
+                    <span className="compact:hidden bar-trim:hidden">View from</span>
                     <select
                       aria-label="View from"
                       value={shownView}
                       onChange={(event) => chooseView(event.target.value as ViewFrom)}
-                      className="h-6 cursor-pointer rounded bg-white/[0.06] px-1 text-xs text-white outline-none compact:absolute compact:inset-0 compact:size-full compact:opacity-0"
+                      className="h-6 cursor-pointer rounded bg-white/[0.06] px-1 text-xs text-white outline-none compact:absolute compact:inset-0 compact:size-full compact:opacity-0 bar-tight:absolute bar-tight:inset-0 bar-tight:size-full bar-tight:opacity-0"
                     >
                       <option value="free" className="bg-[#1a1a1a]">
                         Free
@@ -1877,7 +1877,7 @@ export default function TeleopWorkspace({
                 )}
                 {layersAvailable && (
                   <OverlayPopover
-                    label={<span className="compact:sr-only">Layers</span>}
+                    label={<span className="compact:sr-only bar-icons:sr-only">Layers</span>}
                     icon={<LayersIcon />}
                     title="Choose what the 3D view shows"
                     {...popoverProps("layers")}
@@ -1895,7 +1895,7 @@ export default function TeleopWorkspace({
                       className={TOOLBAR_BUTTON}
                     >
                       {panelsShown ? <VideoOff /> : <Video />}
-                      <span className="compact:sr-only">
+                      <span className="compact:sr-only bar-icons:sr-only">
                         {panelsShown ? "Hide cameras" : "Show cameras"}
                       </span>
                     </button>
@@ -1906,26 +1906,30 @@ export default function TeleopWorkspace({
                       title="If the camera video never connects, authorize the camera certificate once."
                       className={TOOLBAR_BUTTON}
                     >
-                      <ShieldCheck /> Authorize cameras
+                      <ShieldCheck /> <span className="bar-icons:sr-only">Authorize cameras</span>
                     </button>
                   ) : feedState.videoOff ? (
                     <span
                       className={cn(TOOLBAR_BUTTON, "text-white/50")}
                       title="Teleop isn't streaming video. Turn on streaming in the camera settings."
                     >
-                      <VideoOff /> No camera video
+                      <VideoOff /> <span className="bar-icons:sr-only">No camera video</span>
                     </span>
                   ) : (
-                    <span className={cn(TOOLBAR_BUTTON, "text-white/50")}>
-                      <Loader2 className="animate-spin" /> Waiting for cameras
+                    <span
+                      className={cn(TOOLBAR_BUTTON, "text-white/50")}
+                      title="Waiting for the cameras to connect."
+                    >
+                      <Loader2 className="animate-spin" />{" "}
+                      <span className="bar-icons:sr-only">Waiting for cameras</span>
                     </span>
                   ))}
               </div>
-              <div className="pointer-events-auto ml-auto flex flex-wrap items-center justify-end gap-1.5 compact:contents">
+              <div className="pointer-events-auto ml-auto flex flex-wrap items-center justify-end gap-1.5 compact:contents bar-flow:contents">
                 {toolbarEnd}
                 {settings && (
                   <OverlayPopover
-                    label={<span className="compact:sr-only">Settings</span>}
+                    label={<span className="compact:sr-only bar-icons:sr-only">Settings</span>}
                     icon={<Settings2 />}
                     align="right"
                     title="Settings for this session and for the robot"
@@ -1961,10 +1965,10 @@ export default function TeleopWorkspace({
                     type="button"
                     onClick={stopMotion}
                     title="Stop an arm move or a drive to a goal. Held controls stop when you let go."
-                    className="flex h-8 items-center gap-1.5 rounded-md border border-red-400/60 bg-red-600/90 px-3 text-xs font-medium whitespace-nowrap compact:order-first text-white shadow-lg shadow-black/40 transition-colors hover:bg-red-600 [&_svg]:size-3.5"
+                    className="flex h-8 items-center gap-1.5 rounded-md border border-red-400/60 bg-red-600/90 px-3 text-xs font-medium whitespace-nowrap compact:order-first bar-flow:order-first text-white shadow-lg shadow-black/40 transition-colors hover:bg-red-600 [&_svg]:size-3.5"
                   >
                     <OctagonX /> Stop motion{" "}
-                    <span className="compact:hidden pointer-coarse:hidden">
+                    <span className="compact:hidden bar-trim:hidden pointer-coarse:hidden">
                       <Kbd>Esc</Kbd>
                     </span>
                   </button>
@@ -1976,8 +1980,10 @@ export default function TeleopWorkspace({
             <div
               className={cn(
                 "pointer-events-none absolute top-(--bar-b) right-(--view-r) left-(--edge-l) z-10 flex flex-col items-center gap-2",
-                // Where the open controls would cover its middle, beside them.
-                dockOpen && "min-[720px]:max-xl:right-[calc(360px+1.5rem)] short:right-(--view-r)!"
+                // Where the open controls would cover its middle, beside them and
+                // clear of the camera panels on the left.
+                dockOpen &&
+                  "min-[720px]:max-xl:right-[calc(360px+1.5rem)] min-[720px]:max-xl:items-end short:right-(--view-r)! short:items-center!"
               )}
             >
               {runProblem && (
@@ -1990,9 +1996,17 @@ export default function TeleopWorkspace({
               )}
               {scenePicking && (
                 // The Arm tab says it too: on a small screen, leave the view free.
-                <span className="flex items-center gap-2 rounded-full border border-[#eff483]/40 compact:hidden bg-black/70 px-3 py-1.5 text-xs text-[#eff483]">
-                  <Crosshair className="size-3.5 shrink-0" /> Click a point on the scene to plan a
-                  move of the {arm} gripper there.
+                <span
+                  className={cn(
+                    "flex items-center gap-2 rounded-full border border-[#eff483]/40 compact:hidden bg-black/70 px-3 py-1.5 text-xs text-[#eff483]",
+                    dockOpen && "bar-flow:hidden"
+                  )}
+                >
+                  <Crosshair className="size-3.5 shrink-0" />
+                  <span>
+                    Click a point<span className="bar-tight:hidden"> on the scene</span> to plan a
+                    move of the {arm} gripper there.
+                  </span>
                 </span>
               )}
               {running && !ready && (

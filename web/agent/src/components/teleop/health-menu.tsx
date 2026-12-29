@@ -174,11 +174,14 @@ export function HealthMenu({
         <span
           data-testid="health-label"
           // A healthy robot is an icon on a small screen; a fault keeps its words.
-          className={cn(summary.tone === "ok" && "compact:sr-only")}
+          className={cn(
+            summary.tone === "ok" && "compact:sr-only",
+            (summary.tone === "ok" || summary.tone === "unknown") && "bar-icons:sr-only"
+          )}
         >
           {summary.label}
           {summary.hottest != null && summary.tone !== "bad" && (
-            <span className="ml-1.5 font-mono text-white/45 tabular-nums">
+            <span className="ml-1.5 font-mono text-white/45 tabular-nums bar-trim:hidden">
               {Math.round(summary.hottest)} °C
             </span>
           )}

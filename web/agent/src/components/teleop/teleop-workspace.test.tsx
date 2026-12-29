@@ -820,3 +820,40 @@ it("keeps Stop motion and the page's own controls on the toolbar, not in a menu"
   // On a small screen they come first.
   expect(button("Stop motion")!.className).toContain("compact:order-first")
 })
+
+describe("the toolbar on a narrow window", () => {
+  const cameras = ["head_camera_left_optical"]
+  /** Text a step of the toolbar hides, for the eye (`hidden`) or down to an icon (`sr-only`). */
+  const givesUp = (el: Element) => /bar-\w+:(hidden|sr-only)/.test(el.className)
+
+  it("keeps a name and a tooltip on every button that turns into an icon", async () => {
+    fake.state = liveState({ mode: "hardware" })
+    fake.feeds = [{ name: "overhead", stream: {} as MediaStream, leftHalf: false }]
+    await render({
+      sim: false,
+      sceneAvailable: true,
+      cameraSlots: ["overhead"],
+      settings: () => null,
+    })
+    await act(async () => (fake.viewer!.onCameraLinks as (links: string[]) => void)(cameras))
+    for (const name of ["Layers", "Hide cameras", "Settings"]) {
+      const label = [...button(name)!.querySelectorAll("span")].find((s) => s.textContent === name)!
+      expect(label.className, name).toContain("bar-icons:sr-only")
+      expect(button(name)!.title, name).not.toBe("")
+    }
+    const view = container.querySelector('select[aria-label="View from"]')!
+    expect(view.closest("label")!.title).not.toBe("")
+  })
+
+  it("never shortens Stop motion, and puts it first when the toolbar wraps", async () => {
+    fake.state = liveState()
+    await render()
+    const stop = button("Stop motion")!
+    expect(givesUp(stop)).toBe(false)
+    expect(stop.className).toContain("bar-flow:order-first")
+    // Only the key hint goes.
+    expect([...stop.querySelectorAll("*")].filter(givesUp).map((e) => e.textContent)).toEqual([
+      "Esc",
+    ])
+  })
+})

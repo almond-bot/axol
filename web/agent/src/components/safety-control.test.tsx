@@ -110,6 +110,14 @@ describe("SafetyControl", () => {
     expect(buttonNamed("Restore power")).toBeDefined()
   })
 
+  it("keeps the words of Cut power and a motor fault on a narrow toolbar", async () => {
+    replies["GET /api/safety/status"] = { ok: true, body: status(true) }
+    await render(true, ["front left wheel: over temperature"])
+    for (const name of ["Cut power", "Motor fault"])
+      expect(buttonNamed(name)!.outerHTML, name).not.toMatch(/bar-\w+:(hidden|sr-only)/)
+    expect(buttonNamed("Cut power")!.className).toContain("bar-flow:order-first")
+  })
+
   it("keeps the cut state when an older poll answers late", async () => {
     vi.useFakeTimers()
     replies["GET /api/safety/status"] = { ok: true, body: status(true) }
