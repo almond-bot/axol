@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from ..constants import ARM_JOINTS
+from ..utils.reforge_license import use_saved_license
 
 _logger = logging.getLogger(__name__)
 
@@ -131,7 +132,8 @@ class JointTrackerShaper:
         except ImportError as exc:
             raise RuntimeError(
                 f"Joint Tracker for the {label} arm needs reforge-core. "
-                "Install almond-axol[joint-tracker] on Python 3.12."
+                "Press Update in the control panel to install it, or install "
+                "almond-axol[joint-tracker] on Python 3.12 or 3.13."
             ) from exc
         config = JointTrackerConfig(
             num_joints=_N_ARM_JOINTS,
@@ -143,6 +145,8 @@ class JointTrackerShaper:
                 n_apply_scale=_N_APPLY_SCALE, basis_mode="b_spline"
             ),
         )
+        # reforge-core checks the license when it loads the models.
+        use_saved_license()
         # reforge-core is imported lazily, so its types are not available here.
         self._tracker: Any = JointTrackerInterface(config)
         self._buffer: Any = self._tracker.process_trajectory_stream_mode()

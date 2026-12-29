@@ -42,23 +42,17 @@ import asyncio
 import importlib.util
 import json
 import os
-import pwd
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
+from ..utils import reforge_license
+from ..utils.reforge_license import RUN_USER_ENV
+
 SCRIPT = Path(__file__).with_name("reforge_setup.sh")
 API_KEY_ENV = "REFORGE_API_KEY"
-RUN_USER_ENV = "AXOL_RUN_USER"
-# The account the script drops to when started as root, when nothing better
-# is known (the script's own default).
-DEFAULT_RUN_USER = "user"
-# The installer points the root service's dataset cache at the installing
-# user's home (HF_LEROBOT_HOME=/home/<user>/.cache/...), so its owner is the
-# operator account.
-LEROBOT_HOME_ENV = "HF_LEROBOT_HOME"
 INTERFACE_DIR_ENV = "REFORGE_INTERFACE_DIR"
 SIDES = ("left", "right")
 
@@ -100,44 +94,16 @@ def add_calibrate_parser(subparsers: argparse._SubParsersAction) -> None:  # typ
 def run_account() -> tuple[str, Path]:
     """The account the script runs under and its home directory.
 
-    Root (the installed service) hands the script to ``AXOL_RUN_USER``, else
-    the account Axol was installed for (:func:`installing_user`), else
-    ``user`` as the script itself does. Anyone else runs it as themselves.
-    Reforge stores its host ID under that account, so the license and the
-    runtime must agree on it.
+    Reforge stores its license and host ID under that account, so the runtime
+    must pick the same one (:mod:`almond_axol.utils.reforge_license`).
     """
-    if os.geteuid() != 0:
-        entry = pwd.getpwuid(os.geteuid())
-        return entry.pw_name, Path(entry.pw_dir)
-    name = os.environ.get(RUN_USER_ENV) or installing_user() or DEFAULT_RUN_USER
     try:
-        entry = pwd.getpwnam(name)
-    except KeyError:
+        return reforge_license.run_account()
+    except KeyError as exc:
         raise SystemExit(
-            f"No account named {name} on this computer. Set {RUN_USER_ENV} to the "
-            "account you run Axol under, then run this again."
+            f"{exc.args[0] if exc.args else 'The account was not found'}. Set "
+            f"{RUN_USER_ENV} to the account you run Axol under, then run this again."
         ) from None
-    return name, Path(entry.pw_dir)
-
-
-def installing_user() -> str | None:
-    """The non-root owner of the service's dataset cache, when it has one."""
-    raw = os.environ.get(LEROBOT_HOME_ENV)
-    if not raw:
-        return None
-    path = Path(raw)
-    for candidate in (path, *path.parents):
-        try:
-            uid = candidate.stat().st_uid
-        except OSError:
-            continue
-        if uid == 0:
-            return None
-        try:
-            return pwd.getpwuid(uid).pw_name
-        except KeyError:
-            return None
-    return None
 
 
 def resolve_hub_serial(explicit: str | None) -> str:
@@ -388,6 +354,7 @@ def run(args: argparse.Namespace) -> None:
             f"it ({INSTALL_DOCS}), then run Joint Tracker calibration again."
         )
     run_user, home = run_account()
+    reforge_license.return_license_to(run_user, home)
     interface_dir = Path(
         os.environ.get(INTERFACE_DIR_ENV) or home / "reforge-interface"
     )

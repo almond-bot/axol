@@ -11,7 +11,7 @@ Joint Tracker comes with the [one-command install](/installation) and with each 
 
 If Axol was installed before Joint Tracker was included, press **Update** in the control panel, or run the one-command install again.
 
-On a [development install](/advanced/development-install), add the `joint-tracker` extra on Python 3.12: `uv sync --extra joint-tracker`. Joint Tracker doesn't install on Python 3.13 or later.
+On a [development install](/advanced/development-install), the `sim` extra includes Joint Tracker on Linux. To install it without the simulator, run `uv sync --extra joint-tracker`. Joint Tracker needs Python 3.12 or 3.13.
 
 ## Models
 
@@ -37,7 +37,7 @@ Calibration needs a Reforge API key. Contact Almond to get it. If Joint Tracker 
 
    Restart any running operation, such as teleop, to use them.
 
-Reforge's tools and the models are stored in `~/reforge-interface` of the account you installed Axol from. To use another account, add `Environment=AXOL_RUN_USER=<account>` to the service in the same way.
+Reforge's tools and the models are stored in `~/reforge-interface` of the account you installed Axol from. The license is stored in `~/robot.env` of the same account. Keep both, because Axol reads them each time it starts the arms. To use another account, add `Environment=AXOL_RUN_USER=<account>` to the service in the same way.
 
 To calibrate from a terminal, put `REFORGE_API_KEY=<your key>` in a `.env` file in the folder you run `axol` from. Then run:
 
@@ -45,8 +45,6 @@ To calibrate from a terminal, put `REFORGE_API_KEY=<your key>` in a `.env` file 
 axol reforge.setup
 axol reforge.calibrate
 ```
-
-Calibration works on any install. The arms use the models only when Joint Tracker is installed. See [Install](#install).
 
 ## Turn it on
 

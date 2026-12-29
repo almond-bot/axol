@@ -14,6 +14,7 @@ from unittest import mock
 
 from almond_axol.cli import reforge
 from almond_axol.serve.commands import COMMANDS, get_schema
+from almond_axol.utils import reforge_license
 
 
 def _args(*, calibrate: bool, hub_serial: str | None = "HUB1") -> argparse.Namespace:
@@ -101,7 +102,7 @@ class RunAccountTest(unittest.TestCase):
                 mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_name="almond")),
             ):
                 os.environ.pop("AXOL_RUN_USER", None)
-                self.assertEqual(reforge.installing_user(), "almond")
+                self.assertEqual(reforge_license.installing_user(), "almond")
                 with (
                     mock.patch("os.geteuid", return_value=0),
                     mock.patch(
@@ -116,7 +117,7 @@ class RunAccountTest(unittest.TestCase):
     def test_installing_user_ignores_a_root_owned_cache(self) -> None:
         with mock.patch.dict(os.environ, {"HF_LEROBOT_HOME": "/root/.cache/x"}):
             with mock.patch.object(Path, "stat", return_value=mock.Mock(st_uid=0)):
-                self.assertIsNone(reforge.installing_user())
+                self.assertIsNone(reforge_license.installing_user())
 
     def test_root_with_unknown_run_user_says_what_to_set(self) -> None:
         with (
