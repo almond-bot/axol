@@ -57,6 +57,7 @@ The test stops Jelly and disables it when:
 - a wheel motor faults, or the wheels stop reporting their positions,
 - Jelly ends up past the distance or turn limit,
 - a move doesn't finish in time, for example because a wheel is stuck,
-- the lift stalls, stops reporting its height, or isn't homed.
+- the lift stalls, stops reporting its height, or isn't homed,
+- the lift's legs are at different heights.
 
-The error says what to check. Fix it, then run the test again.
+The error says what to check. Fix it, then run the test again. If the legs are at different heights, don't move the lift. See [The lift stops or won't move](/troubleshooting#the-lift-stops-or-wont-move).

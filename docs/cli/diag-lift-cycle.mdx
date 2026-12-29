@@ -41,6 +41,7 @@ The wheel motors don't need power. The command opens only the selected arm buses
 
   - When the first move starts, the command stops if an older firmware is running.
   - While the lift moves, it checks that `shoulder_1` stays clear and the other arm joints hold.
+  - Before and during each move, it checks that no leg has stalled and that both legs are at the same height. See [The lift stops or won't move](/troubleshooting#the-lift-stops-or-wont-move).
   - During the final `shoulder_1` return, it checks that the lift is still homed, stopped and fully up.
 </Note>
 

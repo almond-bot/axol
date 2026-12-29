@@ -13,6 +13,8 @@ axol lift.goto --percent 100 --speed 300
 
 The lift slows down as it reaches the target and keeps both legs level. The command reports the final height when the move ends. Press Ctrl-C, or **Stop** in the control panel, to stop the move right away.
 
+If a leg stalls or the legs move apart, the lift stops and the command ends with an error. It also refuses to start while the legs are at different heights. See [The lift stops or won't move](/troubleshooting#the-lift-stops-or-wont-move).
+
 `--speed` limits the speed in encoder counts/s. Full speed is about 650.
 
 <Note>
