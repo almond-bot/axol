@@ -1,4 +1,4 @@
-"""What a gripper just let go of, and how its fingers come out from round it.
+"""What a gripper's fingers are round, and how they come out from round it.
 
 Jaws that open leave the thing they held between the fingers. The scene can't
 show it: the hand hides it, and after a pull it isn't where the scene last saw
@@ -9,6 +9,11 @@ fingers are out, and a move that would swing the arm away first backs them out
 On a robot, a gripper had pulled a box 5 cm by its front wall and opened. The
 scene still held the wall where it had been, so the way to rest went sideways
 through the wall between the fingers.
+
+Open jaws that went round something and never closed are the same: the gripper
+that bumped the box had been put round its wall and sent to rest. A tool that
+puts them there says so (``JogController.note_around``), and what the scene saw
+there before the arm came shows it too (:func:`straddled`).
 """
 
 from __future__ import annotations
@@ -49,6 +54,15 @@ _SHEET_BACK_M = 0.02
 _SHEET_AHEAD_M = 0.10
 _SHEET_SIDE_M = 0.07
 _SHEET_STEP_M = 0.015
+# A checked way out holds from this near its start (rad): a step of it.
+_WAY_NEAR_RAD = 0.2
+# Something is between open jaws when the scene has this many points there that
+# it saw with the robot away: this far off each finger, this near the fingers'
+# middle, and this far from the fingertips up the fingers (m).
+_STRADDLED_LEAST = 2
+_OFF_FINGER_M = 0.004
+_BESIDE_M = 0.02
+_UP_FINGERS_M = (0.012, 0.060)
 
 
 @dataclass(frozen=True)
@@ -57,6 +71,24 @@ class LetGo:
 
     position: np.ndarray
     rotation: np.ndarray
+    way: tuple[np.ndarray, ...] = ()
+    """The joints (both arms') of a way out that the tool that went in checked
+    against the hand's own shape, from here: between two boards, the hand's
+    capsules find none."""
+
+    def way_from(self, q: np.ndarray, own: list[int]) -> list[np.ndarray] | None:
+        """:attr:`way` for the arm with the joints ``own``, or None when it is
+        no longer near the start of it."""
+        if not self.way:
+            return None
+        q = np.asarray(q, np.float64)
+        if float(np.abs(self.way[0][own] - q[own]).max()) > _WAY_NEAR_RAD:
+            return None
+        out = []
+        for row in self.way:
+            out.append(q.copy())
+            out[-1][own] = row[own]
+        return out
 
     @property
     def jaws(self) -> np.ndarray:
@@ -89,6 +121,25 @@ def held(measured: float | None, sent: float) -> bool:
     """Whether jaws ``measured`` open and ``sent`` to an opening hold
     something. Without a reading: no."""
     return measured is not None and measured > HELD and measured - sent > BLOCKED
+
+
+def straddled(
+    position: np.ndarray, rotation: np.ndarray, gap: float, scene: Obstacles | None
+) -> bool:
+    """Whether ``scene`` has something for certain between jaws ``gap`` (m)
+    apart at the tip pose given. Points that may be the gripper's own outline
+    (not ``solid``) don't count."""
+    solid = None if scene is None else getattr(scene, "solid", None)
+    if solid is None or gap <= 2.0 * _OFF_FINGER_M:
+        return False
+    local = (scene.points[solid] - np.asarray(position)) @ np.asarray(rotation)
+    between = (
+        (np.abs(local[:, 0]) <= gap / 2.0 - _OFF_FINGER_M)
+        & (np.abs(local[:, 1]) <= _BESIDE_M)
+        & (local[:, 2] >= _UP_FINGERS_M[0])
+        & (local[:, 2] <= _UP_FINGERS_M[1])
+    )
+    return int(between.sum()) >= _STRADDLED_LEAST
 
 
 def with_sheets(obstacles: Obstacles, left: list[LetGo]) -> Obstacles:

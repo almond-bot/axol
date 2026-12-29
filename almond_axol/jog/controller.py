@@ -75,7 +75,7 @@ from ..constants import urdf_path
 from ..kinematics.arm_ik import OBSTACLE_MARGIN_M, Obstacles, rotation_angle
 from ..kinematics.gripper_joints import GripperJoints, gripper_joints
 from ..kinematics.timing import limits_for, resample, retime
-from .let_go import LetGo, back_out, held, with_sheets
+from .let_go import LetGo, back_out, held, straddled, with_sheets
 from .planner import Arm, JogPlan, JogPlanner, Pose, Way, base_box, next_move_id
 from .reach import ReachGoal
 from .servo import FRAMES, ArmJog, Frame, JogLimits
@@ -146,6 +146,10 @@ STILL_AROUND = (
     "The {arm} gripper is still around what it let go of, and the arm can't "
     "back out from here without pushing on it. Hold the arm, turn the motors "
     "off, then move the gripper clear by hand."
+)
+STILL_HOLDING = (
+    "The {arm} gripper holds the wall of a box, and going to rest would drag the "
+    "box along. Open the {arm} gripper, then go to rest."
 )
 # How fast the page opens or closes a gripper: the share of its stroke per
 # second. The gripper's own speed limit applies on top.
@@ -488,6 +492,8 @@ class JogController(TwoArmMoves):
         # What each gripper let go of and still has between its fingers
         # (jog/let_go.py).
         self._let_go: dict[Arm, LetGo] = {}
+        # The same for one that holds something it mustn't carry off.
+        self._holding: dict[Arm, LetGo] = {}
         self._plans: dict[int, JogPlan] = {}
         # The last plan made (kept for the robot agent's move log).
         self._last_plan: JogPlan | None = None
@@ -1768,10 +1774,18 @@ class JogController(TwoArmMoves):
                     len(ignored),
                     np.round(ignored * 100.0).astype(int).tolist(),
                 )
-        # Fingers still round what they let go of come straight out first:
-        # the scene doesn't show it there.
         with self._lock:
             left = dict(self._let_go)
+            holding = [side for side in arms if side in self._holding]
+        if holding:
+            raise JogError(STILL_HOLDING.format(arm=holding[0]))
+        # Fingers still round what they let go of, or put round without
+        # closing, come straight out first: the scene doesn't show it there.
+        for side in arms:
+            if side not in left and self._straddles(planner, q_now, side, obstacles):
+                left[side] = LetGo(
+                    *(np.array(v) for v in planner.kinematics.tip(q_now, side))
+                )
         left = {
             arm: one
             for arm, one in left.items()
@@ -2408,6 +2422,43 @@ class JogController(TwoArmMoves):
             return None
         return (left, right) if math.isfinite(left + right) else None
 
+    def note_around(self, arm: Arm, *, holding: bool = False, way: Any = ()) -> None:
+        """``arm``'s open jaws are round something where the arm is now, or are
+        about to be: a move to rest backs them out first. ``holding``: they
+        closed on something that mustn't be carried off, so a move to rest is
+        refused until they open. ``way``: the checked way out from here, as
+        both arms' joints, if there is one (:attr:`LetGo.way`). Forgotten once
+        the fingers are out."""
+        if arm not in SIDES:
+            raise JogError("Choose the left or right gripper.")
+        with self._lock:
+            if self._planner is None or self._command is None:
+                return
+            position, rotation = self._planner.kinematics.tip(self._command, arm)
+            here = LetGo(
+                np.array(position),
+                np.array(rotation),
+                tuple(np.array(row, np.float64) for row in way),
+            )
+            self._holding.pop(arm, None)
+            self._let_go.pop(arm, None)
+            (self._holding if holding else self._let_go)[arm] = here
+
+    def _straddles(
+        self, planner: JogPlanner, q: np.ndarray, arm: Arm, scene: Any
+    ) -> bool:
+        """Whether ``arm``'s jaws stand open round something ``scene`` saw
+        there before the arm came."""
+        i = SIDES.index(arm)
+        joints = self._gripper_joints
+        stroke = None if joints is None else joints.max_width(arm)
+        if not stroke or not isinstance(scene, Obstacles) or self._grip[i] <= CLOSING:
+            return False
+        measured = self._measured_grips()
+        if held(None if measured is None else measured[i], self._grip[i]):
+            return False  # it holds that, and takes it along
+        return straddled(*planner.kinematics.tip(q, arm), self._grip[i] * stroke, scene)
+
     def _note_let_go_locked(
         self, arm: Arm, opening: float, measured: tuple[float, float] | None
     ) -> None:
@@ -2417,6 +2468,7 @@ class JogController(TwoArmMoves):
         if opening <= CLOSING:
             self._let_go.pop(arm, None)  # closing on it again
             return
+        was = self._holding.pop(arm, None)
         if opening <= self._grip[i]:
             return
         now = None if measured is None else measured[i]
@@ -2424,15 +2476,18 @@ class JogController(TwoArmMoves):
         if planner is None or self._command is None or not held(now, self._grip[i]):
             return
         position, rotation = planner.kinematics.tip(self._command, arm)
-        self._let_go[arm] = LetGo(np.array(position), np.array(rotation))
+        self._let_go[arm] = LetGo(
+            np.array(position), np.array(rotation), () if was is None else was.way
+        )
 
     def _forget_let_go_locked(self) -> None:
         """Drop what a gripper let go of once its fingers are out."""
-        if not self._let_go or self._planner is None or self._command is None:
+        if self._planner is None or self._command is None:
             return
-        for arm, left in list(self._let_go.items()):
-            if left.clear(self._planner.kinematics.tip(self._command, arm)[0]):
-                del self._let_go[arm]
+        for around in (self._let_go, self._holding):
+            for arm, left in list(around.items()):
+                if left.clear(self._planner.kinematics.tip(self._command, arm)[0]):
+                    del around[arm]
 
     def _back_out(
         self,
@@ -2453,7 +2508,9 @@ class JogController(TwoArmMoves):
             clear_of = None
             if scene is not None:
                 clear_of = planner.obstacles_for(scene, at, [])
-            points = back_out(planner.kinematics, at, arm, left[arm], clear_of)
+            points = left[arm].way_from(at, planner.indices(arm))
+            if points is None:
+                points = back_out(planner.kinematics, at, arm, left[arm], clear_of)
             if points is None:
                 raise JogError(STILL_AROUND.format(arm=arm))
             if points:

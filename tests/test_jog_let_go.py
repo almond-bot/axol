@@ -144,3 +144,65 @@ def test_what_was_left_is_an_obstacle_beside_the_scene(planner: Any) -> None:
     assert out.margin == 0.03
     assert not out.solid[0] and out.solid[1:].all()
     assert np.allclose((out.points[1:] - tip) @ left.jaws, 0.0, atol=1e-6)
+
+
+# -- open jaws put round something, never closed --------------------------------------
+
+
+def _wall(planner: Any, solid: bool = True) -> Obstacles:
+    """What the scene saw where the wall between the fingers is, as 2 cm cells,
+    before the arm came."""
+    tip, turn = planner.kinematics.tip(_stuck(), "right")
+    left = let_go.LetGo(np.array(tip), np.array(turn))
+    a, s = np.meshgrid(np.arange(-0.04, 0.035, 0.02), np.arange(-0.06, 0.061, 0.02))
+    points = (
+        left.position + a.reshape(-1, 1) * left.back + s.reshape(-1, 1) * turn[:, 1]
+    )
+    points = np.vstack([points, FAR])
+    return Obstacles(points, solid=np.full(len(points), solid))
+
+
+def _open_round_it(controller: JogController) -> None:
+    controller._robot.grips = (0.4, 0.45)  # noqa: SLF001
+    controller._grip = (0.4, 0.45)  # noqa: SLF001
+
+
+@pytest.mark.parametrize("told", [True, False])
+def test_open_jaws_round_a_wall_come_out_before_rest(
+    planner: Any, controller: JogController, told: bool
+) -> None:
+    # As on the robot: put round the wall open, then Go to rest. Either the
+    # tool that put them there said so, or the scene saw the wall before.
+    _open_round_it(controller)
+    if told:
+        controller.note_around("right")
+    controller.go_to_rest(obstacles=Obstacles(FAR) if told else _wall(planner))
+    way = _way(controller)
+    assert np.abs(_across(planner, way)).max() < 0.004
+    assert np.allclose(way[-1], rest_q(), atol=0.01)
+
+
+def test_what_may_be_the_gripper_s_own_outline_is_not_between_the_jaws(
+    planner: Any, controller: JogController
+) -> None:
+    _open_round_it(controller)
+    q = _stuck()
+    stray = _wall(planner, solid=False)
+    assert not controller._straddles(planner, q, "right", stray)  # noqa: SLF001
+    assert controller._straddles(planner, q, "right", _wall(planner))  # noqa: SLF001
+    # Nor is what closed jaws hold: that goes along.
+    controller._grip = (0.4, 0.0)  # noqa: SLF001
+    assert not controller._straddles(planner, q, "right", _wall(planner))  # noqa: SLF001
+
+
+def test_jaws_that_hold_a_wall_they_pull_don_t_go_to_rest(
+    controller: JogController,
+) -> None:
+    controller.note_around("right", holding=True)
+    with pytest.raises(JogError, match="Open the right gripper, then go to rest"):
+        controller.go_to_rest()
+    assert controller.running_move() is None
+    # Opened, the fingers back out first.
+    controller.set_grip("right", OPEN)
+    assert "right" in controller._let_go and not controller._holding  # noqa: SLF001
+    assert controller.go_to_rest()["reached"]

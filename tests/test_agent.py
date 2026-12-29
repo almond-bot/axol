@@ -818,6 +818,7 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
         "hold_with_both", "move_both", "let_go_with_both", "clearance", "hook_edge",
         "unhook", "drag", "pinch_edge", "support_under", "carry_out",
         "take_from_shelf",
+        "pull_by_wall",
         "find_color", "read_text", "detect",
         "scan_scene", "make_twin", "twin_view", "twin_segment", "twin_infer",
         "twin_check", "twin_info",

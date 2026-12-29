@@ -20,6 +20,8 @@ numbers rather than guesses:
 - ``carry_out``: the base backs away with the arms held still (they don't
   draw back to where they bend badly), or both arms draw back without a base.
 - ``take_from_shelf``: those, chained for a box on a shelf.
+- ``pull_by_wall``: one gripper pulls an open box out by its front wall and comes
+  away (:mod:`.wall_pull`).
 
 Near the object every leg is a straight line solved knot by knot
 (:mod:`.both_arms`), at the planned speed while the grippers are away from it
@@ -48,7 +50,7 @@ from .robot import PARALLEL, AgentError, RobotTools, _cm
 
 TOOL_NAMES = (
     "clearance", "hook_edge", "unhook", "drag", "pinch_edge", "support_under",
-    "carry_out", "take_from_shelf",
+    "carry_out", "take_from_shelf", "pull_by_wall",
 )  # fmt: skip
 # Those that move something (chat.MOVE_TOOLS): all but clearance.
 MOVE_NAMES = tuple(n for n in TOOL_NAMES if n != "clearance")
@@ -164,6 +166,9 @@ with the jaws until its middle stands at least 5 cm past the edge \
 clear of the shelf; support_under puts the other gripper under it, as near its \
 middle as the edge allows (leave at_x_cm out); move_both lifts it (dz_cm 2); carry_out backs the base \
 away. take_from_shelf runs that chain for a box on a shelf in one call.
+- To bring an open box forward on its shelf (not off it), use pull_by_wall: one \
+call measures the box, pulls it by its front wall and brings the arms to rest. If it \
+stops partway, look, then call unhook.
 - Another chain: a tray or a printer plate far back on a desk: hook_edge its \
 near lip from above, drag it toward you until it overhangs the desk's edge by \
 half its depth + 5 cm, unhook, pinch_edge the lip, support_under from the \
@@ -234,6 +239,8 @@ class _Kept:
     """What the tools know between calls, per robot."""
 
     hooks: dict[str, tuple[list[np.ndarray], np.ndarray]] = field(default_factory=dict)
+    # The pull whose jaws are round a box's wall, by arm (wall_pull.Pull).
+    walls: dict[str, Any] = field(default_factory=dict)
 
 
 _kept: WeakKeyDictionary[RobotTools, _Kept] = WeakKeyDictionary()
@@ -302,8 +309,10 @@ def _play(
     region: bh.Held | None,
     *,
     touch: bool,
+    scene: Any = None,
 ) -> bool:
-    """Play joint rows for both arms, the scene in ``region`` left out.
+    """Play joint rows for both arms, the scene in ``region`` left out (or
+    against ``scene``, already prepared).
     False when a move that may touch stopped short where it touched."""
     from ..jog.session import JogError  # noqa: PLC0415
 
@@ -313,10 +322,11 @@ def _play(
     play = getattr(session, "play_joints", None)
     if play is None:
         raise AgentError("This robot can't move its arms along a line.")
-    scene = _touch_scene(
-        bh._without(tools._obstacles(), region, 0.0),
-        touch,  # noqa: SLF001
-    )
+    if scene is None:
+        scene = _touch_scene(
+            bh._without(tools._obstacles(), region, 0.0),
+            touch,  # noqa: SLF001
+        )
     way = [np.stack([np.r_[r[:7], r[7:14]] for r in rows])]
     try:
         move = play("both", way, speeds=speed, touch=touch, obstacles=scene)
@@ -908,11 +918,22 @@ def _play_line(tools: RobotTools, arm: str, shift: np.ndarray, region: bh.Held) 
 
 
 def unhook(tools: RobotTools, arm: str) -> dict[str, Any]:
-    """Back out of the last hook the way it went in: up out of it first."""
+    """Back out of the last hook the way it went in: up out of it first. Or out
+    from round a wall that :func:`~.wall_pull.pull_by_wall` stopped at."""
     if arm not in SIDES:
         raise AgentError("Say which arm: left or right.")
     tools._check()  # noqa: SLF001
     session = tools._session()  # noqa: SLF001
+    from . import wall_pull  # noqa: PLC0415
+
+    pull = wall_pull.kept(tools, arm)
+    if pull is not None:
+        wall_pull.take_out(tools, pull)
+        return {
+            "arm": arm,
+            "unhooked": True,
+            "tip_cm": [_cm(v) for v in _tip(session, arm)],
+        }
     kept = _memory(tools).hooks.pop(arm, None)
     if not kept:
         raise AgentError(f"The {arm} gripper hooks nothing.")
@@ -1584,7 +1605,8 @@ TOOLS = (
     ),
     (
         "unhook",
-        "Take a gripper back out of the last hook_edge, the way it went in.",
+        "Take a gripper back out of the last hook_edge, or of a pull_by_wall that "
+        "stopped partway, the way it went in.",
         _ARM,
         ["arm"],
     ),
@@ -1685,6 +1707,29 @@ TOOLS = (
         },  # fmt: skip
         _NEED,
     ),
+    (
+        "pull_by_wall",
+        "Pull an open box toward the robot by its front wall, in one call. It stays "
+        "on what it stands on. One gripper goes round the wall, one jaw inside the "
+        "box and one in front, closes, pulls straight out, opens and comes away. "
+        "Then the arms go to rest. It works with a shelf close over the box. The "
+        "whole way in and out is checked first, and it refuses before moving if it "
+        "isn't safe. It measures the box itself: give roughly where its front is and "
+        "its size. The result says how far the box came out and turned.",
+        {
+            "arm": {
+                "type": "string",
+                "enum": list(SIDES),
+                "description": "Which arm. Default: the one on the box's side.",
+            },
+            **_OBJECT,
+            "distance_cm": {
+                "type": "number",
+                "description": "How far to pull it, 1 to 15. Default 5.",
+            },
+        },  # fmt: skip
+        _NEED,
+    ),
 )
 
 WAYS = {
@@ -1753,6 +1798,14 @@ def run(
             tools, thing_of(args), pinch=str(args.get("pinch", "right")),
             edge=_m(args, "edge_x_cm"), out=_m(args, "out_cm"), base=base,
         )  # fmt: skip
+    if name == "pull_by_wall":
+        from . import wall_pull  # noqa: PLC0415
+
+        far = _m(args, "distance_cm")
+        return wall_pull.pull_by_wall(
+            tools, thing_of(args), arm=arm or None,
+            distance=wall_pull.PULL_M if far is None else far,
+        )  # fmt: skip
     raise AgentError(f"No tool {name}.")
 
 
@@ -1765,6 +1818,7 @@ LABELS = {
     "support_under": "Putting a gripper under it",
     "carry_out": "Backing away with it",
     "take_from_shelf": "Taking the box out of the shelf",
+    "pull_by_wall": "Pulling the box out by its front wall",
 }
 
 

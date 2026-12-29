@@ -312,6 +312,47 @@ def test_the_edge_tools_take_it_out(
                        check=False)  # fmt: skip
 
 
+@pytest.mark.skipif(
+    not os.environ.get("AXOL_SIMLAB_E2E"), reason="minutes long: set AXOL_SIMLAB_E2E=1"
+)
+def test_a_box_comes_forward_by_its_front_wall(tmp_path: Path) -> None:
+    """``pull_by_wall`` with a shelf 9 cm over the box and its board ending 2 cm in
+    front of it: 5 cm out, still on its shelf, nothing beside it touched."""
+    env = {**os.environ, "AXOL_SIMLAB_DIR": str(tmp_path)}
+
+    def cli(*args: str) -> dict:
+        out = subprocess.run(
+            [sys.executable, "-m", "almond_axol.simlab", *args],
+            capture_output=True, text=True, env=env, timeout=900, check=False,
+        )  # fmt: skip
+        return json.loads(out.stdout)
+
+    sets = ["size_cm=[18,15,5]", "headroom_cm=9", "overhang_cm=-2", "mass_kg=0.3"]
+    try:
+        assert cli("start", "shelf_box", "--seed", "1",
+                   *(a for kv in sets for a in ("--set", kv)))["ok"]  # fmt: skip
+        before = cli("state")["things"]
+        x, y, z = before["box"]["torso_cm"]
+        args = {
+            "front_x_cm": x - 7.0, "y_cm": y + 0.5, "top_cm": z + 4.5,
+            "width_cm": 18, "depth_cm": 15, "height_cm": 5,
+        }  # fmt: skip
+        took = cli("tool", "pull_by_wall", json.dumps(args))
+        assert took["ok"], took
+        state = cli("state")
+        after = state["things"]
+        came = x - after["box"]["torso_cm"][0]
+        assert abs(came - 5.0) < 1.0 and not state["bumps"]
+        assert abs(took["result"]["came_out_cm"] - came) < 0.5
+        assert abs(after["box"]["torso_cm"][2] - z) < 0.3
+        for name in ("left box", "right box"):
+            assert np.allclose(after[name]["torso_cm"], before[name]["torso_cm"],
+                               atol=0.3)  # fmt: skip
+    finally:
+        subprocess.run([sys.executable, "-m", "almond_axol.simlab", "stop"], env=env,
+                       check=False)  # fmt: skip
+
+
 def test_a_twin_of_a_scan_stands_still(tmp_path: Path) -> None:
     """A twin (almond_axol/realsim: a textured map and items as meshes with
     convex collision pieces) loads with the robot, and nothing in it moves by

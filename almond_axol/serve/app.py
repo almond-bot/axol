@@ -3836,14 +3836,14 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             status_code=409,
         )
 
-    def _scene_obstacles(avoid: bool) -> Any:
+    def _scene_obstacles(avoid: bool, *, under_arm: bool = False) -> Any:
         """The 3D scene's cells for an arm plan or preview, or None (not
         wanted, no scene running, or it failed: plan as without one).
-        Blocking."""
+        ``under_arm``: with what it saw where the arm is now. Blocking."""
         if not avoid:
             return None
         try:
-            return scene_hub.obstacles()
+            return scene_hub.obstacles(under_arm=under_arm)
         except Exception:  # noqa: BLE001 - plan without the scene
             _logger.exception("jog: reading the scene for planning failed")
             return None
@@ -3934,7 +3934,9 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         avoid = True if req is None else req.avoidScene
 
         def _rest() -> dict[str, Any]:
-            return session.go_to_rest(obstacles=_scene_obstacles(avoid))
+            # Open jaws round something the arm now covers back out of it first.
+            scene = _scene_obstacles(avoid, under_arm=True)
+            return session.go_to_rest(obstacles=scene)
 
         try:
             return await asyncio.to_thread(_rest)

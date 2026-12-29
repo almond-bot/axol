@@ -1845,6 +1845,7 @@ class RobotTools:
         *,
         width: float | None = None,
         wall_below: float = jaws.WALL_BELOW_M,
+        checked: bool = False,
     ) -> dict[str, Any]:
         """Open (1) or close (0) ``arm``'s gripper, and wait for it.
 
@@ -1852,7 +1853,8 @@ class RobotTools:
         (:meth:`_room`): ``limited`` then says so, and no room at all is
         refused. A close says whether the jaws hold something
         (:mod:`.hold`); ``width`` is how wide the object should be between
-        them (m), when known. ``wall_below``: see :meth:`_room`."""
+        them (m), when known. ``wall_below``: see :meth:`_room`. ``checked``:
+        the caller knows the jaws have room to open that wide here."""
         from ..jog.session import JogError  # noqa: PLC0415
 
         self._check()
@@ -1861,7 +1863,7 @@ class RobotTools:
         closing = opening <= CLOSED
         limited = None
         if not closing:
-            full = self._stroke(session)
+            full = None if checked else self._stroke(session)
             room = None
             if full is not None:
                 room = self._room(session, arm, opening * full, below=wall_below)
