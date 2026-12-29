@@ -838,10 +838,10 @@ def pull_by_wall(
 
     # Across the wall the jaws meet its rim and its inside, not its thickness.
     across = WALL_M * math.sin(grasp.pitch) + grasp.down * math.cos(grasp.pitch)
-    _note(session, pull)
-    grip = tools.grip(side, 0.0, width=across)
+    # Said before they close: stopped halfway, they may hold it already.
     pull.closed = True
     _note(session, pull)
+    grip = tools.grip(side, 0.0, width=across)
     _logger.info("agent: pull_by_wall: %.3f m across the wall, %s", across, grip)
     # A wall that bends or tilts into line with the jaws is hardly thicker than
     # nothing between them: "unsure" goes on, slowly, and the box is measured

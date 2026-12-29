@@ -448,3 +448,27 @@ def test_the_agent_has_it() -> None:
     spec = next(t for t in handling.TOOLS if t[0] == "pull_by_wall")
     assert {"arm", "distance_cm", "front_x_cm"} <= set(spec[2])
     assert "arm" not in spec[3]
+
+
+def test_stop_while_the_jaws_close_leaves_no_way_to_drag_the_box(
+    planner: Any, camera: np.ndarray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm, tools, _world = _ready(planner, camera)
+    close = tools.grip
+
+    def grip(side: str, opening: float, **kw: Any) -> dict[str, Any]:
+        if opening > 0.0:
+            return close(side, opening, **kw)
+        arm.set_grip(side, opening)
+        arm.sleep(0.1)
+        tools.interrupt()
+        raise AgentError("Stopped by the operator.")
+
+    monkeypatch.setattr(tools, "grip", grip)
+    with pytest.raises(AgentError, match="Stopped"):
+        handling.run(tools, "pull_by_wall", _args())
+    tools.resume()
+    with pytest.raises(AgentError, match="holds the wall of a box"):
+        tools.rest()
+    assert handling.run(tools, "unhook", {"arm": "right"})["unhooked"]
+    assert tools.rest()["done"]
