@@ -87,7 +87,10 @@ and elbow reported with the arm's weight
 (:mod:`almond_axol.diagnostics.rom.torque_check`). When one is off, the test
 stops, has the operator release the items, disables the motors, corrects that
 motor's current sample resistor setting and exits with an error that asks for
-another run. A bench run (gravity off) and Mantis skip the check.
+another run. It also checks that no shoulder motor pushes unevenly
+(:mod:`almond_axol.diagnostics.rom.push_check`), and stops the same way with an
+error that names the correction to run. A bench run (gravity off) and Mantis
+skip both checks.
 
 Run via the CLI or directly:
     axol diag.arm-cycle
@@ -130,6 +133,7 @@ from ...robot.gravity import MAX_PAYLOAD_KG, GravityCompensator
 from ...rt import Axol, Mantis
 from ...settings import resolve_gripper
 from ..telemetry_log import TelemetryCsvLogger
+from .push_check import PushSampler, UnevenPush, print_push_readings
 from .torque_check import (
     TorqueCheckFailed,
     TorqueSampler,
@@ -1226,7 +1230,7 @@ async def _run_axol(
     model_payload = 0.0 if bench else payload_kg
     keep_enabled = False
     grip_lost: GripLost | None = None
-    torque_failed: TorqueCheckFailed | None = None
+    motor_failed: TorqueCheckFailed | UnevenPush | None = None
     released = False
 
     try:
@@ -1299,19 +1303,26 @@ async def _run_axol(
         else:
             await hold_pose(robot, left_q, right_q, 5.0)
 
-        async def check_torque(
+        async def check_motors(
             sampler: TorqueSampler,
+            pushes: PushSampler,
             left_q: np.ndarray,  # rad
             right_q: np.ndarray,  # rad
         ) -> None:
-            fit = asyncio.ensure_future(asyncio.to_thread(sampler.readings))
+            def judge():
+                return sampler.readings(), pushes.readings()
+
+            fit = asyncio.ensure_future(asyncio.to_thread(judge))
             while not fit.done():
                 await _stream(robot, left_q, right_q)
                 await asyncio.wait({fit}, timeout=1.0 / CONTROL_RATE_HZ)
-            readings = fit.result()
+            readings, push_readings = fit.result()
             print_readings(readings)
+            print_push_readings(push_readings)
             if any(not r.ok for r in readings):
                 raise TorqueCheckFailed(readings)
+            if any(not r.ok for r in push_readings):
+                raise UnevenPush(push_readings)
 
         async def read_state() -> tuple[
             tuple[np.ndarray | None, np.ndarray | None],
@@ -1341,6 +1352,7 @@ async def _run_axol(
 
                 sampler: TorqueSampler | None = None
                 sampling: asyncio.Future[None] | None = None
+                pushes: PushSampler | None = None
                 if cycle == 1 and gravity is not None:
                     sides = [
                         side
@@ -1356,6 +1368,8 @@ async def _run_axol(
                             )
                     sampler = TorqueSampler(gravity, read_state, sides)
                     sampling = asyncio.ensure_future(sampler.run())
+                    pushes = PushSampler(sides, robot.corrected_motors)
+                    robot.add_state_listener(pushes)
                 try:
                     left_q, right_q = await run_rom_cycle(
                         robot,
@@ -1372,6 +1386,8 @@ async def _run_axol(
                         on_step=lambda label, c=cycle: note(f"cycle {c}, {label}"),
                     )
                 finally:
+                    if pushes is not None:
+                        robot.remove_state_listener(pushes)
                     if sampling is not None:
                         sampling.cancel()
                         (stopped,) = await asyncio.gather(
@@ -1381,9 +1397,9 @@ async def _run_axol(
                             print(f"The torque check stopped early: {stopped}")
 
                 print(f"\nCycle {cycle} complete.")
-                if sampler is not None:
-                    note(f"cycle {cycle}, torque check")
-                    await check_torque(sampler, left_q, right_q)
+                if sampler is not None and pushes is not None:
+                    note(f"cycle {cycle}, motor check")
+                    await check_motors(sampler, pushes, left_q, right_q)
                 if time.monotonic() < deadline:
                     note(f"cycle {cycle}, pause between cycles")
                     print(f"Waiting {CYCLE_PAUSE}s ...")
@@ -1456,8 +1472,8 @@ async def _run_axol(
             await return_home(robot)
             keep_enabled = grasp
 
-    except TorqueCheckFailed as exc:
-        torque_failed = exc
+    except (TorqueCheckFailed, UnevenPush) as exc:
+        motor_failed = exc
         print(f"\n{exc} Stopping the test.")
         await report_cameras()
         if robot.limp is None:
@@ -1487,12 +1503,15 @@ async def _run_axol(
             await robot.disable()
             print("Motors disabled.")
 
-    if torque_failed is not None:
+    if isinstance(motor_failed, UnevenPush):
+        raise SystemExit(f"Test failed: {motor_failed} {motor_failed.advice()}")
+
+    if motor_failed is not None:
         corrected = False
         if released:
             print("\nCorrecting the motor settings ...")
             corrected = await correct_motors(
-                torque_failed.readings,
+                motor_failed.readings,
                 {
                     side: channel
                     for side, channel, run in (
@@ -1504,7 +1523,7 @@ async def _run_axol(
                 payload_kg,
             )
         raise SystemExit(
-            f"Test failed: {torque_failed} "
+            f"Test failed: {motor_failed} "
             + (
                 "The settings are corrected. Turn Axol off and on, then run this "
                 "test again to confirm."

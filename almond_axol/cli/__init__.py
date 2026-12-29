@@ -54,6 +54,7 @@ from .tune import factory as tune_factory
 from .tune import filter as tune_filter
 from .tune import gravity as tune_gravity
 from .tune import motion as tune_motion
+from .tune import motor as tune_motor
 from .tune import tf as tune_tf
 from .zed import driver as zed_driver
 from .zed import install as zed_install
@@ -214,6 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     tune_a4.add_parser(subparsers)
     tune_gravity.add_parser(subparsers)
     tune_factory.add_parser(subparsers)
+    tune_motor.add_parser(subparsers)
     calibration_cmd.add_parser(subparsers)
     repeatability.add_parser(subparsers)
     tune_motion.add_parser(subparsers)

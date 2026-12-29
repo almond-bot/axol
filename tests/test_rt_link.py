@@ -126,8 +126,9 @@ class RtLinkConfigureTest(unittest.IsolatedAsyncioTestCase):
         # core must stop on the hub's no-ACK report (hub firmware 2.01).
         # 22: the applied trailer on F telemetry (target seq + send age).
         # 23: the core no longer checks the current sample resistor.
+        # 24: the M message (measured motor corrections).
         # Bump both sides together (rust/axol-rt/src/serve.rs CONFIG_PROTO).
-        self.assertEqual(link.CONFIG_PROTO, 23)
+        self.assertEqual(link.CONFIG_PROTO, 24)
 
     async def test_configure_names_a_stale_binary_when_the_core_exits(self) -> None:
         rt = self._link(_ExitedProc())

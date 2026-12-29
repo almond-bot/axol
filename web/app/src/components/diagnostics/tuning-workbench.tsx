@@ -733,7 +733,8 @@ const TABS: WbTab[] = [
     command: "tune.factory",
     description:
       "Calibrate friction and gravity for all 14 joints in one run, working from " +
-      "the wrist inward on each arm. Each fit is saved to this robot's " +
+      "the wrist inward on each arm. Then check the shoulder motors and correct any " +
+      "that push unevenly. Each fit is saved to this robot's " +
       "calibration as it finishes. If the upload key (AXOL_SUPABASE_KEY) is set, " +
       "the result is also uploaded to the cloud under the hub serial. The run " +
       "takes about 1.5 hours.",
@@ -758,6 +759,35 @@ const TABS: WbTab[] = [
       },
     ],
     required: [],
+    drivesMotors: true,
+  },
+  {
+    key: "motor",
+    label: "Motor",
+    command: "tune.motor",
+    description:
+      "Check a shoulder motor that pushes unevenly and makes the arm vibrate. The " +
+      "joint swings through its range by itself, so clear the space around the arm and " +
+      "empty its gripper. If the motor needs a correction, it is measured, tested " +
+      "and saved to this robot's calibration. Takes 2 minutes if the motor is fine, " +
+      "about 25 if it isn't.",
+    presets: {},
+    fields: [
+      { key: "arm", label: "Arm", type: "select", options: ["left", "right"] },
+      {
+        key: "joint",
+        label: "Joint",
+        type: "select",
+        options: ["shoulder_1", "shoulder_2"],
+      },
+      {
+        key: "check",
+        label: "Check only",
+        type: "boolean",
+        hint: "Say if the motor needs a correction, without measuring one.",
+      },
+    ],
+    required: ["arm", "joint"],
     drivesMotors: true,
   },
   {

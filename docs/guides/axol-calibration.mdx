@@ -26,6 +26,8 @@ You can also press **Factory calibration (all joints)** in the [diagnostics dash
 
 Axol moves each joint of both arms back and forth at slow and moderate speeds, starting at the wrists. From these sweeps it measures each joint's friction and the weight of the links it carries. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
 
+At the end, each shoulder swings through its range by itself while Axol checks that its motor pushes evenly. If a motor needs a correction, Axol measures it, tests it and saves it. This adds about 25 minutes for that motor. See [`tune.motor`](/cli/tune-motor).
+
 The new calibration takes effect on this computer as soon as the run finishes. It is saved to `~/.almond/calibration.json`.
 
 ## After you change the end-effector or add cameras

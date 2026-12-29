@@ -45,6 +45,7 @@ _MA_READ_VERSION = 0xB2  # system software VersionDate (uint32, e.g. 2026042402)
 _MA_READ_MODEL = 0xB5  # motor model string (5 ASCII chars per index)
 _MA_MULTI_TURN_ANGLE = 0x92
 _MA_MOTOR_STATUS_2 = 0x9C  # temperature, current, velocity, encoder
+_MA_READ_ENCODER_ZERO = 0x62
 _MA_SET_ENCODER_ZERO = 0x64
 _MA_POS_CONTROL = 0xA4  # absolute position closed-loop control
 _MA_VELOCITY_CONTROL = 0xA2  # speed closed-loop control
@@ -466,6 +467,15 @@ class MyActuatorMotor(MotorDriver):
         """Read the firmware VersionDate (uint32, e.g. 2026042402) via 0xB2."""
         resp = await self._request(self._cmd(_MA_READ_VERSION))
         return int(struct.unpack_from("<I", resp, 4)[0])
+
+    async def get_encoder_zero(self) -> int:
+        """The stored zero position of the output encoder, in counts (0x62).
+
+        Set when the joint is zeroed (0x64), so it differs between motors and
+        changes when one is zeroed again.
+        """
+        resp = await self._request(self._cmd(_MA_READ_ENCODER_ZERO))
+        return int(struct.unpack_from("<i", resp, 4)[0])
 
     async def _read_model(self) -> str:
         """Read the full motor model string via 0xB5 (e.g. ``"RMD-X6-P20-60"``).

@@ -50,15 +50,38 @@ same order of magnitude, not the same numbers.
 A joint at 2× these, or one arm at 2× the other on the same joint, is worth
 a look. Shoulder ripple swings run to run (see known-issues).
 
+## Uneven push (`tune.motor`, arm cycle `PUSH CHECK`; rad/s of speed ripple)
+
+| Motor | Unevenness |
+|---|---|
+| Healthy: -150 shoulder_2, -120s on firmware 2026042402 | 0.03–0.08 |
+| Bad shoulder_1 (-120, firmware 2026051001), uncorrected | 0.27–0.35 |
+| Bad shoulder_2, same batch, uncorrected | 0.19–0.21 alone, **0.13 in the arm cycle** |
+| Bad shoulder_1, corrected, moving alone | 0.09–0.13 |
+| Bad shoulder_1, corrected, both arms together | 0.17–0.26 |
+| Bad shoulder_2, corrected | 0.03–0.05 |
+| Limit | 0.15 (too loose for shoulder_2; about 0.12 under review) |
+
+- Whole-arm vibration (15–65 Hz, degrees RMS) of a bad shoulder_1 swing,
+  without → with: 50°/s 0.13–0.25 → 0.03–0.06; 37°/s 0.06–0.09 → 0.03–0.04;
+  25°/s 0.12–0.13 → 0.03–0.06.
+- wrist_3 while shoulder_1 sweeps in the arm cycle, empty grippers: mostly
+  12–25 mdeg, 50–67 with bad shoulder_1s.
+- Torque check: correct joints 0.84–1.12x, a 1 mOhm motor set to 2
+  0.54–0.56x.
+
 ## Bus recording (`can_trace.py summary`)
 
 - Quiet joint in teleop or a creep: `err_band_mdeg` (1.5–15 Hz) ~5–40.
 - Verdict threshold 100 mdeg RMS; `STRONG` at ≥ 300 (visible at the hand).
+- It scores 1.5–15 Hz only. An arm with a bad shoulder_1 read 55 mdeg there
+  and `quiet`, while it buzzed at 27 and 54 Hz.
 - Homing on impedance tracks within ~0.4°; holds within ~0.2°.
 
 ## Calibration (`tune.factory`)
 
-- ~6 min per joint, ~1 h 40 min both arms; ~2.5 s torque-off at start.
+- ~6 min per joint, ~1 h 40 min both arms; ~2.5 s torque-off at start. Then
+  ~2 min per shoulder motor for the push check, ~25 if it needs a correction.
 - Friction fit vs measured: within ~10% at 2–15 °/s; −22…−36% at 1 °/s and
   +4…+33% at 30 °/s are normal.
 - Typical `fc` (Nm): shoulders 0.35–1.2, shoulder_3 / elbow 0.3–0.6, wrists

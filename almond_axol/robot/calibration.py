@@ -42,6 +42,11 @@ a custom end-effector's weight travels with the robot: ``wrist_3``'s mass
 includes the gripper, so ``axol tune.factory --mass wrist_3=<kg>`` writes
 it here and into the cloud copy every later machine pulls.
 
+``motor_correction`` is the measured correction of a motor that pushes
+unevenly, written by ``axol tune.motor`` (see :mod:`.motor_correction`). Only
+motors that need one carry it. ``null`` says the motor was measured and needs
+none, which also overrides a correction in the factory data.
+
 ``kp`` / ``kd`` are the tuned gains — the top of the stiffness blend
 (``s=1.0``, the production default) — exactly like the :class:`JointConfig`
 defaults they replace.
@@ -58,9 +63,11 @@ import math
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from types import EllipsisType
 from typing import Any
 
 from .identity import hub_serial as current_hub_serial
+from .motor_correction import MotorCorrection
 
 _logger = logging.getLogger(__name__)
 
@@ -306,8 +313,65 @@ def load_calibration(
                         side,
                         joint,
                     )
+            if "motor_correction" in entry:
+                correction = entry["motor_correction"]
+                try:
+                    if correction is not None:
+                        MotorCorrection.from_json(correction)
+                    clean["motor_correction"] = correction
+                except ValueError as exc:
+                    _warn_dropped(path, side, str(joint), "motor_correction", str(exc))
             if clean:
                 out[side][str(joint)] = clean
+    return out
+
+
+def slow_friction_calibrated(entry: dict[str, Any]) -> bool:
+    """Whether a joint's calibration entry holds a slow-profile friction fit.
+
+    ``tune.factory`` (slow profile, the default) and ``tune.friction
+    --profile slow --save`` write the fitted Stribeck curve next to the
+    friction; the standard-profile sweep and pre-#317 factory runs do not.
+    A joint with it runs :data:`almond_axol.robot.config._SLOW_FRICTION_GAINS`.
+    """
+    return "stribeck_dfs" in entry
+
+
+def joint_calibration(side: str, joint: str, hub_serial: str | None) -> dict[str, Any]:
+    """One joint's calibration: the factory data under the local file."""
+    if not hub_serial:
+        return {}
+    factory = load_factory_calibration(expected_hub_serial=hub_serial)
+    local = load_calibration(expected_hub_serial=hub_serial)
+    return {**factory[side].get(joint, {}), **local[side].get(joint, {})}
+
+
+def load_motor_corrections(hub_serial: str | None) -> dict[tuple[str, str], Any]:
+    """``{(side, joint): MotorCorrection}`` of this robot.
+
+    The local file wins over the factory data per joint, as for every other
+    calibration field. A correction measured before the joint's friction was
+    calibrated is left out: the joint runs other gains since.
+    """
+    out: dict[tuple[str, str], Any] = {}
+    for side in _SIDES:
+        for joint in ("shoulder_1", "shoulder_2"):
+            entry = joint_calibration(side, joint, hub_serial)
+            if entry.get("motor_correction") is None:
+                continue
+            correction = MotorCorrection.from_json(entry["motor_correction"])
+            if correction.suits(slow_friction_calibrated(entry)):
+                out[side, joint] = correction
+            else:
+                _logger.warning(
+                    "The friction calibration of the %s arm's %s changed since its "
+                    "motor correction was measured, so the motor runs without one "
+                    "and may vibrate. Run `axol tune.motor --%s --joint %s`.",
+                    side,
+                    joint,
+                    side[0],
+                    joint,
+                )
     return out
 
 
@@ -364,6 +428,7 @@ def update_joint_calibration(
     com: tuple[float, float, float] | None = None,
     stribeck: dict[str, float] | None = None,
     mass: float | None = None,
+    motor_correction: MotorCorrection | None | EllipsisType = ...,
     hub_serial: str | None = None,
     path: Path = CALIBRATION_PATH,
 ) -> Path:
@@ -376,6 +441,8 @@ def update_joint_calibration(
     and ``mass`` its mass (kg, must be positive); ``friction`` may add
     ``fl``; ``stribeck`` carries any of the ``stribeck_*`` fields (the
     low-speed friction curve and its gain).
+    ``motor_correction`` is a measured correction, or ``None`` to record that
+    the joint's motor needs none.
     The document is scoped to ``hub_serial`` (auto-detected when omitted) and
     stale data for another robot is never merged into it. If an existing file
     is unscoped or belongs to another robot, it is preserved in a numbered
@@ -472,6 +539,10 @@ def update_joint_calibration(
     ):
         if value is not None:
             entry[field] = float(value)
+    if motor_correction is not ...:
+        entry["motor_correction"] = (
+            motor_correction.to_json() if motor_correction is not None else None
+        )
     if friction is not None:
         entry["friction"] = {
             f: float(friction[f])

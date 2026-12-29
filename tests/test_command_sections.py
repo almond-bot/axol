@@ -19,6 +19,7 @@ _WORKBENCH_TABS = {
     "tune.friction",
     "tune.gravity",
     "tune.factory",
+    "tune.motor",
     "tune.motion",
     "motion.build",
     "diag.offline",

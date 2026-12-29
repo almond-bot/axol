@@ -436,6 +436,14 @@ class _FakeCheck:
 
 
 class _Robot:
+    corrected_motors: set = set()
+
+    def add_state_listener(self, _listener) -> None:
+        pass
+
+    def remove_state_listener(self, _listener) -> None:
+        pass
+
     limp = None
 
     async def enable(self) -> None:

@@ -72,6 +72,9 @@
 //!                     holding are skipped — the reset would reboot them and
 //!                     drop the arm — and named in an `L` line; the gripper
 //!                     is never touched
+//! - `M` + text        motor corrections (optional, before `A`): each
+//!                     measured joint's reading error and push table, see
+//!                     `correction::parse`; replaces any sent before
 //! - `A`               arm: bring-up, enable the cold joints, hold current
 //!                     pose (holding joints are attached to without an
 //!                     enable frame; the gripper must already be
@@ -211,6 +214,7 @@ use std::time::{Duration, Instant};
 
 use crate::bringup::{self, MotorSpec, ReadyMotor, Vendor, WireMode};
 use crate::can::CanSock;
+use crate::correction::{self, Correction, Notch};
 use crate::filter::{self, BandPass, Cadence, Holdover, LpDiff, TrackingProfile, Trapezoid};
 use crate::hold::sleep_until;
 use crate::proto;
@@ -321,7 +325,9 @@ const HOLDOVER_MAX: f64 = 0.080;
 ///   ships with either resistor, so `diag.arm-cycle` measures it instead. A
 ///   proto-22 core would refuse a correct motor and tell the operator to
 ///   write the wrong value.
-const CONFIG_PROTO: u32 = 23;
+/// - 24: an optional `M` message between prep and arm carries the measured
+///   correction of motors that push unevenly (see `correction`).
+const CONFIG_PROTO: u32 = 24;
 /// Rolling feedback loss at or above this many misses in the last 32 ticks
 /// (12.5% over 133 ms at 240 Hz) marks a joint *degraded*: its host damping
 /// stays off until a full clean window has passed, and the transition is
@@ -2341,10 +2347,10 @@ mod tests {
     fn impedance_joints_run_at_240_hz_only() {
         let spec = |wire: &str, gripper: bool| {
             let text = if gripper {
-                "proto 23\ngripper 0 canL 8\n".to_string()
+                "proto 24\ngripper 0 canL 8\n".to_string()
             } else {
                 format!(
-                    "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 {wire} 0 0.3 0.1 0.1 0 20\n"
+                    "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 {wire} 0 0.3 0.1 0.1 0 20\n"
                 )
             };
             text
@@ -2598,7 +2604,7 @@ mod tests {
     #[test]
     fn parse_config_assigns_slots() {
         let cfg = parse_config(
-            "proto 23\n\
+            "proto 24\n\
              loop_hz 240\n\
              joint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n\
              joint 0 canL shoulder_2 2 250 3.5 9.4 33.0 0.5 250 0.10 0.0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n\
@@ -2650,39 +2656,39 @@ mod tests {
         );
         // An unknown wire token is a bad line, not a silent MIT.
         assert!(parse_config(
-            "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 a9 0 0.3 0.1 0.1 0 20\n"
+            "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 a9 0 0.3 0.1 0.1 0 20\n"
         )
         .is_err());
         // A joint line missing the tracker/friction params (the previous
         // 7-field layout) must be rejected, not defaulted.
-        assert!(parse_config("proto 23\njoint 0 canL shoulder_1 1 250 3.5\n").is_err());
+        assert!(parse_config("proto 24\njoint 0 canL shoulder_1 1 250 3.5\n").is_err());
         // ... and so must the proto-2 … 8 layouts (13 … 24 fields).
         assert!(parse_config(
-            "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02\n"
+            "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02\n"
         )
         .is_err());
         assert!(parse_config(
-            "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0\n"
+            "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0\n"
         )
         .is_err());
         assert!(parse_config(
-            "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0\n"
+            "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0\n"
         )
         .is_err());
         assert!(parse_config(
-            "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60\n"
+            "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60\n"
         )
         .is_err());
         assert!(parse_config(
-            "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 mit\n"
+            "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 mit\n"
         )
         .is_err());
         assert!(parse_config(
-            "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 mit 0 0.3 0.1 0.1\n"
+            "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 mit 0 0.3 0.1 0.1\n"
         )
         .is_err());
         assert!(parse_config(
-            "proto 23\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 mit 0 0.3 0.1 0.1 0\n"
+            "proto 24\njoint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 mit 0 0.3 0.1 0.1 0\n"
         )
         .is_err());
     }
@@ -2693,7 +2699,7 @@ mod tests {
     #[test]
     fn parse_config_subset_keeps_joint_slots() {
         let cfg = parse_config(
-            "proto 23\n\
+            "proto 24\n\
              joint 0 can0 wrist_2 6 40 1.0 9.4 33.0 0.0 0.0 0.0 0.0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n\
              joint 0 can0 wrist_3 7 40 1.0 9.4 33.0 0.0 0.0 0.0 0.0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n\
              gripper 0 can0 8\n",
@@ -2707,15 +2713,15 @@ mod tests {
         // Arm joint ids outside 1..=7 have no slot; a repeated id would
         // double-book one.
         assert!(parse_config(
-            "proto 23\njoint 0 can0 wrist_3 8 40 1.0 9.4 33.0 0 0 0 0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n"
+            "proto 24\njoint 0 can0 wrist_3 8 40 1.0 9.4 33.0 0 0 0 0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n"
         )
         .is_err());
         assert!(parse_config(
-            "proto 23\njoint 0 can0 bogus 0 40 1.0 9.4 33.0 0 0 0 0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n"
+            "proto 24\njoint 0 can0 bogus 0 40 1.0 9.4 33.0 0 0 0 0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n"
         )
         .is_err());
         assert!(parse_config(
-            "proto 23\n\
+            "proto 24\n\
              joint 0 can0 wrist_2 6 40 1.0 9.4 33.0 0 0 0 0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n\
              joint 0 can0 wrist_2 6 40 1.0 9.4 33.0 0 0 0 0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n"
         )
@@ -2755,7 +2761,7 @@ mod tests {
     #[test]
     fn parse_config_takes_tf_scale() {
         let cfg = parse_config(&format!(
-            "proto 23\nloop_hz 480\n{S1_A4} 0 0 0.24\n\
+            "proto 24\nloop_hz 480\n{S1_A4} 0 0 0.24\n\
              joint 1 canR elbow 4 130 5 9.4 33.0 0 0 0 0 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n"
         ))
         .unwrap();
@@ -2770,27 +2776,27 @@ mod tests {
     #[test]
     fn fast_impedance_needs_a_480_hz_loop() {
         let mit = "joint 0 canL shoulder_1 1 250 3.5 9.4 33.0 0.6 250 0.15 0.02 0 0 0 0 60 mit 0 0.3 0.1 0.1 0 20\n";
-        let cfg = parse_config(&format!("proto 23\nloop_hz 480\nimpedance_hz 480\n{mit}")).unwrap();
+        let cfg = parse_config(&format!("proto 24\nloop_hz 480\nimpedance_hz 480\n{mit}")).unwrap();
         assert_eq!(cfg.impedance_hz, FAST_IMPEDANCE_HZ);
         assert_eq!(
-            parse_config(&format!("proto 23\n{mit}"))
+            parse_config(&format!("proto 24\n{mit}"))
                 .unwrap()
                 .impedance_hz,
             IMPEDANCE_HZ
         );
-        let err = parse_config(&format!("proto 23\nloop_hz 240\nimpedance_hz 480\n{mit}"))
+        let err = parse_config(&format!("proto 24\nloop_hz 240\nimpedance_hz 480\n{mit}"))
             .err()
             .expect("refused")
             .to_string();
         assert!(err.contains("480 Hz only"), "{err}");
-        let err = parse_config(&format!("proto 23\nloop_hz 480\nimpedance_hz 400\n{mit}"))
+        let err = parse_config(&format!("proto 24\nloop_hz 480\nimpedance_hz 400\n{mit}"))
             .err()
             .expect("refused")
             .to_string();
         assert!(err.contains("impedance_hz 400"), "{err}");
         // A bus with no impedance joint is not held to the rule.
         assert!(parse_config(&format!(
-            "proto 23\nloop_hz 400\nimpedance_hz 480\n{S1_A4}\n"
+            "proto 24\nloop_hz 400\nimpedance_hz 480\n{S1_A4}\n"
         ))
         .is_ok());
     }
@@ -2806,7 +2812,7 @@ mod tests {
             )
         };
         let text = format!(
-            "proto 23\nloop_hz 480\n{}{}{}{}",
+            "proto 24\nloop_hz 480\n{}{}{}{}",
             line("shoulder_1", 1, 480.0),
             line("shoulder_2", 2, 0.0),
             line("elbow", 4, 480.0),
@@ -3086,6 +3092,7 @@ pub fn run(socket_path: &str) -> io::Result<()> {
     // loop must always run so the bus threads stop streaming and the socket
     // is torn down in order.
     let mut loop_err: Option<io::Error> = None;
+    let mut corrections: Arc<Vec<Correction>> = Arc::default();
     loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
             break;
@@ -3158,6 +3165,21 @@ pub fn run(socket_path: &str) -> io::Result<()> {
                     send_text(&out_tx, b'S', "prepped");
                 }
             }
+            b'M' => {
+                let parsed = std::str::from_utf8(body)
+                    .map_err(|e| e.to_string())
+                    .and_then(correction::parse);
+                match parsed {
+                    _ if !bus_threads.is_empty() => {
+                        send_text(&out_tx, b'S', "fault: motor correction after arm");
+                    }
+                    Ok(c) => {
+                        corrections = Arc::new(c);
+                        send_text(&out_tx, b'S', "corrections-ok");
+                    }
+                    Err(err) => send_text(&out_tx, b'S', &format!("fault: {err}")),
+                }
+            }
             b'A' => {
                 let Some(cfg) = &config else {
                     send_text(&out_tx, b'S', "fault: arm before config");
@@ -3175,6 +3197,7 @@ pub fn run(socket_path: &str) -> io::Result<()> {
                 let start_gate = Arc::new((Mutex::new(None), Condvar::new()));
                 for (side, iface, specs) in cfg.buses.clone() {
                     let cfg = Arc::clone(cfg);
+                    let corrections = Arc::clone(&corrections);
                     let targets = Arc::clone(&targets);
                     let stop = Arc::clone(&stop);
                     let fault = Arc::clone(&fault);
@@ -3192,6 +3215,7 @@ pub fn run(socket_path: &str) -> io::Result<()> {
                             side,
                             &specs,
                             &cfg,
+                            &corrections,
                             &targets,
                             &stop,
                             &fault,
@@ -3317,6 +3341,7 @@ fn bus_loop(
     side: u8,
     specs: &[MotorSpec],
     cfg: &Config,
+    corrections: &[Correction],
     targets: &[Mutex<TargetSlot>; 2],
     stop: &AtomicBool,
     fault: &AtomicU8,
@@ -3479,6 +3504,24 @@ fn bus_loop(
             dither_phase: slot as f64 * filter::DITHER_PHASE_STAGGER,
         })
         .collect();
+    // Each slot's measured correction, if it has one (see `correction`).
+    let fixes: [Option<&Correction>; N_SLOTS] = std::array::from_fn(|slot| {
+        let m = motors.iter().find(|m| m.slot == slot && !m.gripper)?;
+        corrections
+            .iter()
+            .find(|c| (c.side, c.motor_id) == (side, m.id))
+    });
+    let mut notches: [Option<Notch>; N_SLOTS] = std::array::from_fn(|slot| {
+        fixes[slot]?.push.as_ref()?;
+        let m = motors.iter().find(|m| m.slot == slot && !m.gripper)?;
+        let myactuator = m.vendor == Vendor::MyActuator;
+        let fast = fast_mit(m.wire, m.gripper, myactuator, m.mit_hz, cfg.impedance_hz);
+        Some(Notch::new(if fast {
+            FAST_IMPEDANCE_HZ
+        } else {
+            IMPEDANCE_HZ
+        }))
+    });
     let mut prev_tick: Option<Instant> = None;
     // Impedance joints on their own 240 Hz cadence (`Thinning::mit_lane`):
     // when each last ran, for a time step and overrun of its own.
@@ -4230,14 +4273,39 @@ fn bus_loop(
                         d.bp.reset();
                         (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                     };
+                    let v_damp = match notches[m.slot].as_mut() {
+                        Some(n) if v_damp != 0.0 => n.update(v_damp),
+                        Some(n) => {
+                            n.reset();
+                            0.0
+                        }
+                        None => v_damp,
+                    };
                     let damping_ff = c.kd_host * v_damp;
+                    // The motor's own spring pulls on its uncorrected
+                    // reading: give back what the reading's error takes.
+                    let correction_ff = match (fixes[m.slot], latest[m.slot]) {
+                        (Some(fix), Some((pos, _, _, _)))
+                            if m.wire == WireMode::Mit && feedback_fresh[m.slot] =>
+                        {
+                            let error = |p: f64| fix.reading.as_ref().map_or(0.0, |r| r.error(p));
+                            let spring = c.kp * error(pos + v_cmd_fast * correction::READING_LEAD);
+                            let push =
+                                fix.push.as_ref().filter(|_| tracked).map_or(0.0, |p| {
+                                    p.torque(pos - error(pos), v_cmd_fast, c.t_ff)
+                                });
+                            spring + push
+                        }
+                        _ => 0.0,
+                    };
                     let t_ff = c.t_ff
                         + friction_ff
                         + stiction_ff
                         + dither_ff
                         + stribeck_ff
                         + inertia_ff
-                        + damping_ff;
+                        + damping_ff
+                        + correction_ff;
                     // The 0x73 feedforward for a firmware-loop joint that
                     // takes it: gravity and inertia — not
                     // the host damping band-pass or the friction family,
@@ -4616,6 +4684,8 @@ fn bus_loop(
                         .last_fb
                         .map_or(0.0, |p| recv_time.duration_since(p).as_secs_f64());
                     d.last_fb = Some(recv_time);
+                    let map = fixes[motors[idx].slot].and_then(|f| f.reading.as_ref());
+                    let pos = pos - map.map_or(0.0, |r| r.error(pos));
                     d.vel_meas = d.v_meas.update(pos, dt);
                     d.vel_meas_slow = d.v_meas_slow.update(pos, dt);
                     (d.vel_meas, dt)
