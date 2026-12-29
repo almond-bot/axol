@@ -71,6 +71,8 @@ class FakeJelly:
         self.lift_max = lift_percent or 0.0
         self.lift_min = lift_percent or 0.0
         self.homed = homed
+        self.lift_drift = 0
+        self.lift_stalled = False
         clock.on_step.append(self.step)
 
     @property
@@ -80,11 +82,11 @@ class FakeJelly:
         return LiftStatus(
             position_permille=round(self.lift * 10) if self.homed else None,
             velocity=0,
-            drift=0,
+            drift=self.lift_drift,
             homed=self.homed,
             moving=self.command[3] != STOP,
             pos_move=False,
-            stall_fault=False,
+            stall_fault=self.lift_stalled,
             at_lower=self.lift <= 0.0,
             at_upper=self.lift >= 100.0,
             homing=False,
@@ -294,6 +296,24 @@ class BaseCycleSimTest(unittest.TestCase):
         with self.assertRaises(cycle.DiagnosticFailure) as ctx:
             _run(test)
         self.assertIn("lift.home", str(ctx.exception))
+
+    def test_uneven_lift_legs_stop_the_test(self) -> None:
+        test, jelly, _ = _make(cycle.CyclePlan(drive=False))
+        # Firmware reports uneven legs as a stall too: the legs must win.
+        jelly.lift_drift = 127
+        jelly.lift_stalled = True
+        with self.assertRaises(cycle.DiagnosticFailure) as ctx:
+            _run(test)
+        self.assertIn("different heights", str(ctx.exception))
+        self.assertIn("Don't move the lift", str(ctx.exception))
+
+    def test_lift_stall_stops_the_test_without_asking_to_home(self) -> None:
+        test, jelly, _ = _make(cycle.CyclePlan(drive=False))
+        jelly.lift_stalled = True
+        with self.assertRaises(cycle.DiagnosticFailure) as ctx:
+            _run(test)
+        self.assertIn("The lift stalled", str(ctx.exception))
+        self.assertNotIn("lift.home", str(ctx.exception))
 
     def test_missing_lift_is_refused(self) -> None:
         test, _, _ = _make(lift_percent=None)

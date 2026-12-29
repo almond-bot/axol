@@ -296,6 +296,12 @@ class LiftCycleHelpersTest(unittest.TestCase):
             cycle._validate_controller(legacy, "preflight")
         with self.assertRaisesRegex(cycle.DiagnosticFailure, "fault mask"):
             cycle._validate_controller(_status(1000, driver_fault_mask=1), "preflight")
+        with self.assertRaisesRegex(cycle.DiagnosticFailure, "stall"):
+            cycle._validate_controller(_status(1000, stall_fault=True), "preflight")
+        with self.assertRaisesRegex(cycle.DiagnosticFailure, "different heights"):
+            cycle._validate_controller(
+                _status(1000, stall_fault=True, drift=-127), "preflight"
+            )
 
     def test_endpoint_requires_limit_idle_and_low_drift(self) -> None:
         self.assertTrue(cycle._at_endpoint(_status(1000), 1000))
