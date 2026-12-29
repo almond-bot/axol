@@ -45,6 +45,7 @@ import numpy as np
 from .board import Board
 from .optics import Lens
 from .poses import Coverage, distinct, in_edge, tilted_views
+from .held import HELD
 from .recording import PLACED, Frame, Recording
 
 # The cameras on the arms: their views are predicted through the joints.
@@ -342,6 +343,8 @@ def camera_errors(
         phase_errors: dict[str, list[np.ndarray]] = {k: [] for k in kinds}
         phase_edge: dict[str, list[np.ndarray]] = {k: [] for k in kinds}
         for frame in frames:
+            if frame.phase in HELD:
+                continue  # judged by held.agreement
             pts = board.points[frame.detection.ids]
             if frame.phase in PLACED:
                 place = places.get(frame.placement)

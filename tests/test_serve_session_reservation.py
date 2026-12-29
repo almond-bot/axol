@@ -1073,6 +1073,28 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(response.status_code, 409)
 
+    async def test_a_command_that_listens_to_teleop_runs_beside_it(self) -> None:
+        run = {"command": "calibration.lidar", "args": {}}
+        manager, runner = _Manager(), _Runner()
+        async with await self._client(manager, runner) as client:
+            refused = await client.post("/api/diagnostics/run", json=run)
+            self.assertEqual(refused.status_code, 409)
+            self.assertIn("Start Teleop first", refused.json()["error"])
+            runner.start("collect-data", {})
+            refused = await client.post("/api/diagnostics/run", json=run)
+            self.assertEqual(refused.status_code, 409)
+
+            teleop = runner.start("teleop", {})
+            started = await client.post("/api/diagnostics/run", json=run)
+            self.assertEqual(started.status_code, 200, started.text)
+            self.assertIs(runner.current(), teleop)
+            self.assertTrue(runner.is_running())
+            again = await client.post("/api/diagnostics/run", json=run)
+            self.assertEqual(again.status_code, 409)
+        self.assertEqual(
+            [s.command_id for s in manager.sessions], ["calibration.lidar"]
+        )
+
     async def test_subprocess_uses_effective_args_for_checks_session_and_history(
         self,
     ) -> None:

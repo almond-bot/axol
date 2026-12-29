@@ -27,6 +27,7 @@ The cameras, image mode and encoder come from Collect data's settings, and the a
 | `--resume_within_h` | `24` | Hours after Recording A is saved that a run can continue from it. |
 | `--recordings DIR` | | Check two saved recordings again, without the robot. |
 | `--hand_guided` | `false` | A quick session where you move the arms by hand, without the two recordings or an evidence package. |
+| `--gripper` | `false` | Add the gripper step to each recording: the board in each gripper in turn, to line up both arms with the head camera. With `--sim`, the sim's robot does it too. See [The gripper step](/operations/camera-calibration#the-gripper-step). |
 | `--wall` | `false` | Add the wall step to each recording: the board taped flat on a wall in front of the robot, for arms that work reaching forward. With `--sim`, the sim's robot does it too. See [The wall step](/operations/camera-calibration#the-wall-step). |
 | `--recordings DIR` | | Check a run's two saved recordings again, without the robot. Give the same board settings as the run. |
 | `--stance_from_lidar` | `false` | With `--recordings`: for recordings saved without how the robot stood, read it from the lidar now. Use it only when the robot hasn't moved since the run. |

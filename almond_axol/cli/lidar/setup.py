@@ -22,8 +22,11 @@ from __future__ import annotations
 import argparse
 import subprocess
 
+import numpy as np
+
 from ...lidar import LidarConfig, LivoxClient
 from ...lidar import network as net
+from ...lidar.config import LidarMount
 from . import format_stats, format_status, measure
 
 
@@ -120,6 +123,36 @@ def _require_sudo() -> None:
         )
 
 
+def design_mount() -> LidarMount | None:
+    """Where the robot model has the lidar, on a robot that has a place for
+    one (Axol on Jelly v2)."""
+    from scipy.spatial.transform import Rotation
+
+    from ...kinematics.calibrated import settings_urdf
+    from ...recording.mcap.urdf_tree import UrdfTree
+
+    try:
+        tree = UrdfTree.load(settings_urdf())
+    except (OSError, ValueError):
+        return None
+    if not tree.has_link("lidar"):
+        return None
+    # The base frame: under the middle of Jelly, on the floor.
+    base = tree.fk(tree.root, "jelly", {})
+    base[2, 3] = tree.fk(tree.root, "floor", {})[2, 3]
+    at = np.linalg.inv(base) @ tree.fk(tree.root, "lidar", {})
+    yaw, pitch, roll = Rotation.from_matrix(at[:3, :3]).as_euler("ZYX", degrees=True)
+    x, y = at[:2, 3]
+    return LidarMount(
+        x=round(float(x), 3) + 0.0,
+        y=round(float(y), 3) + 0.0,
+        z=round(float(at[2, 3]), 3),
+        roll=round(float(roll), 2) + 0.0,
+        pitch=round(float(pitch), 2) + 0.0,
+        yaw=round(float(yaw), 2) + 0.0,
+    )
+
+
 def _measure(cfg: LidarConfig) -> None:
     from ...lidar.mount import measure_mount
     from ...lidar.stream import LidarStream
@@ -173,6 +206,9 @@ def run(args: argparse.Namespace) -> None:
         x, y, z, roll, pitch, yaw = args.mount
         cfg.mount.x, cfg.mount.y, cfg.mount.z = x, y, z
         cfg.mount.roll, cfg.mount.pitch, cfg.mount.yaw = roll, pitch, yaw
+    elif cfg.mount == LidarMount() and (known := design_mount()) is not None:
+        cfg.mount = known
+        print("Using the lidar's place on Axol on Jelly v2.")
 
     try:
         with LivoxClient(cfg.lidar_ip, cfg.host_ip) as client:

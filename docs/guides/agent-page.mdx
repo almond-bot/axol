@@ -405,14 +405,16 @@ Press **Look again** after you plug in a camera. If the page couldn't look for c
 
 ### Calibration
 
-The **Calibration** tab lists the calibrations your robot offers. Each one needs the robot to itself.
+The **Calibration** tab lists the calibrations your robot offers. Each one needs the robot to itself, except **Calibrate lidar**.
 
 | Calibration | What it does | More |
 |---|---|---|
 | **Factory calibration (all joints)** | Measures friction and gravity for all 14 joints of both arms, then checks how accurately each arm holds a pose. Plan for about 1 hour. | [Calibrating Axol](/guides/axol-calibration) |
 | **Calibrate cameras** | Measures where the head and wrist cameras sit. You need the calibration board and about 30 minutes. The line under it says whether Teleop uses the result. | [Camera calibration](/operations/camera-calibration) |
+| **Calibrate lidar** | Measures which way the lidar faces and where the upper body sits on Jelly. Start Teleop first. You drive Jelly while it runs. Plan for about 5 minutes. | [`calibration.lidar`](/cli/calibration-lidar) |
 | **Set zero position** | Sets the zero of an arm's joints. **Guided** zeros each joint you select against an end stop. **One motor** sets one motor's zero to where it is. | [`motor.set-zero-pos`](/cli/motor-set-zero-pos) |
 | **Home the lift** | Drives both lift legs to their end stops. Plan for 1 to 2 minutes. Shown on Axol on Jelly. | [`lift.home`](/cli/lift-home) |
+| **Refit gravity** | Improves how well the arms hold a pose, from the moves you made since the last calibration. Nothing moves. | [`tune.gravity-refit`](/cli/tune-factory#refitting-gravity-from-normal-use) |
 
 Tests and tuning are on the control panel's [Diagnostics dashboard](/guides/diagnostics-dashboard).
 
@@ -420,7 +422,7 @@ To run one:
 
 1. Open **Settings**, then **Calibration**, and press the calibration.
 2. Fill in the dialog. **Set zero position** also asks for the **Arm**.
-3. Press **Run**. If Teleop is running on the robot, it stops and the arms go to rest before the calibration starts.
+3. Press **Run**. If Teleop is running on the robot, it stops and the arms go to rest before the calibration starts. **Calibrate lidar** keeps Teleop running.
 4. Follow the panel at the top left. It shows the latest line of the run. At each hands-on step, do what it says, then press **Continue**.
 5. Press **Show output** to read every line. Press **Stop** to end the run early.
 6. When the run ends, the panel shows **Finished**, **Stopped** or **Failed**. Press **Close**.

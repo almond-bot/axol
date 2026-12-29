@@ -78,6 +78,17 @@ describe("calibrationTools", () => {
     ])
   })
 
+  it("lists the lidar only when the host offers it", () => {
+    const withLidar = [...commands, spec("tune.gravity-refit"), spec("calibration.lidar")]
+    expect(calibrationTools(withLidar, { onJelly: true }).map((e) => e.spec.id)).toEqual([
+      "tune.factory",
+      "calibration.cameras",
+      "calibration.lidar",
+      "lift.home",
+      "tune.gravity-refit",
+    ])
+  })
+
   it("leaves the lift out without Jelly", () => {
     expect(calibrationTools(commands, { onJelly: false }).map((e) => e.spec.id)).toEqual([
       "tune.factory",

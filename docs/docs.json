@@ -228,6 +228,7 @@
                 "group": "Lidar",
                 "pages": [
                   "cli/lidar-setup",
+                  "cli/calibration-lidar",
                   "cli/lidar-info",
                   "cli/lidar-view",
                   "cli/lidar-record"

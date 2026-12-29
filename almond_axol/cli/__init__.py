@@ -41,6 +41,7 @@ from .gst import install as gst_install
 from .jetson import setup as jetson_setup
 from .lidar import info as lidar_info
 from .lidar import record as lidar_record
+from .lidar import align as lidar_align
 from .lidar import setup as lidar_setup
 from .lidar import view as lidar_view
 from .lift import goto as lift_goto
@@ -209,6 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     lift_goto.add_parser(subparsers)
     lift_update.add_parser(subparsers)
     lidar_setup.add_parser(subparsers)
+    lidar_align.add_parser(subparsers)
     lidar_info.add_parser(subparsers)
     lidar_view.add_parser(subparsers)
     lidar_record.add_parser(subparsers)

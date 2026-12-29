@@ -1,0 +1,64 @@
+---
+title: "calibration.lidar"
+description: "Measure which way the lidar faces and where the upper body sits on Jelly, from a short drive."
+---
+
+Lines the lidar up with the cameras on Axol on Jelly. Run it when the lidar's points and the camera's points show the same wall or shelf in two places in the 3D view.
+
+You drive Jelly a few metres while the command compares how the lidar and the head camera saw the robot move. It measures two things:
+
+- **The lidar's heading.** The lidar's housing is round, so it can be fitted turned by a degree or two.
+- **The upper body's place on Jelly.** The bolts leave some room between Jelly's lift and the shoulders.
+
+The arms don't move.
+
+## Before you run it
+
+1. Set up the lidar with [`lidar.setup`](/cli/lidar-setup).
+2. If you also calibrate the cameras, do that first. See [Calibrating the Cameras](/operations/camera-calibration).
+3. Start Teleop. Wait until the 3D view shows the cameras and the lidar. The arm motors can stay off.
+4. Park Jelly where it can drive 1.5 m forward and turn on the spot. Shelves, boxes or furniture should fill the head camera's view.
+
+## Run it
+
+On the agent page, open **Settings**, then **Calibration**, and press **Calibrate lidar**. In the control panel, it is on the **Calibration** page of the [Diagnostics dashboard](/guides/diagnostics-dashboard). You can also run it from a terminal:
+
+```bash
+axol calibration.lidar
+```
+
+1. Keep the robot still until the run asks you to drive.
+2. Drive about 1.5 m forward, then straight back, slowly. Do it twice.
+3. Turn half a turn on the spot, then back.
+4. Stop driving when the run says **Enough**. The result shows by itself.
+5. Stop Teleop and start it again. It then uses the result.
+
+Keep people out of the head camera's view, and leave the lift and the head where they are.
+
+| Option | What it does |
+|---|---|
+| `--dry-run` (**Report only**) | Measures and shows the result, but saves nothing. |
+| `--reset` (**Reset the upper body**) | Puts the upper body back where the robot model has it. The lidar's heading stays. |
+| `--host`, `--port` | The robot to connect to, when Teleop runs on another computer. Run the command on the robot to save the result. |
+
+## Read the result
+
+| Line | Meaning |
+|---|---|
+| **Lidar heading** | The lidar's heading, and how far it is from what was set. |
+| **Upper body on Jelly** | How far the shoulders sit from their place in the robot model. |
+| **The two halves of the drive agree to** | How far apart two results from separate parts of the drive are. Smaller is better. |
+
+The run saves nothing when any of these is true. It then says what to do.
+
+- The two halves of the drive are more than 0.5 degrees or 10 mm apart.
+- The heading is more than 6 degrees from what was set.
+- The upper body measures more than 60 mm from its place.
+
+The heading goes into `~/.almond/lidar.json`, and the upper body's place into `~/.almond/jelly_alignment.json`. Teleop and recordings use both. The upper body's place belongs to one robot, and another robot ignores it.
+
+<Note>
+  Maps you saved before keep the lidar's old heading. If saved places are off after the heading changed, make the map again. See [Mapping and Navigation](/guides/navigation).
+</Note>
+
+To check the result, run [`diag.sensor-align`](/cli/diag-sensor-align).

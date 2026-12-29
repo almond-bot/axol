@@ -373,6 +373,10 @@ def _offer(queue: asyncio.Queue[Any], message: Any, droppable: bool = True) -> N
     queue.put_nowait(message)
 
 
+# How often the saved mount is compared with the one in use (s).
+_MOUNT_CHECK_S = 2.0
+
+
 def _jog_session() -> Any:
     from ..jog.session import active_session
 
@@ -1184,8 +1188,11 @@ class LidarHub:
                     if self._stream is None:
                         next_try = time.monotonic() + self._retry
                 stream = self._stream
-                if stream is not None and self._stream_source is not sim_lidar():
-                    # A simulated lidar came or went: read the other one.
+                if stream is not None and (
+                    self._stream_source is not sim_lidar() or self._remounted(now)
+                ):
+                    # A simulated lidar came or went, or the lidar's mount was
+                    # measured again: read the one there is now.
                     self._close_stream()
                     self._set_state("starting")
                     self._map_rebuild = True
@@ -1217,6 +1224,25 @@ class LidarHub:
         finally:
             self._close_stream()
             self._state, self._error = "starting", None
+
+    def _remounted(self, now: float) -> bool:
+        """Whether the saved mount isn't the one the stream was opened with.
+        Not while Teleop runs: its robot model keeps the old one until it
+        starts again, and the map would jump under the operator."""
+        if self._stream_source is not None or now < self._mount_check_at:
+            return False
+        self._mount_check_at = now + _MOUNT_CHECK_S
+        if _jog_session() is not None:
+            return False
+        try:
+            mount = self._load_config().mount
+        except Exception:  # noqa: BLE001 - an unreadable file changes nothing
+            return False
+        return self._mount_json != {
+            k: round(float(v), 4) for k, v in dataclasses.asdict(mount).items()
+        }
+
+    _mount_check_at = 0.0
 
     def _open(self) -> None:
         self._set_state("starting")

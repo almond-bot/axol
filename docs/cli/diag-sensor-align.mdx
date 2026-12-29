@@ -22,6 +22,8 @@ A floor or a single wall can't show where along it a camera sits. The result nam
 
 ## Run it
 
+Press **Sensor alignment check** on the [Diagnostics dashboard](/guides/diagnostics-dashboard), or run it from a terminal:
+
 ```bash
 axol diag.sensor-align                                 # on the robot
 axol diag.sensor-align --host 192.168.2.4              # from another computer
@@ -41,5 +43,7 @@ For each pair, the result gives:
 | **As a move of the ... itself** | The same correction as a move of the sensor. A camera with a narrow view can't tell a small turn from a small sideways move, so this is less certain than the line above. |
 | **Not pinned down by this view** | Directions the view can't measure. Point the camera at more edges and run it again. |
 | **Depth scaled by ... instead** | For a wrist camera: how well a depth error would explain the gap instead of a pose error. If this fits as well as the move, suspect the camera's depth. |
+
+To fix a gap between the lidar and the head camera, run [Calibrate lidar](/cli/calibration-lidar). To fix one between the head camera and a wrist camera, run [Calibrate cameras](/operations/camera-calibration) with the gripper step.
 
 A few millimetres is normal. A gap of 1 cm or more between the head camera and a wrist camera shows in the 3D scene as doubled edges, and the gripper lands that far off what the head camera sees.

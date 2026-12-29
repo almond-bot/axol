@@ -39,6 +39,15 @@ so the calibration sees exactly the images episodes get. Each recording:
    the table top means the table is out of the way: the operator says so,
    and the arms may go below the table's height in front of the board.
 
+4. **Gripper step** (``RobotPlan.held``, before the wall phase). Each arm in
+   turn holds its gripper out in front of the head camera, the operator
+   clamps the board in it, and the arm moves the board through poses the head
+   camera sees (:mod:`.held`). The board counts as part of the arm: the arm
+   keeps it clear of the table, the robot and the other arm. The arm ends
+   where it began, so a board that slipped in the jaws shows and is clamped
+   again. An arm that can't do the step is left out, and the calibration then
+   goes on without it.
+
 Recording A uses two board placements on the table, Recording B one, and
 each one more on the wall with the wall step. At the end the arms float
 again and the operator lowers them before they turn off. Then
@@ -84,6 +93,7 @@ import numpy as np
 from .board import Board, Detection
 from .checks import ProcedureLimits
 from .clearance import Clearance
+from .held import MIN_VIEWS, HeldClearance, handover, held_poses, moved
 from .optics import Lens
 from .poses import (
     GRID,
@@ -231,6 +241,9 @@ WALL_ABOVE_TABLE_M = 0.15
 # With the table out of the way, the arms keep this far (m) above the board's
 # lowest corner in front of the wall.
 WALL_BELOW_M = 0.10
+# A board in a gripper that ends more than this (m) from where it began, with
+# the arm back at the same place, slipped in the jaws.
+_HELD_SLIP_M = 0.006
 # The board found again within this (m) of where it was has not moved.
 _SAME_PLACE_M = 0.05
 # Where a wrist camera looks for the board on the wall when the head camera
@@ -840,6 +853,16 @@ class RobotPlan:
     wall: bool = False
     wall_a: int = 12
     wall_b: int = 10
+    # The gripper step: this many views of the board in each gripper, each
+    # held longer than a wrist view (the board swings after a move).
+    held: bool = False
+    held_views: int = 12
+    held_hold_s: float = 1.5
+    # How long a gripper takes to close on the board (s).
+    grip_s: float = 2.0
+    # The most the board may add to a joint's torque (Nm). The contact
+    # watchdog leaves what it adds out.
+    held_load: float = 3.0
 
 
 def smooth_path(
@@ -867,6 +890,10 @@ class _Arms:
         self.solver = solver
         self.plan = plan
         self.q_last: np.ndarray | None = None
+        # Each gripper's opening (1 open, 0 closed), and what a board in it
+        # adds to the arm's joint torques.
+        self.grip = {side: _GRIP_OPEN for side in _SIDES}
+        self.load: dict[str, np.ndarray] = {}
 
     def current(self) -> np.ndarray:
         q = np.zeros(self.solver.num_joints, dtype=np.float32)
@@ -884,8 +911,9 @@ class _Arms:
         return np.asarray(q[idx], dtype=np.float64)
 
     async def _send(self, q: np.ndarray) -> None:
-        left = np.append(q[self.solver.left_indices], _GRIP_OPEN).astype(np.float32)
-        right = np.append(q[self.solver.right_indices], _GRIP_OPEN).astype(np.float32)
+        left = np.append(q[self.solver.left_indices], self.grip["left"])
+        right = np.append(q[self.solver.right_indices], self.grip["right"])
+        left, right = left.astype(np.float32), right.astype(np.float32)
         await self.robot.motion_control(
             left=left if self.robot.left is not None else None,
             right=right if self.robot.right is not None else None,
@@ -954,7 +982,7 @@ class _Arms:
             began = time.monotonic()
             self.q_last = np.asarray(q, dtype=np.float32)
             await self._send(self.q_last)
-            residuals = self.robot.torque_residuals()
+            residuals = self.residuals()
             for side, r in zip(_SIDES, residuals, strict=True):
                 if r is not None and len(r):
                     k = int(np.argmax(np.abs(r)))
@@ -988,6 +1016,41 @@ class _Arms:
             self.plan.contact_threshold,
             self.plan.contact_s,
         )
+
+    def residuals(self) -> tuple[Any, Any]:
+        """Each arm's joint torques above the gravity model, less what a board
+        in its gripper adds."""
+        left, right = self.robot.torque_residuals()
+        return tuple(  # type: ignore[return-value]
+            r if r is None or side not in self.load else r - self.load[side]
+            for side, r in zip(_SIDES, (left, right), strict=True)
+        )
+
+    async def rest_residual(self, side: str, seconds: float = 0.5) -> np.ndarray:
+        """One arm's joint torques above the gravity model while it holds
+        still (the median over ``seconds``)."""
+        rows = []
+        for _ in range(max(1, round(seconds * self.plan.rate_hz))):
+            await self._send(self._held_target())
+            r = self.robot.torque_residuals()[_SIDES.index(side)]
+            rows.append(np.asarray(r, dtype=np.float64))
+            await asyncio.sleep(1.0 / self.plan.rate_hz)
+        return np.median(rows, axis=0)
+
+    async def move_gripper(self, side: str, opening: float) -> None:
+        """Open or close one gripper over ``plan.grip_s`` while both arms
+        hold still."""
+        begin = self.grip[side]
+        steps = max(1, round(self.plan.grip_s * self.plan.rate_hz))
+        for i in range(1, steps + 1):
+            self.grip[side] = begin + (opening - begin) * i / steps
+            await self._send(self._held_target())
+            await asyncio.sleep(1.0 / self.plan.rate_hz)
+
+    def _held_target(self) -> np.ndarray:
+        if self.q_last is None:
+            self.q_last = self.current()
+        return self.q_last
 
     async def hold_here(self) -> None:
         """Hold the arms where they are, after they floated."""
@@ -1118,6 +1181,11 @@ class RobotSession:
     floor_z: float | None = None
     _table_away: bool = False
     _clearance_key: tuple[float, tuple[int, ...]] | None = None
+    # The gripper step's: the clearance with the board in a gripper, the arm
+    # whose gripper holds it, and whether every arm so far could do the step.
+    _held: HeldClearance | None = None
+    holding: str | None = None
+    held_ok: bool = True
 
     def __init__(
         self,
@@ -1235,8 +1303,10 @@ class RobotSession:
 
     @property
     def clearance(self) -> Clearance | None:
-        """The table, body and wall gaps the arms keep (``None`` until the
-        table is measured)."""
+        """The table, body and wall gaps the arms keep, and those of a board
+        in a gripper (``None`` until the table is measured)."""
+        if self._held is not None:
+            return self._held  # type: ignore[return-value]
         if self.table_z is None:
             return None
         below = self.table_z if self.floor_z is None else self.floor_z
@@ -1339,6 +1409,11 @@ class RobotSession:
         self.say(
             f"Stopped. The arms float for {seconds:.0f} seconds, then turn off. "
             "Lower them to the rest pose by hand now."
+            + (
+                f" The {self.holding} gripper still holds the board."
+                if self.holding is not None
+                else ""
+            )
         )
         end = time.monotonic() + seconds
         while (left := end - time.monotonic()) > 0:
@@ -1826,6 +1901,193 @@ class RobotSession:
         finally:
             # Back above the table for whatever comes next.
             self.floor_z = None
+
+    async def _held_phase(self, phases: list[Phase]) -> None:
+        """The board in each gripper in turn (the gripper step). An arm that
+        can't do it is said and left out, here and in Recording B."""
+        for side in self._sides():
+            for number in (1, 2):
+                done = await self._held_arm(side, number, phases)
+                if done is not False:
+                    break
+            if not done and self._recording == "B":
+                # Recording A has the step: without it, B's own fit isn't the
+                # same measurement, and the two can't be compared.
+                raise StopRun(
+                    f"Stopped: the {side} arm couldn't do the gripper step in "
+                    "Recording B, and Recording A has it.",
+                    prompt=f"The {side} arm couldn't do the gripper step in "
+                    "Recording B.",
+                )
+            if not done:
+                self.held_ok = False
+                self.say(
+                    f"Left out the gripper step for the {side} arm. The calibration "
+                    "goes on without the gripper step."
+                )
+                return
+
+    async def _held_arm(
+        self, side: str, number: int, phases: list[Phase]
+    ) -> bool | None:
+        """One arm's gripper step, the ``number``-th time the board is clamped
+        in it. Returns whether it gave enough views: ``False`` to clamp the
+        board again, ``None`` when the arm has no room for it."""
+        other = next((s for s in self._sides() if s != side), None)
+        at_other = None if other is None else self._q(other, self._commanded(other))
+        self.say(f"Planning where the {side} arm takes the board…")
+        offer = await asyncio.to_thread(
+            handover,
+            self.kin,
+            side,
+            seed=self.raised[side],
+            board=self.board,
+            lens=self.head.lens,
+            head_in_root=self.head_in_root,
+            clearance=self.clearance,
+            other=at_other,
+        )
+        way = (
+            None
+            if offer is None
+            else await asyncio.to_thread(
+                self._route, side, self._commanded(side), offer
+            )
+        )
+        if offer is None or way is None:
+            self.say(
+                f"The {side} arm has no room to hold the board in front of the head "
+                "camera here."
+            )
+            return None
+        await self._follow(side, way, hold=0.5)
+        without = await self.arms.rest_residual(side)
+        await self.ask(
+            f"Put the middle of a short side of the board between the {side} "
+            "gripper's jaws, about 3 cm deep, with the printed side toward the "
+            "robot's head. Hold the board by its far end and keep your fingers "
+            "away from the jaws. Then press Close gripper.",
+            button="Close gripper",
+        )
+        self.holding = side
+        await self.arms.move_gripper(side, 0.0)
+        await self.ask(
+            "Let go of the board. If it can move in the jaws, tape it to the "
+            "gripper. Then step back, out of the arm's reach, and press Continue. "
+            "The arm moves the board in front of the head camera next."
+        )
+        result = await self._show_board(side, number, offer, at_other, without, phases)
+        await self.ask(
+            f"Hold the board, then press Open gripper. {result[1]}".strip(),
+            button="Open gripper",
+        )
+        await self.arms.move_gripper(side, _GRIP_OPEN)
+        self.arms.load.pop(side, None)
+        self.holding = None
+        await self.ask(
+            f"Take the board away from the {side} gripper and step back, out of "
+            "the arm's reach. Then press Continue."
+        )
+        await self._go_raised(side, hold=0.2)
+        return result[0]
+
+    async def _show_board(
+        self,
+        side: str,
+        number: int,
+        offer: np.ndarray,
+        other: dict[str, float] | None,
+        without: np.ndarray,
+        phases: list[Phase],
+    ) -> tuple[bool | None, str]:
+        """Move the board clamped in ``side``'s gripper through its views and
+        back. Returns what :meth:`_held_arm` does, and why when it isn't
+        ``True``."""
+        load = await self.arms.rest_residual(side) - without
+        if float(np.abs(load).max()) > self.plan.held_load:
+            return False, "The arm feels too much load. The board must hang free."
+        self.arms.load[side] = load
+        seen = await self._head_sees()
+        if seen is None:
+            return False, (
+                "The head camera can't see the board. Clamp it with the printed "
+                "side toward the robot's head."
+            )
+        names = self.kin.joints[side]
+        q = dict(zip(names, self.arms.side_q(self.arms.current(), side), strict=True))
+        in_grip = (
+            np.linalg.inv(self.tree.fk("root", f"{side}_gripper", q))
+            @ self.head_in_root
+            @ seen
+        )
+        clearance = HeldClearance(self.clearance, side, self.board, in_grip, other)
+        self.say(f"Planning the {side} arm's views of the board…")
+        found = await asyncio.to_thread(
+            held_poses,
+            self.kin,
+            side,
+            start=offer,
+            in_grip=in_grip,
+            board=self.board,
+            lens=self.head.lens,
+            head_in_root=self.head_in_root,
+            clearance=clearance,
+            count=self.plan.held_views,
+            rng=self.rng,
+        )
+        if len(found) < MIN_VIEWS + 1:
+            return None, "The arm has too little room to move the board here."
+        raised = self.raised[side]
+        self._held, self.raised[side] = clearance, offer
+        try:
+            start = time.time_ns()
+            # Where the board was clamped is the first view, and the last.
+            await self.move({side: offer}, hold=self.plan.held_hold_s)
+            views = 1
+            for i, target in enumerate(found, start=1):
+                self._check_recording()
+                steps = await asyncio.to_thread(
+                    self._route, side, self._commanded(side), target
+                )
+                if steps is None:
+                    continue
+                self.say(f"  {side} arm: view {i} of {len(found)}")
+                await self._follow(side, steps, hold=self.plan.held_hold_s)
+                if await asyncio.to_thread(self.head.view) is not None:
+                    views += 1
+            await self._go_raised(side, hold=self.plan.held_hold_s)
+            end = time.time_ns()
+            again = await self._head_sees()
+        finally:
+            self._held, self.raised[side] = None, raised
+        w, h = self.board.size_m
+        middle = np.array([w / 2, h / 2, 0.0])
+        if again is None or moved(seen, again, middle) > _HELD_SLIP_M:
+            return False, (
+                "The board moved in the jaws. Clamp it again and tape it to the "
+                "gripper."
+            )
+        if views < MIN_VIEWS + 1:
+            return False, "The head camera saw the board in too few views."
+        phases.append(Phase(f"held_{side}", start, end, number, side))
+        self.say(f"  {side} arm: {views} views of the board in the gripper")
+        return True, ""
+
+    async def _head_sees(self) -> np.ndarray | None:
+        """The board in the head camera while it holds still: the middle one
+        of a few sightings (``None``: not seen)."""
+        poses = []
+        for _ in range(20):
+            pose = await asyncio.to_thread(self.head.board_pose)
+            if pose is not None:
+                poses.append(pose)
+                if len(poses) == 5:
+                    break
+            await asyncio.sleep(0.1)
+        if len(poses) < 3:
+            return None
+        at = np.array([p[:3, 3] for p in poses])
+        return poses[int(np.argmin(np.linalg.norm(at - np.median(at, axis=0), axis=1)))]
 
     async def _locate_wall(self) -> np.ndarray:
         """The board on the wall in root, once it stands upright in front of
@@ -2336,6 +2598,8 @@ class RobotSession:
                     first=label == "A" and number == 1,
                 )
             await self._guide_short(placements, phases)
+            if self.plan.held and self.held_ok:
+                await self._held_phase(phases)
             if wall:
                 await self._wall_phase(placements + 1, wall, phases, first=label == "A")
         except BaseException:
@@ -2400,6 +2664,11 @@ async def run_safely(session: RobotSession) -> None:
             if isinstance(exc, StopRun)
             else f"The run stopped on an error: {exc}."
         )
+        if session.holding is not None:
+            prompt += (
+                f" The {session.holding} gripper still holds the board. Support it "
+                "while you lower the arm."
+            )
         if "A" in session.saved:
             prompt += " " + continue_text(
                 session.web_prompts, session.resume_within_h, "B" in session.saved
@@ -2531,7 +2800,10 @@ async def run_robot_session(
     from ..zed.calibration import SETTINGS_DIR
     from . import resume
 
-    plan = plan or RobotPlan(wall=bool(getattr(cfg, "wall", False)))
+    plan = plan or RobotPlan(
+        wall=bool(getattr(cfg, "wall", False)),
+        held=bool(getattr(cfg, "gripper", False)),
+    )
     # Production mode: Collect data's own cameras, resolution, rate and codec.
     collect = collect_config()
     collect.mcap_topics = ""
@@ -2549,6 +2821,11 @@ async def run_robot_session(
             say("Both recordings of the last run are saved. Checking them.")
             return solve_recordings(cfg, board, work, say=say, collect=collect)
         resume.drop_partials(work)
+        # Recording B is made the way Recording A was.
+        held = bool((resume.load(work) or {}).get("gripper", False))
+        if held != plan.held:
+            plan.held = held
+            say(f"The gripper step is {'on' if held else 'off'}, as in Recording A.")
         say(
             f"Continuing the last run. {resume.describe(work)} This run records "
             "only Recording B."
@@ -2631,7 +2908,11 @@ async def run_robot_session(
     if work is None:
         work = root / time.strftime("%Y%m%dT%H%M%S")
         work.mkdir(parents=True, exist_ok=True)
-        resume.start(work, ident, software_version=_software_version())
+        resume.start(
+            work,
+            {**ident, "gripper": plan.held},
+            software_version=_software_version(),
+        )
     session_folder = work
 
     def on_saved(label: str) -> None:

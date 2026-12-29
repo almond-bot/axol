@@ -33,6 +33,7 @@ import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
@@ -158,6 +159,8 @@ class SyntheticOptions:
     duration_s: float = 15.0
     # Render size over the camera's resolution (sharper, slower).
     supersample: float = 1.25
+    # The head camera sits where the robot model has it.
+    head_at_model: bool = False
 
 
 @dataclass
@@ -362,6 +365,8 @@ class Rig:
         cad = self.tree
         entries = []
         for child, (mm, deg) in _MOUNT_ERRORS.items():
+            if options.head_at_model and child.startswith("head_"):
+                mm, deg = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
             parent = _MOUNT_PARENTS[child]
             serial = next(c.serial for c in cameras.values() if c.frame_id == child)
             entries.append(
@@ -1023,8 +1028,19 @@ def render_video(
     done = 0
     started = time.monotonic()
     workers = max(1, min(options.workers, len(jobs)))
-    with ctx.Pool(workers, initializer=_worker_init, initargs=(state,)) as pool:
-        for source, aus in pool.imap_unordered(_render_chunk, jobs):
+    # An executor, not a Pool: a Pool waits forever for the chunk of a worker
+    # that was killed (out of memory). Its workers are replaced now and then,
+    # because the renderer's memory grows with every chunk.
+    with ProcessPoolExecutor(
+        workers,
+        mp_context=ctx,
+        initializer=_worker_init,
+        initargs=(state,),
+        max_tasks_per_child=12,
+    ) as pool:
+        pending = [pool.submit(_render_chunk, job) for job in jobs]
+        for future in as_completed(pending):
+            source, aus = future.result()
             for index, au in aus:
                 results[source][index] = au
             done += 1

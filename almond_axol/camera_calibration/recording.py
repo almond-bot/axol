@@ -46,6 +46,7 @@ from typing import Any
 import numpy as np
 
 from .board import Board, BoardConfig, Detection
+from .held import HELD
 from .optics import Lens
 
 # The phases where the board stays still while an arm moves around it. Each
@@ -87,7 +88,7 @@ _HASH_BLOCK = 8 << 20
 
 @dataclass
 class Phase:
-    kind: str  # "head", "table" or "wall"
+    kind: str  # "head", "table", "wall", "held_left" or "held_right"
     start_ns: int
     end_ns: int
     placement: int = 0
@@ -901,16 +902,19 @@ def _read(
         return {n: float(row[c]) for n, c in column.items()}
 
     # Moments to look at: the arm's still spans in a table or wall phase (for
-    # every camera), and every frame of a head phase (the board moves by hand).
+    # every camera) or with the board in its gripper (for the head camera), and every frame of a head phase (the board moves by hand).
     wanted: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
     for phase in phases:
-        if phase.kind in PLACED:
+        if phase.kind in PLACED or phase.kind in HELD:
             cols = [column[n] for n in arm_joints.get(phase.arm, []) if n in column]
             inside = (times >= phase.start_ns) & (times <= phase.end_ns)
             for start, end in _still_windows(times[inside], q[inside][:, cols]):
                 moment = max((start + end) // 2, end - int(_PICK_BEFORE_END_S * 1e9))
                 for key in CAMERAS:
-                    wanted[key].append((moment, phase.kind, phase.placement))
+                    # Only the head camera's views of a board in a gripper
+                    # are used.
+                    if phase.kind in PLACED or key.startswith("head"):
+                        wanted[key].append((moment, phase.kind, phase.placement))
     # Each camera's frames (by their index in its stream) at those moments,
     # and the frames either side, to check the board held still in the image.
     picks: dict[str, dict[int, tuple[str, int]]] = {}

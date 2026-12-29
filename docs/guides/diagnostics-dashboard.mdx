@@ -130,6 +130,7 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 | **Lift cycle** ([`diag.lift-cycle`](/cli/diag-lift-cycle)) | Runs the lift up and down on a mounted Axol. Axol only. |
 | **Base cycle** ([`diag.base-cycle`](/cli/diag-base-cycle)) | Drives Jelly up to 0.5 m in each direction, turns it both ways and runs the lift up and down. Jelly only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
+| **Sensor alignment check** ([`diag.sensor-align`](/cli/diag-sensor-align)) | Measures how far apart the lidar, the head camera and the wrist cameras put the same surfaces. Teleop must be running. Nothing moves. |
 | **Motor burn-in** ([`motor.burn-in`](/cli/motor-burn-in)) | Sets the IDs and zeros of loose motors on a test stand, then turns each one a full turn both ways for hours. Pick the CAN interface the motors are on. Never run it on an assembled arm. |
 
 While a test or a calibration runs, a panel in the corner shows the elapsed time and the run's latest line. Press **Show output** to read every line the run printed so far. When the run ends, the panel says **Finished**, **Stopped** or **Failed** and keeps the output open until you press **Close**. The full log is also kept in [Run history](#run-history).
@@ -176,12 +177,14 @@ The lift helpers appear only on Axol on Jelly. **Update Mantis firmware** appear
 
 ## Calibration
 
-The **Calibration** page has a card for each calibration, above the tuning workbench. Click a card, set the options in the dialog, and press **Run**. Each one needs the robot to itself.
+The **Calibration** page has a card for each calibration, above the tuning workbench. Click a card, set the options in the dialog, and press **Run**. Each one needs the robot to itself, except **Calibrate lidar**.
 
 | Card | What it does |
 |---|---|
 | **Factory calibration** ([`tune.factory`](/cli/tune-factory)) | Measures friction and gravity for all 14 joints, on both arms at the same time, starting at the wrists. It ends with an accuracy check for each arm. Plan for about 1 hour. On Axol on Jelly, Jelly's wheels are held in place. See [Calibrating Axol](/guides/axol-calibration). |
-| **Calibrate cameras** ([`calibration.cameras`](/cli/calibration-cameras)) | Measures where the head and wrist cameras sit. Type the board's ID and pick the board. Turn on **Wall step** for arms that work reaching forward, such as at shelves. You lift the arms at the start and lower them at the end. In between they move on their own. Plan for about 30 minutes, or 40 with the wall step. See [Calibrating the Cameras](/operations/camera-calibration). |
+| **Calibrate cameras** ([`calibration.cameras`](/cli/calibration-cameras)) | Measures where the head and wrist cameras sit. Type the board's ID and pick the board. Turn on **Wall step** for arms that work reaching forward, such as at shelves. Turn on **Gripper step** to line up both arms with the head camera. You lift the arms at the start and lower them at the end. In between they move on their own. Plan for about 30 minutes, and 10 more for each of these steps. See [Calibrating the Cameras](/operations/camera-calibration). |
+| **Calibrate lidar** ([`calibration.lidar`](/cli/calibration-lidar)) | Measures which way the lidar faces and where the upper body sits on Jelly, so the lidar and the cameras show things in the same place. Teleop must be running, and you drive Jelly. Plan for about 5 minutes. Shown when a lidar is set up. |
+| **Refit gravity** ([`tune.gravity-refit`](/cli/tune-factory#refitting-gravity-from-normal-use)) | Improves how well the arms hold a pose, from the moves you made since the last calibration. Nothing moves. |
 
 On the **Factory calibration** card, leave **Velocities (°/s)** empty to use the default slow speeds (1, 2, 3, 5, 8, 15 and 30 °/s). Fewer velocities make the run faster and the friction fit coarser.
 

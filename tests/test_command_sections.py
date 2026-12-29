@@ -63,12 +63,18 @@ class DiagnosticsSectionsTest(unittest.TestCase):
                 "diag.lift-cycle",
                 "diag.base-cycle",
                 "diag.zed-cable",
+                "diag.sensor-align",
                 "motor.burn-in",
             },
         )
         self.assertEqual(
             by_section["calibration"],
-            {"tune.factory", "calibration.cameras"},
+            {
+                "tune.factory",
+                "calibration.cameras",
+                "calibration.lidar",
+                "tune.gravity-refit",
+            },
         )
         self.assertEqual(
             by_section["helper"],

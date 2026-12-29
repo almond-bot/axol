@@ -54,7 +54,9 @@ The lidar can't see the floor close to Jelly. Mounted 1 m above the floor, its v
     axol lidar.setup --mount 0.2 0 0 0 0 0 --measure-mount
     ```
 
-    Replace `0.2 0` with how far forward and to the left of Jelly's centre the lidar sits, in metres. `--measure-mount` measures the lidar's height and tilt, so keep the robot still on a level floor.
+    On Axol on Jelly v2, leave out `--mount` and its values. The setup knows where the lidar sits.
+
+    On any other setup, replace `0.2 0` with how far forward and to the left of Jelly's centre the lidar sits, in metres. `--measure-mount` measures the lidar's height and tilt, so keep the robot still on a level floor.
   </Step>
   <Step title="Check it">
     ```bash
@@ -70,6 +72,9 @@ The lidar can't see the floor close to Jelly. Mounted 1 m above the floor, its v
     ```bash
     axol lidar.setup --mount 0.2 0 0 0 0 90 --measure-mount
     ```
+  </Step>
+  <Step title="Line it up with the cameras">
+    On Axol on Jelly with a ZED head camera, start Teleop and run **Calibrate lidar**. You drive Jelly a few metres and the run measures the lidar's heading to a fraction of a degree. See [`calibration.lidar`](/cli/calibration-lidar).
   </Step>
 </Steps>
 

@@ -54,6 +54,7 @@ from .board import Board
 from .clearance import TableClearance
 from .file import VALID_DAYS
 from .optics import Lens
+from .held import HeldClearance, expected_grip, handover, held_poses
 from .poses import head_board_poses, route, upright_hint, wrist_poses
 
 _SIDES = ("left", "right")
@@ -98,6 +99,11 @@ class SimOptions:
     wall: bool = False
     wall_a: int = 12
     wall_b: int = 10
+    # The gripper step: this many views of the board in each gripper. The
+    # sim's head camera then sits where the robot model has it, as the step
+    # takes it to.
+    held: bool = False
+    held_views: int = 12
 
 
 def _lens(spec: Any) -> Lens:
@@ -151,6 +157,8 @@ class _Plan:
         self.board_segments: list[tuple[float, float, np.ndarray, np.ndarray]] = []
         self.board_now = board
         self.phases: list[tuple[str, float, float, int, str]] = []
+        # While the board is in a gripper: from, to, arm, board in the gripper.
+        self.grips: list[tuple[float, float, str, np.ndarray]] = []
 
     def move_arm(self, side: str, target: np.ndarray, hold: float = _ARM_HOLD) -> None:
         target = np.asarray(target, float)
@@ -211,6 +219,7 @@ class CalibrationSim:
             workers=o.workers,
             operator="calibration",
             supersample=o.supersample,
+            head_at_model=o.held,
         )
         self.rig = Rig(work / "rig", self.synthetic)
         self.kin = self.rig.kin
@@ -336,6 +345,12 @@ class CalibrationSim:
         cmd_grip = {side: np.ones(len(cmd_t)) for side in _SIDES}
         q, grip = follow(t, cmd_t, cmd_q, cmd_grip, self.rng)
         board_root = plan.board_at(t, start_board)
+        for t0, t1, side, in_grip in plan.grips:
+            for i in np.nonzero((t >= t0) & (t < t1))[0]:
+                values = dict(zip(self.kin.joints[side], q[side][i], strict=True))
+                board_root[i] = (
+                    self.rig.truth.fk("root", f"{side}_gripper", values) @ in_grip
+                )
         board_world = np.array([self._world(p) for p in board_root])
         return Timeline(
             t=t,
@@ -471,7 +486,62 @@ class CalibrationSim:
                     plan.move_arm(side, steps[-1])
                 plan.move_arm(side, self.tuck[side], hold=0.2)
                 plan.phases.append((kind, begin, plan.t, number, side))
+        if self.options.held:
+            for side in _SIDES:
+                self._hold(plan, side)
         return plan, start
+
+    def _hold(self, plan: _Plan, side: str) -> None:
+        """The gripper step for one arm, with the board clamped a little
+        askew."""
+        from .clearance import Clearance
+
+        names = self.kin.joints[side]
+        other = "right" if side == "left" else "left"
+        at_other = dict(zip(self.kin.joints[other], self.tuck[other], strict=True))
+        clear = Clearance(self.kin, self.table_z, walls=self.walls)
+        lens = self.lenses["overhead_left"]
+        offer = handover(
+            self.kin,
+            side,
+            seed=self.tuck[side],
+            board=self.board,
+            lens=lens,
+            head_in_root=self.head_in_root,
+            clearance=clear,
+            other=at_other,
+        )
+        if offer is None:
+            raise RuntimeError(f"no room for the {side} gripper step in the sim")
+        tcp = self.kin.tcp(side, dict(zip(names, offer, strict=True)))
+        away = tcp[:3, 0] @ (self.head_in_root[:3, 3] - tcp[:3, 3]) < 0
+        askew = np.eye(4)
+        askew[:3, :3] = rotation_exp(np.radians([1.5, -2.0, 3.0]))
+        askew[:3, 3] = (0.004, -0.006, 0.0)
+        in_grip = expected_grip(self.board, self.kin.tool, bool(away)) @ askew
+        found = held_poses(
+            self.kin,
+            side,
+            start=offer,
+            in_grip=in_grip,
+            board=self.board,
+            lens=lens,
+            head_in_root=self.head_in_root,
+            clearance=HeldClearance(clear, side, self.board, in_grip, at_other),
+            count=self.options.held_views,
+            rng=self.rng,
+        )
+        self.progress(f"{side} gripper: {len(found)} views of the board in it")
+        plan.move_arm(side, offer)
+        begin = plan.t
+        for q in found:
+            # Back past the start: every way there is known to be clear.
+            plan.move_arm(side, offer, hold=0.0)
+            plan.move_arm(side, q, hold=0.8)
+        plan.move_arm(side, offer, hold=0.8)
+        plan.grips.append((begin, plan.t, side, in_grip))
+        plan.phases.append((f"held_{side}", begin, plan.t, 1, side))
+        plan.move_arm(side, self.tuck[side], hold=0.2)
 
     def record(self, label: str, plan: _Plan, start_board: np.ndarray) -> Path:
         """Render and record one recording; returns its MCAP file."""

@@ -37,6 +37,7 @@ import { ControlHealth } from "@/components/diagnostics/control-health"
 import { HardwareOverview } from "@/components/diagnostics/hardware-overview"
 import { TuningWorkbench } from "@/components/diagnostics/tuning-workbench"
 import { IdleTeleopNotice } from "@/components/diagnostics/idle-teleop-notice"
+import { useTeleopRunning } from "@/components/diagnostics/use-teleop-running"
 import {
   TelemetryChart,
   type ChartSeries,
@@ -995,6 +996,15 @@ export default function Diagnostics() {
   const busyElsewhere =
     activeRun == null && (linkState === "busy" || hardwareSessionBusy || launchBusy)
 
+  // Some commands listen to a running Teleop: they need it, and nothing stops for them.
+  const teleopRunning = useTeleopRunning(serverOk)
+  const besideTeleop =
+    !serverOk || activeRun != null || launchBusy
+      ? "blocked"
+      : teleopRunning
+        ? "ready"
+        : "needs-teleop"
+
   const diagCommands = useMemo(
     () =>
       commands.filter(
@@ -1640,6 +1650,7 @@ export default function Diagnostics() {
               activeSince={activeRun?.session.startedAt ?? null}
               busy={launchBusy}
               disabled={!serverOk || busyElsewhere}
+              besideTeleop={besideTeleop}
               hiddenKeys={configHiddenKeys}
               pickerJoints={joints}
               onLaunch={launch}
@@ -1658,6 +1669,7 @@ export default function Diagnostics() {
               activeSince={activeRun?.session.startedAt ?? null}
               busy={launchBusy}
               disabled={!serverOk || busyElsewhere}
+              besideTeleop={besideTeleop}
               hiddenKeys={configHiddenKeys}
               pickerJoints={joints}
               onLaunch={launch}
@@ -1677,6 +1689,7 @@ export default function Diagnostics() {
               activeSince={activeRun?.session.startedAt ?? null}
               busy={launchBusy}
               disabled={!serverOk || busyElsewhere}
+              besideTeleop={besideTeleop}
               hiddenKeys={configHiddenKeys}
               pickerJoints={joints}
               onLaunch={launch}

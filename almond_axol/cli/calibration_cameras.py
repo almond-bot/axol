@@ -103,6 +103,11 @@ class CameraCalibrationCmdConfig:
     the front of a shelf in front of the robot, and the wrist cameras look at
     it with the arms reaching forward. Use it when the arms work reaching
     forward, at shelves. Adds about 10 minutes."""
+    gripper: bool = False
+    """Add the gripper step to each recording: clamp the board in each gripper
+    in turn, and the arm moves it in front of the head camera. It measures
+    each arm against the head camera, with the head camera at its place in the
+    robot model. Adds about 10 minutes."""
     valid_days: float = VALID_DAYS
     """Days until a calibration expires (0: never)."""
     sim_workers: int = 4
@@ -380,7 +385,9 @@ def _run_sim(cfg: CameraCalibrationCmdConfig) -> None:
     result = run_session(
         Path(cfg.packages).expanduser() / "sim",
         board,
-        options=SimOptions(workers=max(1, cfg.sim_workers), wall=cfg.wall),
+        options=SimOptions(
+            workers=max(1, cfg.sim_workers), wall=cfg.wall, held=cfg.gripper
+        ),
         limits=cfg.checks,
         calibration_path=None,
         valid_days=cfg.valid_days,

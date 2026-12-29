@@ -38,6 +38,7 @@ _LIMIT_FIELDS = (
     "checks.arm_rotation_rmse_deg",
     "checks.max_joint_offset_deg",
     "checks.max_arm_mount_deg",
+    "checks.head_level_deg",
     "checks.median_px",
     "checks.p95_px",
 )
@@ -147,6 +148,7 @@ class CommandTest(unittest.TestCase):
                 "board.square_mm",
                 "board.marker_mm",
                 "wall",
+                "gripper",
                 *_LIMIT_FIELDS,
                 "web_prompts",
             ],
@@ -200,6 +202,16 @@ class CommandTest(unittest.TestCase):
         self.assertFalse(parse(CameraCalibrationCmdConfig, argv[:2]).wall)
         # A run records the wall step only when it is on.
         self.assertFalse(robot_mod.RobotPlan().wall)
+
+    def test_the_gripper_step_reaches_the_command_line(self) -> None:
+        argv = commands.build_argv(
+            "calibration.cameras", {"board.id": "A3-01", "gripper": True}
+        )
+        self.assertEqual(argv, ["--board.id", "A3-01", "--gripper", "true"])
+        self.assertTrue(parse(CameraCalibrationCmdConfig, argv).gripper)
+        # Off unless the operator turns it on.
+        self.assertFalse(parse(CameraCalibrationCmdConfig, argv[:2]).gripper)
+        self.assertFalse(robot_mod.RobotPlan().held)
 
     def test_it_is_a_calibration_card_that_owns_the_arms_and_cameras(self) -> None:
         cmd = commands.COMMANDS["calibration.cameras"]

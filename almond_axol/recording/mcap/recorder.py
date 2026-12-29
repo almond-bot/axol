@@ -248,6 +248,7 @@ class McapSession:
                 gripper=config.get("gripper"),
                 software_version=str(config.get("software_version") or ""),
                 head=bool(config.get("motorized_head", False)),
+                robot_serial=config.get("robot_serial") or None,
             )
         except BaseException:
             for reader in readers.values():

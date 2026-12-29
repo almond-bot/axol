@@ -39,3 +39,8 @@ export function motorsHint(motors: MotorsState): string | null {
   if (!motors.on) return "The arm motors are off. Turn on Motors to move the arms."
   return null
 }
+
+/** Teleop runs on the robot, not in the simulator. */
+export function teleopOnRobot(op: OpStatus | null | undefined): boolean {
+  return Boolean(op?.running) && op?.session?.command === "teleop" && op.session.args?.sim !== true
+}

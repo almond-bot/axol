@@ -3,7 +3,12 @@ import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { fetchFieldSuggestions, type CommandSpec, type SchemaField } from "@/lib/supervisor"
-import { ActionDialog, type ActionMode, type BusOption } from "./diagnostic-actions"
+import {
+  ActionDialog,
+  DiagnosticActions,
+  type ActionMode,
+  type BusOption,
+} from "./diagnostic-actions"
 
 vi.mock("@/lib/supervisor", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/supervisor")>()),
@@ -48,6 +53,51 @@ const BUS_OPTIONS: BusOption[] = [
   { value: "right", label: "Right arm (can_alm_axol_r)" },
   { value: "iface:can0", label: "can0" },
 ]
+
+const LISTENS: CommandSpec = {
+  ...SPEC,
+  id: "calibration.lidar",
+  label: "Calibrate lidar",
+  schema: [],
+  besideTeleop: true,
+}
+
+describe("commands that listen to Teleop", () => {
+  const open = (besideTeleop: "ready" | "needs-teleop", disabled: boolean) => {
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    act(() =>
+      root.render(
+        <DiagnosticActions
+          commands={[LISTENS]}
+          activeCommand={null}
+          activeSince={null}
+          busy={false}
+          disabled={disabled}
+          besideTeleop={besideTeleop}
+          onLaunch={() => {}}
+          onStop={() => {}}
+        />
+      )
+    )
+    act(() => container.querySelector("button")!.click())
+    const run = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Run"
+    )
+    const result = { run: run!.disabled, text: document.body.textContent ?? "" }
+    act(() => root.unmount())
+    container.remove()
+    return result
+  }
+
+  it("start while Teleop holds the robot, and say so when it isn't running", () => {
+    expect(open("ready", true).run).toBe(false)
+    const stopped = open("needs-teleop", false)
+    expect(stopped.run).toBe(true)
+    expect(stopped.text).toContain("Start Teleop first.")
+  })
+})
 
 describe("ActionDialog", () => {
   let container: HTMLDivElement

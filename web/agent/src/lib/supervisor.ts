@@ -76,6 +76,8 @@ export interface CommandSpec {
   hardwareProfiles?: HardwareProfile[]
   /** Driven from the VR headset, so the panel shows the connect hint. */
   usesHeadset?: boolean
+  /** Runs while Teleop runs, and needs it: it only listens. */
+  besideTeleop?: boolean
   /** Diagnostics-dashboard grouping: "helper" | "test" | "tuning". */
   section?: string | null
   /** Honors the camera spec's headset-stream branch during this operation. */

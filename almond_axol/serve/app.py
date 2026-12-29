@@ -1244,6 +1244,19 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
     def _diagnostic_session_active() -> bool:
         return bool(diagnostic_cleanup_pending or camera_cleanup_pending) or any(
             session["status"] in ("starting", "running", "stopping")
+            and not _beside_teleop(session)
+            for session in manager.list()
+        )
+
+    def _beside_teleop(session: dict[str, Any]) -> bool:
+        """A command that only listens to Teleop: it holds nothing up."""
+        command = COMMANDS.get(str(session.get("command")))
+        return command is not None and command.beside_teleop
+
+    def _listener_active() -> bool:
+        return any(
+            session["status"] in ("starting", "running", "stopping")
+            and _beside_teleop(session)
             for session in manager.list()
         )
 
@@ -1275,7 +1288,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         """
         if runner.is_running(ignore_cleanup_lockout=True):
             return False
-        return not _diagnostic_session_active()
+        return not (_diagnostic_session_active() or _listener_active())
 
     # Surfaces "update available" (a newer release tag, found via read-only
     # `git ls-remote --tags`) to the control panel via /api/update/status and
@@ -2790,6 +2803,31 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             return JSONResponse(
                 {"error": f"unknown command: {command_id}"}, status_code=400
             )
+        if command.beside_teleop:
+            async with session_launch_reservation:
+                current = runner.current()
+                if (
+                    not runner.is_running()
+                    or current is None
+                    or current.command_id != "teleop"
+                ):
+                    return JSONResponse(
+                        {"error": f"Start Teleop first, then run {command.label}."},
+                        status_code=409,
+                    )
+                if _listener_active() or _diagnostic_session_active():
+                    return JSONResponse(
+                        {"error": "Another session is running. Stop it first."},
+                        status_code=409,
+                    )
+                try:
+                    launch_args = normalize_boolean_args(command_id, args)
+                except ValueError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=400)
+                session = await manager.start(
+                    command_id, launch_args, stdin_pipe=stdin_pipe
+                )
+                return command, session, False, False
         await _free_robot()
 
         async with session_launch_reservation:

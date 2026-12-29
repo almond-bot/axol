@@ -32,7 +32,7 @@ Add `--no-held-poses` to skip this step, or `--held-poses-only` to run it withou
 
 ## Refitting gravity from normal use
 
-When you move an arm to a pose from the control panel or the agent, Axol corrects any error left at the end of the move and logs the correction. Run `axol tune.gravity-refit` to refit the gravity model from those logs. Nothing moves. It needs at least 20 moves per arm since the calibration last changed. Add `--save` to keep a fit that predicts better than the current model, then restart Teleop.
+When you move an arm to a pose from the control panel or the agent, Axol corrects any error left at the end of the move and logs the correction. Run **Refit gravity** on the Diagnostics dashboard, or `axol tune.gravity-refit`, to refit the gravity model from those logs. Nothing moves. It needs at least 20 moves per arm since the calibration last changed. Turn on **Save the result**, or add `--save`, to keep a fit that predicts better than the current model, then restart Teleop.
 
 ## Slow-motion gains
 

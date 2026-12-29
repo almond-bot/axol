@@ -18,7 +18,8 @@ Each calibration records which [joint zeroing](/cli/motor-set-zero-pos#zeroing-r
 - A calibration board (see below).
 - A clear table in front of Axol, in view of the head camera.
 - For the [wall step](#the-wall-step): a flat wall or shelf front 60 to 90 cm in front of Axol, and tape that holds the board flat on it.
-- About 30 minutes, or 40 with the wall step.
+- For the [gripper step](#the-gripper-step): tape that holds the board to the gripper.
+- About 30 minutes. The wall step and the gripper step add about 10 minutes each.
 
 The full calibration doesn't support the motorized head yet: with the head straight ahead, its camera can't see the board on the table.
 
@@ -56,7 +57,7 @@ The session makes two separate recordings, both recorded like `collect-data`, wi
 - **Recording A** is for fitting.
 - **Recording B** is for testing. It repeats the same kinds of motion with different poses and a different board placement.
 
-Each recording has two parts. First you move the board in front of the head camera. Then the board lies on the table while each arm moves its wrist camera around it on its own. The [wall step](#the-wall-step) adds a third part: the board is taped on a wall and each arm moves its wrist camera in front of it.
+Each recording has two parts. First you move the board in front of the head camera. Then the board lies on the table while each arm moves its wrist camera around it on its own. Two more parts are optional. In the [gripper step](#the-gripper-step), each arm holds the board in front of the head camera. In the [wall step](#the-wall-step), the board is taped on a wall and each arm moves its wrist camera in front of it.
 
 The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. In between, every part of each arm keeps at least 10 cm from the table and from the robot's head. Between views, an arm goes up, across and down. The run doesn't know about other objects, so keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
@@ -98,11 +99,38 @@ The arms only move on their own above the table. You lift them above it by hand 
    - The run counts what each wrist camera sees as it goes. At the last spot of a recording, an arm adds poses until its wrist camera has enough different views, tilted views and parts of the image.
    - If an arm still can't reach enough views at the last spot, the run asks you to guide its wrist camera by hand. See [Guide a wrist camera by hand](#guide-a-wrist-camera-by-hand).
 7. Recording A asks for a second spot on the table. Move the board a little and turn it, keeping it in the dashed area, and press **Continue**.
-8. With **Wall step** on, the run then asks you to tape the board on the wall. See [The wall step](#the-wall-step).
-9. Recording B repeats steps 5 and 6 with one board spot, and the wall step with another spot on the wall.
-10. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.
+8. With **Gripper step** on, the run then asks you to put the board in each gripper. See [The gripper step](#the-gripper-step).
+9. With **Wall step** on, the run then asks you to tape the board on the wall. See [The wall step](#the-wall-step).
+10. Recording B repeats steps 5 and 6 with one board spot, the gripper step, and the wall step with another spot on the wall.
+11. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.
 
 Keep your hands and body out of the head camera's view of the board while the arms move.
+
+### The gripper step
+
+The gripper step lines up both arms with the head camera. Turn it on when the fingertips don't land where the head camera sees an item, or when the two arms end at different heights for the same target. Turn on **Gripper step** before you press **Run**. On the command line, add `--gripper true`.
+
+The step takes the head camera to sit where it does in the robot model. Check that its mount is tight and straight first. Use the smallest rigid board you have, because it gives the arms more room.
+
+Each recording does this for the left arm, then the right arm:
+
+1. The arm holds its open gripper out in front of the head camera and waits.
+2. Put the middle of a short side of the board between the jaws, about 3 cm deep, with the printed side toward the robot's head. Hold the board by its far end, keep your fingers away from the jaws, and press **Close gripper**.
+3. Let go of the board. If it can move in the jaws, tape it to the gripper.
+4. Step back, out of the arm's reach, and press **Continue**. The arm moves the board through about 12 poses in front of the head camera, then returns to where it started. It keeps the board clear of the table, the robot and the other arm.
+5. Hold the board and press **Open gripper**. Take the board away, step back, and press **Continue**.
+
+The run asks you to clamp the board again, once per arm, in these cases:
+
+| What the run finds | What to do |
+|---|---|
+| The board moved in the jaws | Clamp it again and tape it to the gripper. |
+| The head camera can't see the board | Clamp it with the printed side toward the robot's head. |
+| The arm feels too much load | Make sure the board hangs free. |
+
+If an arm can't do the step in Recording A, the run says so and goes on without it. If that happens in Recording B, the run stops. You can [continue it](#continue-a-stopped-run) from Recording A.
+
+The result says how far each arm puts the board from where the head camera sees it in Recording B, with and without the calibration.
 
 ### The wall step
 
@@ -211,7 +239,7 @@ A calibration passes only if every check passes:
 | Distance from CAD | 25 mm and 6 degrees or less | Each camera |
 | [Joint offset](#joint-offsets) | 5 degrees or less | Each fitted arm joint |
 | [Arm mount](#arm-mounts) | 8 degrees or less | Each arm |
-| [Head camera level](#level-and-reach-check) | 0.75 degrees or less from its IMU | Head camera |
+| [Head camera level](#level-and-reach-check) | 0.75 degrees or less from its IMU, or 1.5 degrees or less with the gripper step | Head camera |
 
 The factory intrinsics check must pass too. It holds every lens, the wrist cameras' included, to 0.5 px.
 
@@ -280,6 +308,8 @@ The calibration levels on one of these:
 - **The head camera's IMU**, when it has at least 3 views of the board on the table. The head camera is bolted to the torso, so its IMU reads the torso's tilt directly. Each wrist camera's IMU can sit a little turned in its camera, and the calibration measures that turn too.
 - **Both wrist cameras' IMUs**, when the head camera has no IMU readings, or they put up more than 10 degrees from where the drawing does. Each wrist camera needs at least 8 views with an IMU reading.
 
+With the [gripper step](#the-gripper-step), the head camera's place in the robot model is the level instead, and the board in each gripper measures that arm's turn directly.
+
 Without a level, the head camera takes the arms' turn, and the floor it sees looks tilted by as much.
 
 A robot on a sloped floor, or on a base that sits a little uneven, leans. On Axol on Jelly v2, each recording reads the lean from the lidar's IMU while the robot stands still, and the calibration levels on how the robot stands. The result reports it as "the robot leans 0.6 degrees back and 0.4 degrees to the right". Without a lidar, the calibration takes the robot as standing straight, so a lean turns both arms by as much. Calibrate on a level floor.
@@ -314,9 +344,11 @@ Each calibration checks, on Recording B with the values from Recording A held fi
 
 | Check | What it reports | Judged |
 |---|---|---|
-| **Head camera level** | How far the head camera tilts from level by its own IMU, and how far that moves the floor 1.5 m away. Level is how the robot stands, when the recording measured it. | 0.75 degrees or less |
+| **Head camera level** | How far the head camera tilts from level by its own IMU, and how far that moves the floor 1.5 m away. Level is how the robot stands, when the recording measured it. | 0.75 degrees or less, or 1.5 degrees or less with the gripper step |
 | **Wrist camera level** | How far each wrist camera tilts from level by its own IMU, the median over its views | Reported |
 | **Wrist view against head camera, rest** and **forward reach** | For each arm, at the Teleop rest pose and reaching forward to about shelf height: how far the calibration moves what the wrist camera sees against what the head camera sees, and how far Recordings A and B fitted alone are apart there | Reported |
+
+With the [gripper step](#the-gripper-step), the head camera takes its place from the robot model, not from its IMU. The IMU can sit about a degree off inside the camera, so the limit is wider.
 
 A head camera tilted more than the limit puts everything it sees tilted against the floor. Change the limit with `--checks.head_level_deg`, or set it to `null` to report the tilt without judging it. The numbers are saved as `level_and_reach_B` in `package.json`.
 
@@ -397,7 +429,7 @@ The episode's `calibration` metadata says which calibration was used and where e
 
 `axol calibration.cameras --sim true` runs the whole procedure on the sim's robot, with no robot attached. The sim's cameras sit a few millimetres from CAD, and the result says how close the calibration came to their true positions. Its packages are in `~/.almond/camera_calibration/sim/`. Nothing is saved as this robot's calibration.
 
-The sim run takes about 40 minutes on an 8-core computer, most of it rendering video. `--sim_workers` sets how many processes render. Add `--wall true` to run the wall step too: a wall stands on the far half of the sim's table, and the board hangs on it.
+The sim run takes about 40 minutes on an 8-core computer, most of it rendering video. `--sim_workers` sets how many processes render. Add `--gripper true` to run the gripper step too, and `--wall true` for the wall step: a wall stands on the far half of the sim's table, and the board hangs on it.
 
 ## Quick check by hand
 

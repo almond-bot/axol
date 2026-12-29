@@ -83,7 +83,7 @@ import re
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -534,15 +534,19 @@ class CalibratedModel:
     """Replaced fixed joint transforms, by child link."""
     sha256: str = ""
     """Digest of the URDF text at ``path``."""
+    body_on_jelly: tuple[float, float] = (0.0, 0.0)
+    """Where the upper body sits on Jelly against the bundled model (m,
+    forward and left), from ``axol calibration.lidar``."""
 
     @property
     def in_use(self) -> bool:
-        return self.path != self.nominal
+        """Whether a camera calibration is applied."""
+        return self.path != self.nominal and not self.reason
 
     @property
     def urdf(self) -> str | None:
         """``KinematicsConfig.model_urdf`` for this model (None: nominal)."""
-        return str(self.path) if self.in_use else None
+        return str(self.path) if self.path != self.nominal else None
 
     def message(self) -> str:
         """One sentence for the Teleop page's Calibration tab."""
@@ -578,10 +582,11 @@ class CalibratedModel:
                 for s in self.skipped
             ],
             "problems": self.problems(),
+            "body_on_jelly_m": list(self.body_on_jelly),
             "model": self.nominal.name,
             # A page loads the model again when this changes.
             "model_id": self.sha256[:16]
-            if self.in_use
+            if self.path != self.nominal
             else "head"
             if self.nominal.stem.endswith("_head")
             else "",
@@ -589,8 +594,10 @@ class CalibratedModel:
 
     def log_line(self) -> str:
         """The startup log line."""
+        x, y = (v * 1000.0 for v in self.body_on_jelly)
+        body = f" Upper body on Jelly: {x:+.0f}, {y:+.0f} mm." if x or y else ""
         if not self.in_use:
-            return f"Camera calibration not in use: {_reason_text(self)}"
+            return f"Camera calibration not in use: {_reason_text(self)}{body}"
         parts = ", ".join(_part_label(p) for p in self.applied)
         offsets = ", ".join(
             f"{name} {math.degrees(value):+.2f} deg"
@@ -613,7 +620,7 @@ class CalibratedModel:
             line += f" Joint axes tilted: {tilts}."
         for item in self.skipped:
             line += f" Not applied, {_part_label(item.part)}: {item.detail}"
-        return line
+        return line + body
 
 
 _PART_LABELS = {
@@ -1107,9 +1114,12 @@ def resolve(
     joint_zero_path: Path | str | None = None,
     camera_serials: Mapping[str, int] | None = None,
     cache_dir: Path | str | None = None,
+    alignment_path: Path | str | None = None,
     now: datetime | None = None,
 ) -> CalibratedModel:
-    """The model for the bundled URDF at ``nominal`` on this robot.
+    """The model for the bundled URDF at ``nominal`` on this robot: the camera
+    calibration, and on Jelly the upper body where ``axol calibration.lidar``
+    measured it (each used with or without the other).
 
     Never raises for a missing, broken or unusable calibration: the result
     is then the nominal model with the reason.
@@ -1119,6 +1129,61 @@ def resolve(
         return _nominal(nominal, REASON_OFF)
     if sim:
         return _nominal(nominal, REASON_SIM)
+    model = _with_cameras(
+        nominal,
+        calibration_path=calibration_path,
+        robot_serial=robot_serial,
+        joint_zero_path=joint_zero_path,
+        camera_serials=camera_serials,
+        cache_dir=cache_dir,
+        now=now,
+    )
+    return _with_body(model, robot_serial, alignment_path, cache_dir)
+
+
+def _with_body(
+    model: CalibratedModel,
+    robot_serial: str | None,
+    alignment_path: Path | str | None,
+    cache_dir: Path | str | None,
+) -> CalibratedModel:
+    """``model`` with the upper body where it sits on Jelly."""
+    from ..lidar.alignment import body_origins, body_shift
+
+    shift = body_shift(robot_serial, Path(alignment_path) if alignment_path else None)
+    if shift == (0.0, 0.0):
+        return model
+    xml = model.path.read_text()
+    origins = body_origins(UrdfTree(xml), shift)
+    if not origins:
+        return model
+    xml = patch_urdf(xml, origins)
+    try:
+        written = _write_model(
+            model.nominal, xml, Path(cache_dir) if cache_dir else None
+        )
+    except OSError as exc:
+        _logger.warning("the upper body's place on Jelly isn't used: %s", exc)
+        return model
+    return replace(
+        model,
+        path=written,
+        sha256=hashlib.sha256(xml.encode()).hexdigest(),
+        body_on_jelly=shift,
+    )
+
+
+def _with_cameras(
+    nominal: Path,
+    *,
+    calibration_path: Path | str | None,
+    robot_serial: str | None,
+    joint_zero_path: Path | str | None,
+    camera_serials: Mapping[str, int] | None,
+    cache_dir: Path | str | None,
+    now: datetime | None,
+) -> CalibratedModel:
+    """The bundled URDF at ``nominal`` with the camera calibration applied."""
     path = Path(calibration_path) if calibration_path is not None else CALIBRATION_PATH
     try:
         calibration = load_calibration_file(path)

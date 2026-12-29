@@ -23,6 +23,7 @@ more board placement, so the fit sees the arms reaching forward too.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -57,6 +58,7 @@ from .checks import (
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
+from .held import HELD, agreement, held_views
 from .recording import PLACED, Frame, Recording, read
 from .solve import CameraSpec, JointFit, Limits, View, solve
 from .stance import describe as describe_stance
@@ -76,9 +78,9 @@ _FRAMES = {
     "right_wrist": "right_wrist_camera_optical",
 }
 _MOUNTS = {"head": "root", "left_wrist": "left_w2", "right_wrist": "right_w2"}
-# The head camera's views of the board held in a gripper: the phase, and the
-# link that holds it.
-HELD = {"held_left": "left_gripper", "held_right": "right_gripper"}
+# How far the head camera may tilt from its own IMU with the gripper step.
+HELD_HEAD_LEVEL_DEG = 1.5
+# The first placement number of each arm's held boards (held.py).
 _HELD_PLACEMENT = {"held_left": 1000, "held_right": 2000}
 _LABELS = {
     "head": "Head camera",
@@ -432,6 +434,11 @@ def board_places(recording: Recording) -> dict[str, int]:
     return {kind: len(seen[kind]) for kind in PLACED if kind in seen}
 
 
+def _gripper_step(recording: Recording) -> bool:
+    """Whether the recording has the gripper step."""
+    return any(p.kind in HELD for p in recording.phases)
+
+
 def board_size_check(recording: Recording) -> dict[str, Any] | None:
     """The head camera's board size check saved with ``recording`` (``None``:
     not measured)."""
@@ -493,8 +500,9 @@ def run(
     progress("Reading Recording A")
     rec_a = read(path_a, board, arm_joints=dict(arm_joints), progress=progress)
     stance_a = _stance(rec_a, stance, "A", progress)
+    held_a = held_views(rec_a)
     progress("Fitting Recording A")
-    mounts_a, solution_a = fit(rec_a, board, tree, arm_joints, stance_a)
+    mounts_a, solution_a = fit(rec_a, board, tree, arm_joints, stance_a, held=held_a)
     offsets_a = dict(solution_a.joint_offsets)
     arms_a = dict(solution_a.arm_mounts)
     axes_a = dict(solution_a.joint_axes)
@@ -513,6 +521,7 @@ def run(
         "intrinsics": rec_a.intrinsics,
         "stereo": None if rec_a.stereo is None else rec_a.stereo.tolist(),
         "stance_up": None if stance_a is None else stance_a.tolist(),
+        "views_in_gripper": len(held_a),
     }
     locked_sha = write_json(folder / "locked_A.json", locked)
     progress(f"Locked Recording A's values (SHA-256 {locked_sha[:16]})")
@@ -539,7 +548,12 @@ def run(
     )
     progress("Fitting Recording B on its own, for the repeatability check")
     stance_b = _stance(rec_b, stance, "B", progress)
-    mounts_b, solution_b = fit(rec_b, board, tree, arm_joints, stance_b)
+    # Fitted the way Recording A was: with the head camera held at its place in
+    # the model or not, the two aren't comparable.
+    held_b = held_views(rec_b)
+    mounts_b, solution_b = fit(
+        rec_b, board, tree, arm_joints, stance_b, held=held_b if held_a else ()
+    )
     offsets_b = dict(solution_b.joint_offsets)
     arms_b = dict(solution_b.arm_mounts)
     axes_b = dict(solution_b.joint_axes)
@@ -583,8 +597,15 @@ def run(
     )
     outcome.checks.extend(arm_checks)
     progress("Checking the head camera's level and each arm's reach on Recording B")
+    # With the gripper step the head camera isn't leveled on its IMU: its place
+    # comes from the model. The IMU can sit a degree off in the camera, so it
+    # only has to show that the mount isn't bent.
+    level_limit = limits.head_level_deg
+    # A limit someone set for the run stays.
+    if held_a and level_limit == Limits.head_level_deg:
+        level_limit = HELD_HEAD_LEVEL_DEG
     level_checks, level = level_and_reach(
-        limits,
+        dataclasses.replace(limits, head_level_deg=level_limit),
         rig,
         rec_b,
         Rig(tree, cad, stereo),
@@ -595,6 +616,12 @@ def run(
     outcome.checks.extend(level_checks)
     for line in level_lines(level):
         progress(line)
+    # The board in each gripper in Recording B: the values from A against
+    # what the head camera saw, and the robot model's own for comparison.
+    in_gripper = {
+        "calibrated": agreement(rig, rec_b, board, held_b),
+        "model": agreement(Rig(tree, cad, stereo), rec_b, board, held_b),
+    }
     same_mode = rec_a.intrinsics == rec_b.intrinsics
     outcome.add(
         "image mode",
@@ -674,6 +701,22 @@ def run(
         notes.append(
             f"Board places on the wall: {walls[0]} in Recording A, {walls[1]} in "
             "Recording B."
+        )
+    if held_a:
+        notes.append(
+            "The board in each gripper measured the arms against the head camera, "
+            "with the head camera at its place in the robot model."
+        )
+        notes += [
+            f"Board in the {side} gripper, Recording B: {row['rms_mm']:.1f} mm from "
+            f"where the head camera sees it ({in_gripper['model'][side]['rms_mm']:.1f} "
+            "mm without the calibration)."
+            for side, row in in_gripper["calibrated"].items()
+        ]
+    elif _gripper_step(rec_a) or _gripper_step(rec_b):
+        notes.append(
+            "The gripper step has too few views in Recording A, so the calibration "
+            "doesn't use it."
         )
     changed = changed_limits(limits)
     if changed:
@@ -756,8 +799,9 @@ def run(
             "convention": (
                 "each arm's rotation on the shoulder bar, applied after its first "
                 "joint's origin (origin @ rotation), by that joint's name; "
-                "leveled on the head camera's IMU, or on the wrist cameras' IMUs "
-                "when the head camera has none"
+                "measured with the board in each gripper when the recordings have "
+                "the gripper step; otherwise leveled on the head camera's IMU, or "
+                "on the wrist cameras' IMUs when the head camera has none"
             ),
             "fitted": arm_mount_entries(arms_a),
             "recording_b_alone": arm_mount_entries(arms_b),
@@ -797,6 +841,8 @@ def run(
             "board_places_A": board_places(rec_a),
             "board_places_B": board_places(rec_b),
             "level_and_reach_B": level,
+            "board_in_gripper_B": in_gripper,
+            "views_in_gripper": {"A": len(held_a), "B": len(held_b)},
             "head_pair_A": cross_a,
             "head_pair_B": cross_b,
             "head_stereo": _stereo_metrics(stereo_fits),

@@ -39,6 +39,7 @@ export interface CalibrationTool {
 export const CALIBRATION_TOOLS: CalibrationTool[] = [
   { command: "tune.factory" },
   { command: "calibration.cameras" },
+  { command: "calibration.lidar", jellyOnly: true },
   {
     command: "motor.set-zero-pos",
     pickArm: true,
@@ -64,6 +65,7 @@ export const CALIBRATION_TOOLS: CalibrationTool[] = [
     ],
   },
   { command: "lift.home", jellyOnly: true },
+  { command: "tune.gravity-refit" },
 ]
 
 export interface CalibrationEntry {

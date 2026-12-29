@@ -208,11 +208,15 @@ export function useCalibration({
   const launch = async (entry: CalibrationEntry, args: Record<string, FormValue>) => {
     setBusy(true)
     setOpenCommand(null)
-    const resumeTeleop = teleopOnRobot
+    // One that listens to Teleop needs it running, so nothing stops for it.
+    const beside = entry.spec.besideTeleop === true
+    const resumeTeleop = teleopOnRobot && !beside
     let stopped = false
     try {
-      await stopTeleop()
-      stopped = true
+      if (!beside) {
+        await stopTeleop()
+        stopped = true
+      }
       const launchArgs = { ...args, ...channelArgs(entry.spec, robot, args) }
       for (let attempt = 1; ; attempt += 1) {
         try {
@@ -270,14 +274,18 @@ export function useCalibration({
           busOptions={opened.tool.pickArm ? armOptions(robot) : undefined}
           pickerJoints={opened.tool.pickerJoints}
           note={
-            teleopOnRobot
-              ? "Teleop stops and the arms go to rest before this starts. Teleop starts again when it ends."
-              : undefined
+            opened.spec.besideTeleop
+              ? teleopOnRobot
+                ? "Teleop keeps running."
+                : "Start Teleop first."
+              : teleopOnRobot
+                ? "Teleop stops and the arms go to rest before this starts. Teleop starts again when it ends."
+                : undefined
           }
           running={active?.command === opened.spec.id}
           blocked={active != null && active.command !== opened.spec.id}
           busy={busy}
-          disabled={disabled || !online}
+          disabled={disabled || !online || (opened.spec.besideTeleop === true && !teleopOnRobot)}
           onLaunch={(args) => void launch(opened, args)}
           onStop={() => void stop()}
           onClose={() => setOpenCommand(null)}

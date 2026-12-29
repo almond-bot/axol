@@ -282,10 +282,19 @@ class Scene:
         gripper: str | None = None,
         software_version: str = "",
         head: bool = False,
+        robot_serial: str | None = None,
     ) -> Scene:
+        """``robot_serial`` puts the upper body where ``axol
+        calibration.lidar`` measured it on this robot, as in Teleop's model."""
+        from ...kinematics.calibrated import patch_urdf
+        from ...lidar.alignment import body_origins, body_shift
+
         urdf_path = Path(urdf_path)
         raw = urdf_path.read_bytes()
         tree = UrdfTree(raw.decode())
+        origins = body_origins(tree, body_shift(robot_serial))
+        if origins:
+            tree = UrdfTree(patch_urdf(tree.xml, origins))
         scene = cls(
             tree=tree,
             urdf_name=urdf_path.name,

@@ -102,7 +102,15 @@ class CommandDef:
         alias_of: str | None = None,
         hidden: bool = False,
         form_fields: Mapping[str, Mapping[str, Any]] | None = None,
+        beside_teleop: bool = False,
+        needs_lidar: bool = False,
     ) -> None:
+        # Runs while Teleop runs, and needs it: the command only reads what
+        # Teleop's server sends (the 3D scene, the lidar map), so nothing is
+        # stopped for it and it takes no hardware.
+        self.beside_teleop = beside_teleop
+        # Offered only where a lidar is set up (``axol lidar.setup``).
+        self.needs_lidar = needs_lidar
         self.id = id
         self.cli = cli
         self.label = label
@@ -843,6 +851,74 @@ COMMANDS: dict[str, CommandDef] = {
             },
         },
     ),
+    "tune.gravity-refit": CommandDef(
+        "tune.gravity-refit",
+        "tune.gravity-refit",
+        "Refit gravity",
+        "Improve how well the arms hold a pose, from the moves you made since the "
+        "last calibration. Nothing moves. Needs at least 20 moves per arm.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.tune.gravity_refit"),
+        requires_hardware=False,
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="calibration",
+        form_fields={
+            "arms": {"label": "Arms"},
+            "save": {
+                "label": "Save the result",
+                "help": "Saves the new fit if it is better than the current one. "
+                "Off, the run only reports.",
+            },
+        },
+    ),
+    "calibration.lidar": CommandDef(
+        "calibration.lidar",
+        "calibration.lidar",
+        "Calibrate lidar",
+        "Measure which way the lidar faces and where the upper body sits on Jelly, "
+        "so the lidar and the cameras show things in the same place. Start Teleop "
+        "first, then drive Jelly when the run asks. The arms don't move. Takes "
+        "about 5 minutes.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.lidar.align"),
+        requires_hardware=False,
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="calibration",
+        beside_teleop=True,
+        needs_lidar=True,
+        form_fields={
+            "dry_run": {
+                "label": "Report only",
+                "help": "Measures and shows the result, but saves nothing.",
+            },
+            "reset": {
+                "label": "Reset the upper body",
+                "help": "Puts the upper body back where the robot model has it, "
+                "without a drive.",
+            },
+        },
+    ),
+    "diag.sensor-align": CommandDef(
+        "diag.sensor-align",
+        "diag.sensor-align",
+        "Sensor alignment check",
+        "Measure how far apart the lidar, the head camera and the wrist cameras put "
+        "the same surfaces. Start Teleop first, with each camera looking at shelves "
+        "or boxes. Nothing moves.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..diagnostics.sensor_align"),
+        requires_hardware=False,
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="test",
+        beside_teleop=True,
+        form_fields={},
+    ),
     "calibration.pull": CommandDef(
         "calibration.pull",
         "calibration.pull",
@@ -1004,6 +1080,11 @@ COMMANDS: dict[str, CommandDef] = {
                 "help": "Adds a step with the board taped flat on a wall or shelf "
                 "front, for arms that work reaching forward.",
             },
+            "gripper": {
+                "label": "Gripper step",
+                "help": "Adds a step with the board in each gripper, to line up "
+                "both arms with the head camera.",
+            },
             # Form-only: shows the limits below. The command never sees it.
             "pass_limits": {
                 "formOnly": True,
@@ -1048,6 +1129,12 @@ COMMANDS: dict[str, CommandDef] = {
                 "label": "Arm mount turn (degrees)",
                 "help": "How far each arm may sit turned on the shoulder bar. More "
                 "than this means a loose or bent arm mount.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.head_level_deg": {
+                "label": "Head camera level (degrees)",
+                "help": "How far the head camera may tilt from level by its own "
+                "motion sensor.",
                 "showWhen": _CUSTOM_LIMITS,
             },
             "checks.median_px": {
@@ -1402,10 +1489,18 @@ def check_strict_fields(command_id: str, args: Mapping[str, Any]) -> None:
             )
 
 
+def _lidar_set_up() -> bool:
+    from .lidar_link import lidar_configured
+
+    return lidar_configured()
+
+
 def command_specs() -> list[dict[str, Any]]:
     """Serializable specs (including the full form schema) for every command."""
     specs: list[dict[str, Any]] = []
     for cmd in COMMANDS.values():
+        if cmd.needs_lidar and not _lidar_set_up():
+            continue
         spec: dict[str, Any] = {
             "id": cmd.id,
             "cli": cmd.cli,
@@ -1436,6 +1531,7 @@ def command_specs() -> list[dict[str, Any]]:
             "section": cmd.section,
             "aliasOf": cmd.alias_of,
             "hidden": cmd.hidden,
+            "besideTeleop": cmd.beside_teleop,
         }
         try:
             schema = get_schema(cmd.id)
