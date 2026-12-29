@@ -19,6 +19,15 @@ describe("discoveryNotice", () => {
     expect(notice?.text).not.toMatch(/CAN|identif|retry/i)
   })
 
+  it("names the leftover adapter nothing answers on", () => {
+    const partial = (silentAdapters?: string[]) =>
+      discoveryNotice({ ...(discovery("partial") as object), silentAdapters } as never)?.text
+    expect(partial(["AB12"])).toContain("the serial number ending in AB12")
+    expect(partial(["AB12"])).toContain("unplug it")
+    expect(partial(["AB12", "CD34"])).toContain("ending in AB12 and CD34")
+    expect(partial()).toBe("Some hardware is plugged in but not answering. Turn on its power.")
+  })
+
   it("says nothing once the hardware is known or while it is being checked", () => {
     for (const status of ["ready", "configured", "needed", "running"]) {
       expect(discoveryNotice(discovery(status))).toBeNull()
@@ -70,6 +79,10 @@ describe("deviceErrorText", () => {
     [
       "PermissionError: [Errno 1] Operation not permitted",
       "The Host Computer can't open the USB device. Restart the Host Computer.",
+    ],
+    [
+      "A CAN cable was moved to a different adapter.",
+      "A CAN cable was moved to a different adapter.",
     ],
     ["OSError: something odd", "Couldn't connect to Axol."],
     [null, "Couldn't connect to Axol."],

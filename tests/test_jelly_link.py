@@ -186,6 +186,23 @@ class JellyLinkStateMachineTest(unittest.TestCase):
         self.assertEqual(status["lift"]["state"], STATE_CONNECTED)
         self.assertEqual(self.mocked.closed, ["wheels"])
 
+    def test_answers_asks_without_touching_the_links(self) -> None:
+        async def heard(_device) -> bool:  # noqa: ANN001
+            return True
+
+        async def failed(_device) -> bool:  # noqa: ANN001
+            raise OSError("interface gone")
+
+        self.link.connect("wheels")
+        with (
+            patch.object(jelly_link._WheelsDevice, "probe", failed),
+            patch.object(jelly_link._LiftDevice, "probe", heard),
+        ):
+            self.assertFalse(self.link.answers("wheels"))
+            self.assertTrue(self.link.answers("lift"))
+        self.assertEqual(self.mocked.opened, ["wheels"])
+        self.assertEqual(self.link.status()["wheels"]["state"], STATE_CONNECTED)
+
     def test_unknown_device_is_rejected(self) -> None:
         with self.assertRaises(KeyError):
             self.link.connect("legs")
@@ -353,6 +370,7 @@ class LiftDeviceSnapshotTest(unittest.TestCase):
         self.assertFalse(board["moving"])
         self.assertFalse(board["homing"])
         self.assertFalse(board["stallFault"])
+        self.assertFalse(board["legsUneven"])
         self.assertFalse(board["atLower"])
         self.assertTrue(board["atUpper"])
         self.assertTrue(board["driversEnabled"])

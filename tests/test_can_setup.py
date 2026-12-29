@@ -246,7 +246,7 @@ class CanSetupAssignmentTest(unittest.TestCase):
             [("wait", "AXOL"), ("wait", "MANTIS"), ("detect", "MANTIS")],
         )
         resolve.assert_called_once_with()
-        apply_setup.assert_called_once_with("AXOL", None, None)
+        apply_setup.assert_called_once_with("AXOL", None, None, arms=None)
         configure_mantis.assert_called_once_with("MANTIS")
 
     def test_axol_pin_is_not_preserved_when_serial_now_enumerates_single(self) -> None:

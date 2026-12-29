@@ -332,7 +332,7 @@ class EnsureSetupTest(unittest.TestCase):
                 hub_serial=None, wheels_serial=None, chest_serial=None
             )
         resolve_hub.assert_not_called()
-        apply_setup.assert_called_once_with(None, "W", None)
+        apply_setup.assert_called_once_with(None, "W", None, arms=setup.ArmAdapters())
 
 
 class RunWhileBridgedTest(unittest.TestCase):

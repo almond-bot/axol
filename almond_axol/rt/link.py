@@ -66,7 +66,9 @@ _ARM_TIMEOUT_S = 15.0
 #: rating at bring-up.
 #: 22 adds the applied trailer to ``F`` telemetry: the newest target each bus
 #: has started using and when its first CAN frame went out.
-CONFIG_PROTO = 22
+#: 23 changes no layout: it requires a core that doesn't refuse a MyActuator
+#: over its current sample resistor, which ``diag.arm-cycle`` now measures.
+CONFIG_PROTO = 23
 
 
 def config_header() -> list[str]:

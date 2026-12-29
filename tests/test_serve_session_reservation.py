@@ -40,6 +40,7 @@ def _hub_state(
         configured_profiles=frozenset(profiles),
         candidate_identities=candidates,
         validation_identity=validation,
+        separate_arms=False,
     )
 
 
@@ -241,6 +242,10 @@ class _Jelly:
         self.disconnects: list[str] = []
         self.release_error: Exception | None = None
         self.connect_error: str | None = None
+        self.answering: set[str] = set()
+
+    def answers(self, device: str) -> bool:
+        return device in self.answering
 
     def status(self) -> dict[str, Any]:
         out: dict[str, Any] = {}

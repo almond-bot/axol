@@ -79,6 +79,7 @@ async def _run(args: argparse.Namespace) -> None:
                 lift,
                 operation="homing",
                 require_homed=False,
+                allow_uneven=args.independent,
             )
             if st.homed:
                 print(
@@ -114,6 +115,7 @@ async def _run(args: argparse.Namespace) -> None:
                     lift,
                     operation="homing",
                     require_homed=False,
+                    allow_uneven=args.independent,
                 )
                 if interrupted.is_set():
                     raise Interrupted

@@ -133,6 +133,12 @@ async def _run(args: argparse.Namespace) -> None:
                     f"{_MOVE_TIMEOUT_S:.0f}s — stopped it. Last status: "
                     f"{fmt_status(lift.status) if lift.status else 'none'}"
                 ) from None
+        if st.legs_uneven:
+            raise SystemExit(
+                "ERROR: the lift's legs moved apart and the move was aborted. "
+                "Do not move the lift: inspect both columns and contact "
+                "support@almond.bot."
+            )
         if st.stall_fault:
             raise SystemExit(
                 "ERROR: a leg stalled mid-move and the move was aborted — "
