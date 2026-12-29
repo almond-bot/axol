@@ -218,8 +218,10 @@ class CommandTest(_Home):
         super().setUp()
         LidarConfig(lidar_ip="1.2.3.4", host_ip="1.2.3.5", mount=MOUNT).save()
         self.answers = {
-            "/api/scene/status": {"state": "live"},
-            "/api/op/status": {"session": {"args": {}}},
+            "/api/op/status": {
+                "running": True,
+                "session": {"command": "teleop", "args": {}},
+            },
             "/api/calibration/status": {"body_on_jelly_m": [0.0, 0.0]},
         }
         self.track, self.pairs = made(-88.7, (0.029, 0.0))
@@ -255,11 +257,11 @@ class CommandTest(_Home):
         self.track, self.pairs = made(-80.0, (0.0, 0.0))
         with self.assertRaisesRegex(SystemExit, "Nothing was saved"):
             self.run_it()
-        self.answers["/api/op/status"] = {"session": {"args": {"sim": True}}}
+        self.answers["/api/op/status"]["session"]["args"]["sim"] = True
         with self.assertRaisesRegex(SystemExit, "sim"):
             self.run_it()
-        self.answers["/api/scene/status"] = {}
-        with self.assertRaisesRegex(SystemExit, "Start Teleop"):
+        self.answers["/api/op/status"] = {"running": False}
+        with self.assertRaisesRegex(SystemExit, "Teleop isn't running"):
             self.run_it()
         self.assertEqual(LidarConfig.load().mount.yaw, -90.0)
         self.assertFalse(al.path().exists())
@@ -288,11 +290,36 @@ class HeadTest(unittest.TestCase):
         with self.assertRaisesRegex(al.AlignmentError, "head camera moved"):
             align.head_on_base(*self.frames(moved=0.05))
 
+    def test_waits_until_the_scene_settled(self) -> None:
+        from concurrent.futures import Future
+
+        def filled(drift: float) -> align.Drive:
+            drive = align.Drive()
+            for s in np.arange(0.0, 10.0, 0.25):
+                drive.times.append(float(s))
+                drive.poses.append(np.eye(4))
+                head = pose(0.1, 0, 0)
+                head[2, 3] = 1.4 + drift * s
+                empty = al.Features(
+                    s, *(np.empty((0, n)) for n in (2, 3, 128)), np.eye(3)
+                )
+                future: Future = Future()
+                future.set_result((empty, head))
+                drive.frames.append(future)
+            return drive
+
+        self.assertFalse(filled(0.002).settled())
+        self.assertTrue(filled(0.0).settled())
+
     def test_a_map_that_starts_over_is_refused(self) -> None:
         drive = align.Drive()
         m = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]
-        message = {"type": "pose", "t": 1.0, "m": m, "epoch": 1}
+        message = {"type": "pose", "t": 1.0, "m": m, "epoch": 0, "state": "mapping"}
         drive.lidar_message(json.dumps(message))
+        # Before the drive, a new map only starts the wait again.
+        drive.lidar_message(json.dumps({**message, "t": 1.5, "epoch": 1}))
+        self.assertEqual(drive.times, [1.5])
+        drive.driving = True
         with self.assertRaises(al.AlignmentError):
             drive.lidar_message(json.dumps({**message, "t": 2.0, "epoch": 2}))
 

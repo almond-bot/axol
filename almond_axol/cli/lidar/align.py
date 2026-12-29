@@ -46,6 +46,8 @@ NO_DATA_S = 20.0
 # What moved on the robot when the head camera ends elsewhere on it.
 _BODY_MOVED_M = 0.015
 _BODY_MOVED_DEG = 1.0
+_SETTLED_M = 0.002
+SETTLE_MAX_S = 90.0
 
 HOW_TO_DRIVE = (
     "Drive Jelly now, slowly, with the arms left alone and the lift where it is:\n"
@@ -87,6 +89,7 @@ class Drive:
 
     def __init__(self) -> None:
         self.epoch: Any = None  # the lidar map's; it changes when the map restarts
+        self.driving = False
         self.times: list[float] = []
         self.poses: list[np.ndarray] = []
         self.mount: LidarMount | None = None
@@ -108,12 +111,17 @@ class Drive:
             )
         if data.get("type") != "pose" or not data.get("m") or data.get("t") is None:
             return
-        if self.epoch is not None and data.get("epoch") != self.epoch:
-            raise al.AlignmentError(
-                "The lidar's map started over during the drive. Leave the map alone, "
-                "then try again."
-            )
-        self.epoch = data.get("epoch")
+        if data.get("state") == "initializing":
+            return
+        if data.get("epoch") != self.epoch:
+            if self.driving:
+                raise al.AlignmentError(
+                    "The lidar's map started over during the drive. Leave the map "
+                    "alone, then try again."
+                )
+            # A new map, or the robot found itself on a saved one: other places.
+            self.epoch = data.get("epoch")
+            self.start_over()
         if self.times and float(data["t"]) <= self.times[-1]:
             return
         pose = np.eye(4)
@@ -132,6 +140,30 @@ class Drive:
             return
         self._last_frame = now
         self.frames.append(pool.submit(_read_frame, message))
+
+    def start_over(self) -> None:
+        self.times.clear()
+        self.poses.clear()
+        self.frames.clear()
+
+    def settled(self) -> bool:
+        """Whether the head camera's place on the robot stopped changing. The
+        scene moves it to a new map, and onto the floor, over some seconds."""
+        done = [f.result() for f in self.frames if f.done()]
+        if not done or len(self.times) < 2:
+            return False
+        track = al.Track(self.times, self.poses)
+        last = done[-1][0].t
+        done = [d for d in done if d[0].t > last - 2 * STILL_S]
+        if done[0][0].t > last - 1.8 * STILL_S:
+            return False
+        at = track.at(np.array([f.t for f, _pose in done]))
+        head = (np.linalg.inv(at) @ np.array([p for _f, p in done]))[:, :3, 3]
+        early = np.array([f.t < last - STILL_S for f, _pose in done])
+        if early.all() or not early.any():
+            return False
+        moved = np.median(head[early], axis=0) - np.median(head[~early], axis=0)
+        return bool(np.linalg.norm(moved) < _SETTLED_M)
 
     # -- how far the drive is
 
@@ -207,6 +239,7 @@ async def _capture(
             scene = await asyncio.to_thread(_status, host, port, "/api/scene/status")
             if scene.get("frame") == "map":
                 break
+            _check_data(drive)
             if time.monotonic() - waited > 2 * NO_DATA_S:
                 raise al.AlignmentError(
                     "The 3D view doesn't follow the lidar's map. Turn on Map in the "
@@ -214,15 +247,21 @@ async def _capture(
                 )
             await asyncio.sleep(0.5)
         await asyncio.sleep(1.0)
-        drive.frames.clear()
-        began = drive.times[-1]
-        while not (
-            drive.frames
-            and drive.times[-1] - began >= STILL_S
-            and drive.still_for(STILL_S)
-        ):
+        drive.start_over()
+        waited = time.monotonic()
+        while not (drive.still_for(STILL_S) and drive.settled()):
             _check_data(drive)
+            if time.monotonic() - waited > SETTLE_MAX_S:
+                raise al.AlignmentError(
+                    "The robot didn't stand still. Leave Jelly, the lift and the head "
+                    "alone until the run asks you to drive, then try again."
+                )
             await asyncio.sleep(0.2)
+        drive.driving = True
+        # Images from before it settled are of no use.
+        drive.frames = [f for f in drive.frames if f.done()]
+        last = drive.frames[-1].result()[0].t
+        drive.frames = [f for f in drive.frames if f.result()[0].t > last - STILL_S]
         print(HOW_TO_DRIVE, flush=True)
         began, told = time.monotonic(), 0.0
         while True:
@@ -245,7 +284,7 @@ async def _capture(
                     flush=True,
                 )
 
-    print("Keep the robot still for a few seconds.", flush=True)
+    print("Keep the robot still. This takes about half a minute.", flush=True)
     tasks = [asyncio.create_task(c()) for c in (lidar, camera, watch)]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -387,13 +426,10 @@ def run(
             "The arm hub isn't connected, so the result can't be saved for this "
             "robot. Check its USB cable, then try again."
         )
-    scene = _status(args.host, args.port, "/api/scene/status")
-    if scene.get("state") in (None, "off", "error"):
-        raise SystemExit(
-            "The 3D scene isn't running. Start Teleop, wait until the 3D view shows "
-            "the cameras, then try again."
-        )
-    session = _status(args.host, args.port, "/api/op/status").get("session") or {}
+    op = _status(args.host, args.port, "/api/op/status")
+    session = op.get("session") or {}
+    if not op.get("running") or session.get("command") != "teleop":
+        raise SystemExit("Teleop isn't running. Start it, then try again.")
     if (session.get("args") or {}).get("sim"):
         raise SystemExit(
             "Teleop is running in sim. Start it on the robot, then try again."
