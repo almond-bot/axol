@@ -434,6 +434,19 @@ def board_places(recording: Recording) -> dict[str, int]:
     return {kind: len(seen[kind]) for kind in PLACED if kind in seen}
 
 
+def _level_limits(limits: ProcedureLimits, held: bool) -> ProcedureLimits:
+    """``limits`` for the head camera's level check.
+
+    With the gripper step (``held``) the head camera isn't leveled on its IMU:
+    its place comes from the model. The IMU can sit a degree off in the camera,
+    so it only has to show that the mount isn't bent. A limit someone set for
+    the run stays.
+    """
+    if not held or limits.head_level_deg != ProcedureLimits.head_level_deg:
+        return limits
+    return dataclasses.replace(limits, head_level_deg=HELD_HEAD_LEVEL_DEG)
+
+
 def _gripper_step(recording: Recording) -> bool:
     """Whether the recording has the gripper step."""
     return any(p.kind in HELD for p in recording.phases)
@@ -597,15 +610,8 @@ def run(
     )
     outcome.checks.extend(arm_checks)
     progress("Checking the head camera's level and each arm's reach on Recording B")
-    # With the gripper step the head camera isn't leveled on its IMU: its place
-    # comes from the model. The IMU can sit a degree off in the camera, so it
-    # only has to show that the mount isn't bent.
-    level_limit = limits.head_level_deg
-    # A limit someone set for the run stays.
-    if held_a and level_limit == Limits.head_level_deg:
-        level_limit = HELD_HEAD_LEVEL_DEG
     level_checks, level = level_and_reach(
-        dataclasses.replace(limits, head_level_deg=level_limit),
+        _level_limits(limits, bool(held_a)),
         rig,
         rec_b,
         Rig(tree, cad, stereo),

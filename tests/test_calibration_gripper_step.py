@@ -309,6 +309,22 @@ class HeldPosesTest(unittest.TestCase):
         # One arm alone isn't used: the head camera would be held for both.
         self.assertEqual(held.held_views(recording), [])
 
+    def test_the_head_level_limit_is_wider_with_the_step(self) -> None:
+        from almond_axol.camera_calibration.checks import ProcedureLimits
+        from almond_axol.camera_calibration.procedure import (
+            HELD_HEAD_LEVEL_DEG,
+            _level_limits,
+        )
+
+        standard = ProcedureLimits()
+        self.assertEqual(
+            _level_limits(standard, True).head_level_deg, HELD_HEAD_LEVEL_DEG
+        )
+        self.assertIs(_level_limits(standard, False), standard)
+        for own in (0.3, None):
+            limits = ProcedureLimits(head_level_deg=own)
+            self.assertEqual(_level_limits(limits, True).head_level_deg, own)
+
     def test_only_the_head_cameras_views_are_read(self) -> None:
         import av
 
