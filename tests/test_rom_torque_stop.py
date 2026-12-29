@@ -67,6 +67,7 @@ class TorqueStopTest(unittest.IsolatedAsyncioTestCase):
         corrected: bool = True,
         stop_at_release: bool = False,
         pushes: list[PushReading] | None = None,
+        ignore_push: bool = False,
     ) -> tuple[list[str], BaseException | None]:
         events: list[str] = []
 
@@ -105,12 +106,15 @@ class TorqueStopTest(unittest.IsolatedAsyncioTestCase):
             patch.object(rom, "correct_motors", correct),
             patch.object(TorqueSampler, "readings", lambda _self: readings),
             patch.object(PushSampler, "readings", lambda _self: pushes or []),
-            patch("builtins.print"),
+            patch("builtins.print") as printed,
         ):
             try:
-                await rom.run_axol(capture=False, duration_min=0.005)
+                await rom.run_axol(
+                    capture=False, duration_min=0.005, ignore_push_check=ignore_push
+                )
             except (SystemExit, asyncio.CancelledError) as exc:
                 raised = exc
+        self.printed = [str(c.args[0]) for c in printed.call_args_list if c.args]
         return events, raised
 
     async def test_items_out_then_motors_off_then_the_setting(self) -> None:
@@ -131,6 +135,22 @@ class TorqueStopTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(raised, SystemExit)
         self.assertIn("Right shoulder_1 pushes unevenly", str(raised))
         self.assertIn("axol tune.motor --r --joint shoulder_1", str(raised))
+
+    async def test_an_ignored_uneven_push_finishes_and_is_repeated_at_the_end(
+        self,
+    ) -> None:
+        events, raised = await self._run(
+            GOOD, pushes=[PushReading("right", Joint.SHOULDER_1, 0.3)], ignore_push=True
+        )
+        self.assertEqual(events, ["left enabled"])
+        self.assertIsNone(raised)
+        self.assertIn("The push check was ignored", self.printed[-1])
+        self.assertIn("axol tune.motor --r --joint shoulder_1", self.printed[-1])
+
+    async def test_ignoring_the_push_check_keeps_the_torque_check(self) -> None:
+        _, raised = await self._run(BAD, ignore_push=True)
+        self.assertIsInstance(raised, SystemExit)
+        self.assertIn("left shoulder_1", str(raised))
 
     async def test_an_uncorrected_motor_does_not_ask_for_a_confirming_run(self) -> None:
         _, raised = await self._run(BAD, corrected=False)

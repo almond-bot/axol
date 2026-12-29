@@ -828,8 +828,8 @@ COMMANDS: dict[str, CommandDef] = {
         "calibration.push",
         "Upload local calibration",
         "Upload this robot's local calibration file to the cloud under the hub's "
-        "serial number. Joints in the file replace their stored values, and other "
-        "joints are kept. Needs the upload key.",
+        "serial number. Values in the file replace the stored ones, and every other "
+        "stored value is kept. Needs the upload key.",
         "Calibrate",
         "argparse",
         _argparse_loader("..cli.calibration"),

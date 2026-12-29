@@ -89,8 +89,8 @@ stops, has the operator release the items, disables the motors, corrects that
 motor's current sample resistor setting and exits with an error that asks for
 another run. It also checks that no shoulder motor pushes unevenly
 (:mod:`almond_axol.diagnostics.rom.push_check`), and stops the same way with an
-error that names the correction to run. A bench run (gravity off) and Mantis
-skip both checks.
+error that names the correction to run (``--ignore-push-check`` only reports
+it). A bench run (gravity off) and Mantis skip both checks.
 
 Run via the CLI or directly:
     axol diag.arm-cycle
@@ -1038,6 +1038,7 @@ async def run_axol(
     payload_kg: float = DEFAULT_PAYLOAD_KG,
     duration_min: float = DEFAULT_DURATION_MIN,
     camera_check: bool = False,
+    ignore_push_check: bool = False,
 ) -> None:
     """Run the ROM soak; with ``camera_check``, stream the cameras throughout.
 
@@ -1067,6 +1068,7 @@ async def run_axol(
             payload_kg=payload_kg,
             duration_min=duration_min,
             cameras=cameras,
+            ignore_push_check=ignore_push_check,
         )
     finally:
         if cameras is not None:
@@ -1091,6 +1093,7 @@ async def _run_axol(
     payload_kg: float,
     duration_min: float,
     cameras: "CameraStreamCheck | None",
+    ignore_push_check: bool,
 ) -> None:
     run_left = not no_left
     run_right = not no_right
@@ -1231,6 +1234,7 @@ async def _run_axol(
     keep_enabled = False
     grip_lost: GripLost | None = None
     motor_failed: TorqueCheckFailed | UnevenPush | None = None
+    push_ignored: UnevenPush | None = None
     released = False
 
     try:
@@ -1322,7 +1326,12 @@ async def _run_axol(
             if any(not r.ok for r in readings):
                 raise TorqueCheckFailed(readings)
             if any(not r.ok for r in push_readings):
-                raise UnevenPush(push_readings)
+                uneven = UnevenPush(push_readings)
+                if not ignore_push_check:
+                    raise uneven
+                nonlocal push_ignored
+                push_ignored = uneven
+                print(f"{uneven} The push check is ignored, so the test continues.")
 
         async def read_state() -> tuple[
             tuple[np.ndarray | None, np.ndarray | None],
@@ -1503,6 +1512,9 @@ async def _run_axol(
             await robot.disable()
             print("Motors disabled.")
 
+    if push_ignored is not None:
+        print(f"\nThe push check was ignored: {push_ignored} {push_ignored.advice()}")
+
     if isinstance(motor_failed, UnevenPush):
         raise SystemExit(f"Test failed: {motor_failed} {motor_failed.advice()}")
 
@@ -1608,6 +1620,12 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         "restarts the camera service, streams every connected camera while "
         "the arms move, and fails as soon as a camera stops.",
     )
+    parser.add_argument(
+        "--ignore-push-check",
+        action="store_true",
+        help="Keep the test running when a shoulder motor pushes unevenly. The "
+        "result is still printed, and the arm may vibrate.",
+    )
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -1651,6 +1669,7 @@ def run_cli(args: argparse.Namespace) -> None:
             payload_kg=check_payload_kg(args.payload_kg),
             duration_min=args.duration,
             camera_check=not args.no_camera_check,
+            ignore_push_check=args.ignore_push_check,
         )
     )
 

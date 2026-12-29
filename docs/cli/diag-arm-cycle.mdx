@@ -36,6 +36,7 @@ axol diag.arm-cycle --target mantis                     # both Mantis grippers
 | `--web-prompts` | Show each hands-on gripper step as a **Continue** button in the dashboard instead of a terminal prompt. The dashboard sets this for you. |
 | `--no-capture` | Don't save the telemetry CSV |
 | `--no-camera-check` | Don't stream the cameras during the test. See below. |
+| `--ignore-push-check` | Keep going when a shoulder motor pushes unevenly. See [Push check](#push-check). |
 
 ## Camera check
 
@@ -87,6 +88,8 @@ When a motor fails, the test returns the arms home, asks you to take the item ou
 2. Run the arm cycle again. The motor's line now ends with `(corrected)`.
 
 If a corrected motor still fails, contact Almond. Running `tune.motor` again is unlikely to help: the correction is measured with one arm moving, and some vibration can remain when both arms move.
+
+To run the whole test anyway, select **Ignore push check** in the control panel, or add `--ignore-push-check`. The test still prints the result, and repeats it at the end if a motor failed. The arm may vibrate during the run. Every other check stays on.
 
 A partial arm on the bench and Mantis skip the torque check and the push check.
 
