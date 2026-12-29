@@ -544,32 +544,32 @@ describe("TeleopPage", () => {
   })
 
   it("switches to another robot computer from the status menu", async () => {
-    localStorage.setItem("axolServerHost", "100.95.154.52")
+    localStorage.setItem("axolServerHost", "100.64.0.5")
     api.served = false
     await render()
-    expect(api.polled.at(-1)).toBe("https://100.95.154.52:8001")
+    expect(api.polled.at(-1)).toBe("https://100.64.0.5:8001")
     await click("Starting")
     expect(container.querySelector('[data-testid="run-host"]')?.textContent).toBe(
-      "Robot computer: 100.95.154.52"
+      "Robot computer: 100.64.0.5"
     )
 
     // Cancel changes nothing.
     await click("Change robot computer")
     expect(connectDialog()).not.toBeNull()
-    expect(addressInput().value).toBe("100.95.154.52")
+    expect(addressInput().value).toBe("100.64.0.5")
     // Online, the dialog reports nothing as unreachable.
     expect(document.body.textContent).not.toContain("Can't reach")
     await typeAddress("192.168.2.4:8001")
     await act(async () => dialogButton("Cancel")!.click())
     await settle(1100)
     expect(connectDialog()).toBeNull()
-    expect(localStorage.getItem("axolServerHost")).toBe("100.95.154.52")
-    expect(api.polled.at(-1)).toBe("https://100.95.154.52:8001")
+    expect(localStorage.getItem("axolServerHost")).toBe("100.64.0.5")
+    expect(api.polled.at(-1)).toBe("https://100.64.0.5:8001")
 
     // An empty address can't be connected to.
     await click("Starting")
     await click("Change robot computer")
-    expect(addressInput().value).toBe("100.95.154.52")
+    expect(addressInput().value).toBe("100.64.0.5")
     await typeAddress("  ")
     expect(dialogButton("Connect")!.disabled).toBe(true)
 
@@ -587,7 +587,7 @@ describe("TeleopPage", () => {
   })
 
   it("offers the certificate for a robot computer that doesn't answer", async () => {
-    localStorage.setItem("axolServerHost", "100.95.154.52")
+    localStorage.setItem("axolServerHost", "100.64.0.5")
     api.served = false
     await render()
     await click("Starting")

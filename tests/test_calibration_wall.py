@@ -574,6 +574,11 @@ class WallSessionTest(unittest.TestCase):
 
     def _session(self, found: list[np.ndarray], reach: dict[str, list[int]]):
         session = object.__new__(robot_mod.RobotSession)
+        session.plan = robot_mod.RobotPlan()
+        session.wrist_seen = {}
+        session.first_place = None
+        session.places = []
+        session.web_prompts = False
         session.asked = []
         session.said = []
         session.planned = []
@@ -717,6 +722,7 @@ class WallSessionTest(unittest.TestCase):
         for wall, want in ((True, [12, 10]), (False, [0, 0])):
             session = object.__new__(robot_mod.RobotSession)
             session.plan = robot_mod.RobotPlan(wall=wall)
+            session.saved = set()
             calls: list = []
 
             async def nothing(*_a, **_kw) -> None:

@@ -37,7 +37,7 @@ REAL_PARAMS = {
     0x0007: bytes.fromhex("c0a8010551dc0000"),
     0x001A: bytes.fromhex("01"),
     0x001C: bytes.fromhex("01"),
-    0x8000: b"ARMCP8T0035699\0\0",
+    0x8000: b"ARMCP8T0000000\0\0",
     0x8001: b"DevType:Mid-360 FmType:App FmVer:35010108 BuildTime:2025/06/09".ljust(
         64, b"\0"
     ),
@@ -96,7 +96,7 @@ class ControlFrameTest(unittest.TestCase):
 class StatusTest(unittest.TestCase):
     def test_parses_real_reply(self) -> None:
         st = livox.LidarStatus.from_params(REAL_PARAMS)
-        self.assertEqual(st.serial, "ARMCP8T0035699")
+        self.assertEqual(st.serial, "ARMCP8T0000000")
         self.assertEqual(st.product, "Mid-360")
         self.assertEqual(st.firmware, "35.01.01.08")
         self.assertEqual(
@@ -115,14 +115,14 @@ class StatusTest(unittest.TestCase):
     def test_discovery_ack(self) -> None:
         data = (
             bytes([0, 35])
-            + b"ARMCP8T0035699\0\0"
+            + b"ARMCP8T0000000\0\0"
             + socket.inet_aton("192.168.1.199")
             + struct.pack("<H", 56100)
         )
         dev = livox.parse_discovery_ack(data)
         self.assertEqual(
             (dev.serial, dev.ip, dev.command_port, dev.model),
-            ("ARMCP8T0035699", "192.168.1.199", 56100, "Mid-360"),
+            ("ARMCP8T0000000", "192.168.1.199", 56100, "Mid-360"),
         )
         with self.assertRaises(livox.LivoxError):
             livox.parse_discovery_ack(bytes([1, 35]) + bytes(22))
@@ -301,7 +301,7 @@ class StreamTest(unittest.TestCase):
                     self.assertIsNotNone(frame)
                     self.assertGreater(len(frame), 96)
                     np.testing.assert_allclose(frame.xyz[0], [2, 2, 2], atol=1e-3)
-                    self.assertEqual(stream.status.serial, "ARMCP8T0035699")
+                    self.assertEqual(stream.status.serial, "ARMCP8T0000000")
                     deadline = time.monotonic() + 2
                     while not stream.imu_recent(1) and time.monotonic() < deadline:
                         time.sleep(0.02)

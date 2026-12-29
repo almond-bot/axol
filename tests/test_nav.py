@@ -1759,7 +1759,7 @@ class ApproachBlockerTest(_TempHome):
 
 
 class RealAisleTest(unittest.TestCase):
-    """The Thor's aisle to the printers on Dec 17 (``nav_almond_aisle.npz``):
+    """A narrow aisle Jelly drove through (``nav_almond_aisle.npz``):
     the saved map then, the boxes it remembered and the way the operator
     drove by hand. Every way through was blocked on the map or by
     remembered boxes, though the operator drove through."""
@@ -1822,7 +1822,7 @@ class RealAisleTest(unittest.TestCase):
 
 
 class RealCartGapTest(unittest.TestCase):
-    """The Thor between a cart and boxes on Dec 17 (``nav_almond_cart.npz``):
+    """Jelly between a cart and boxes (``nav_almond_cart.npz``):
     the map then, the obstacles it remembered, where it stopped and the
     lidar points around it. The live gap is 0.76 m for a 0.53 m wide base;
     it gave up on the remembered cell at (-6.5, 7.8)."""

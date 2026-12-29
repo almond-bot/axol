@@ -209,7 +209,7 @@ def _session(saved: set[str] | None = None, **kw: Any) -> Any:
             num_joints=14, left_indices=np.arange(7), right_indices=np.arange(7, 14)
         ),
         kin=SimpleNamespace(),
-        tree=SimpleNamespace(fk=lambda *a: np.eye(4)),
+        tree=SimpleNamespace(fk=lambda *a: np.eye(4), has_link=lambda link: False),
         board=Board(),
         relay=SimpleNamespace(set_raw_enabled=lambda on: None),
         recorder=SimpleNamespace(),
@@ -233,7 +233,7 @@ class SessionTest(unittest.TestCase):
 
         session._find_table = lambda: step("table")
         session._lift_by_hand = lambda: step("lift")
-        session.record = lambda label, *a: step(f"record {label}")
+        session.record = lambda label, *a, **k: step(f"record {label}")
         session.float_arms = lambda *a, **k: step("lower")
         asyncio.run(session.run())
         return steps

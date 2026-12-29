@@ -9,7 +9,7 @@ then fits the rotation that maps the live view's UVs onto the SDK's
 rectification (:func:`almond_axol.scene.live.fit_alignment`)::
 
     curl -sk https://localhost:8001/api/update/status   # "idle": true
-    timeout 60 python live_view_check.py align --serial 51617969 --out /tmp/lv
+    timeout 60 python live_view_check.py align --serial SERIAL --out /tmp/lv
     pgrep -af live_view_check                           # nothing left
 
     PASS: residual rotation <= 0.25 deg (<= 4.4 mm at 1 m) and the fit lowers

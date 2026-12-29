@@ -269,6 +269,11 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         top = pts[np.abs(pts[:, 2] - TABLE_HEIGHT) < 0.03]
         return len(top) > 200
 
+    def taken(item: Any) -> bool:
+        # The scene is already there, so what "collect" says ends no wait.
+        collect(item)
+        return True
+
     with client.websocket_connect("/api/scene/ws?views=1&clouds=1") as ws:
         _read(ws, collect, 40.0)
         assert status["state"] == "live" and status["mapEpoch"] is not None
@@ -291,7 +296,7 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         def head_view() -> captured.ViewMessage | None:
             return next((v for v in views.values() if v.slot == "overhead"), None)
 
-        _read(ws, lambda item: collect(item) or head_view() is not None, 20.0)
+        _read(ws, lambda item: taken(item) and head_view() is not None, 20.0)
         view = head_view()
         assert view is not None
         assert view.epoch == status["epoch"]
@@ -311,7 +316,7 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
 
         # Every depth camera's live point cloud, posed in the same frame: the
         # head camera's lands on the table.
-        _read(ws, lambda item: collect(item) or len(clouds) == 3, 20.0)
+        _read(ws, lambda item: taken(item) and len(clouds) == 3, 20.0)
         assert set(clouds) == {"overhead", "left_arm", "right_arm"}
         frame = clouds["overhead"]
         assert frame.epoch == status["epoch"] and frame.jpeg[:2] == b"\xff\xd8"
