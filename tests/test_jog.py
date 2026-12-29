@@ -34,6 +34,7 @@ from almond_axol.jog.sim import (
     LiftSim,
     body_velocity,
 )
+from almond_axol.robot.head import HeadConfig, SimHead
 from almond_axol.robot.jelly import JellyConfig
 from tests.safety_isolation import setUpModule, tearDownModule  # noqa: F401
 
@@ -1293,6 +1294,54 @@ class JogAutopilotTest(unittest.TestCase):
         self.assertIs(session.controller._autopilot, second)
         session.clear_autopilot(second)
         self.assertIsNone(session.controller._autopilot)
+
+
+class HeadJogTest(unittest.TestCase):
+    """The motorized head in a jog session, on a simulated head."""
+
+    def _session(self, backend: object) -> JogSession:
+        session = JogSession(backend, _FakePlanner, rate=200.0)
+        thread, stop = _start(session)
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(stop.set)
+        self.assertTrue(_wait(lambda: session.state()["head"] is not None))
+        return session
+
+    def _head(self) -> SimHead:
+        return SimHead(HeadConfig(simulate=True))
+
+    def test_the_head_turns_while_held_and_stops_on_release(self) -> None:
+        session = self._session(SimBackend("classic", head=self._head()))
+
+        def turned() -> bool:
+            session.hold(0, 0, 0, 0, head=[1.0, -1.0])
+            head = session.state()["head"]
+            return head["pan"] > 0.1 and head["tilt"] < -0.1
+
+        self.assertTrue(_wait(turned))
+        session.hold(0, 0, 0, 0)
+        time.sleep(0.4)
+        rest = session.state()["head"]
+        time.sleep(0.2)
+        session.hold(0, 0, 0, 0)
+        self.assertAlmostEqual(session.state()["head"]["pan"], rest["pan"], places=3)
+        self.assertGreater(rest["pan"], 0.1)
+
+        session.center_head()
+        self.assertTrue(_wait(lambda: abs(session.state()["head"]["pan"]) < 0.01))
+
+    def test_a_head_is_enough_to_jog(self) -> None:
+        backend = HardwareBackend(None, None, self._head())
+        session = self._session(backend)
+        self.assertFalse(session.state()["hasArms"])
+
+    def test_bad_head_commands_are_refused(self) -> None:
+        session = JogSession(SimBackend("classic"), _FakePlanner)
+        for head in ([1.0], "up", [float("nan"), 0.0]):
+            with self.subTest(head), self.assertRaises(JogError):
+                session.hold(0, 0, 0, 0, head=head)
+        with self.assertRaisesRegex(JogError, "not connected"):
+            session.center_head()
 
 
 class HardwareBackendTest(unittest.TestCase):

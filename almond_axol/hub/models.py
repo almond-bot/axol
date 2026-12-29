@@ -5,8 +5,8 @@ VID/PID alone says nothing; the manufacturer and product strings are ours.
 
 - The Axol hub (rev 1): two channels, one per arm.
 - The Almond CAN Hub rev 2: four channels. Channels 0 and 1 are the arm
-  buses (the same roles as the Axol hub's two). Channel 2 is the head bus,
-  which axol does not use. Channel 3, the port marked "Jelly", is probed
+  buses (the same roles as the Axol hub's two). Channel 2 is the head bus
+  (the pan and tilt motors, named ``can_alm_axol_h``). Channel 3, the port marked "Jelly", is probed
   like a single-channel adapter for the wheel and lift buses. The board also
   bridges every bus over Ethernet (UDP); ``axol-rt hub-bridge`` presents
   those as local virtual CAN interfaces.

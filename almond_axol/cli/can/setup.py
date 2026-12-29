@@ -31,12 +31,22 @@ follows (``almond_axol.robot.lift.resolve_lift_channel``).
 The hub is told apart from the single-channel adapters by channel count: it
 always enumerates both channels under one serial, the others exactly one.
 The two single-channel adapters are physically identical, so they are told
-apart by *probing*: a bus whose jelly_legs board answers a GET_STATUS is the
+apart by *probing*: a bus whose shoulder motor answers is an Axol arm (below),
+one whose jelly_legs board answers a GET_STATUS is the
 chest, one whose Damiao motors answer a register read is the wheels, one
 where both answer is the shared wheel+lift bus; a bus where nothing answers
 (devices unpowered) falls back to asking the operator. A Jetson host's
 built-in system CAN controller (mttcan) has no USB serial and is never
 touched.
+
+Axol's arms may also be wired to two single-channel adapters instead of the
+hub. An arm's bus is recognized by its shoulder motor, but the two arms carry
+identical motor chains, so nothing on the bus says which is left. The operator
+moves one arm by hand and the bus whose joints moved is that arm (see
+:mod:`.arm_motion`). Each adapter is then pinned by its serial to
+can_alm_axol_l / can_alm_axol_r. Kernel names (can0, can1) are never used to
+decide a side. The hub and separate arm adapters are alternatives: an attached
+hub that carries the arms wins.
 
 The arm hub comes in two boards, told apart by their USB product string
 (:mod:`almond_axol.hub.models`); both enumerate as 1d50:606f:
@@ -45,8 +55,11 @@ The arm hub comes in two boards, told apart by their USB product string
   - The Almond CAN Hub rev 2: four channels under one USB serial.
       channels 0/1 -> the arm buses, exactly like the rev 1 hub's two
                       (Axol arms or Mantis grippers, decided by probing)
-      channel 2    -> the head bus. can.setup never renames, brings up,
-                      probes, flaps or resets it: it keeps its kernel name.
+      channel 2    -> the head bus (the pan and tilt motors). It belongs to
+                      the hub rather than to a probed role: whenever the hub
+                      carries the arms or Jelly it is named can_alm_axol_h
+                      and brought up, whether or not a head is fitted. It is
+                      never probed here, and a Mantis setup leaves it alone.
       channel 3    -> the port marked "Jelly". It is treated exactly like a
                       single-channel adapter (probed for the wheels, the
                       lift or both, then named can_alm_axol_b or _c).
@@ -102,6 +115,7 @@ from ...constants import (
     CAN_BRINGUP_SCRIPT,
     CAN_CHEST,
     CAN_DIRECT_LIST,
+    CAN_HEAD,
     CAN_LEFT,
     CAN_MANTIS_LEFT,
     CAN_MANTIS_RIGHT,
@@ -124,6 +138,14 @@ from ...utils.can_channels import require_distinct_axol_channels
 from ...utils.paths import almond_path
 from ...utils.sudo import run_root
 from . import driver, ethernet
+from .arm_motion import (
+    ArmIdentification,
+    ArmMotionDetector,
+    ArmMotionError,
+    ArmSide,
+    other_side,
+    watch_for_motion,
+)
 
 _VID = "1d50"
 _PID = "606f"
@@ -134,6 +156,7 @@ _CAN_L = CAN_LEFT
 _CAN_R = CAN_RIGHT
 _CAN_B = CAN_BASE
 _CAN_C = CAN_CHEST
+_CAN_H = CAN_HEAD
 _BITRATE = 1_000_000
 _TXQUEUELEN = 512
 
@@ -157,7 +180,18 @@ _USB_SERIAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}\Z")
 DualHubIdentity = Literal["axol", "mantis", "silent", "conflict"]
 # What a single-channel adapter's bus turned out to carry: the Damiao wheel
 # motors, the jelly_legs lift controller, or both on one shared bus.
-SingleBusIdentity = Literal["wheels", "chest", "shared"]
+SingleBusIdentity = Literal["wheels", "chest", "shared", "arm"]
+
+
+class ArmAdapters(NamedTuple):
+    """The single-channel adapters carrying the arms, when no hub does."""
+
+    left: str | None = None
+    right: str | None = None
+
+    @property
+    def serials(self) -> tuple[str, ...]:
+        return tuple(serial for serial in self if serial is not None)
 
 
 class SingleBusRoles(NamedTuple):
@@ -266,6 +300,9 @@ class AttachedHubState:
     # that hub's identity then has no reason to touch a pinned Jelly bus.
     # Defaults to True so a snapshot built without it is treated cautiously.
     jelly_bus_unresolved: bool = True
+    # An arm saved on its own adapter is attached, so the operator can show
+    # which arm is which at any time.
+    separate_arms: bool = False
 
     @property
     def candidate_count(self) -> int:
@@ -276,13 +313,16 @@ class AttachedHubState:
 class HeadlessHubSetupResult:
     """Outcome of one noninteractive, positive-identity setup pass."""
 
-    status: Literal["ready", "configured", "partial", "unidentified"]
+    status: Literal["ready", "configured", "partial", "unidentified", "identify_arms"]
     configured_count: int
     message: str | None = None
     # Exact private epoch this result classified. The serve cache compares it
     # with its post-call rescan so hardware arriving in that narrow gap is not
     # accidentally stamped as already validated. Never serialized to clients.
     validation_identity: tuple[tuple[str, ...], ...] = ()
+    # Serials of the leftover single-channel adapters, when nothing answered on
+    # any of them. Clients only get the end of each serial.
+    silent_adapters: tuple[str, ...] = ()
 
 
 def _die(msg: str) -> None:
@@ -500,7 +540,8 @@ class _BusChannel(NamedTuple):
     whole adapter (a hub's arm pair, a single-channel adapter), or
     ``<serial>#3`` for a rev 2 hub's Jelly port. ``channel`` is the channel
     within that key (0/1 of an arm pair, 0 of a single bus). A rev 2 head
-    channel has ``key`` None: axol never touches it. ``resolved`` is False for
+    channel has ``key`` None: no role is ever probed or assigned to it, its
+    name follows from its hub (see :func:`_head_hub_serials`). ``resolved`` is False for
     every channel of a rev 2 hub that does not show exactly channels 0-3.
     """
 
@@ -974,6 +1015,7 @@ def attached_hub_state() -> AttachedHubState:
     single_claim_values = (
         _configured_named_serial(_CAN_B),
         _configured_named_serial(_CAN_C),
+        *_configured_arm_adapters().serials,
     )
     single_claims = {serial for serial in single_claim_values if serial is not None}
     adapters = _scan_adapters()
@@ -1018,6 +1060,26 @@ def attached_hub_state() -> AttachedHubState:
         )
     }
     claimed_serials = set(trusted.values())
+    # Arms on separate adapters stand in for the hub: Axol is trusted once
+    # every saved arm adapter is attached under its own arm's name.
+    arms = _configured_arm_adapters()
+    misnamed_arms: set[str] = set()
+    for serial, name in ((arms.left, _CAN_L), (arms.right, _CAN_R)):
+        if serial is None or serial_counts[serial] != 1:
+            continue
+        names = [name for name, _ in _adapter_channel_records(adapters.get(serial, {}))]
+        owner = live_name_owners.get(name)
+        if (serial in adapters and names != [name]) or owner not in {None, serial}:
+            misnamed_arms.add(serial)
+    if arms.serials and all(
+        serial_counts[serial] == 1
+        and claim_counts[serial] == 1
+        and serial not in misnamed_arms
+        for serial in arms.serials
+    ):
+        profiles = {*trusted, "axol"}
+    else:
+        profiles = set(trusted)
     candidates: list[tuple[str, str]] = []
     # Candidates that are not a live, physically bound dual-channel hub.
     non_hub_candidates = 0
@@ -1066,7 +1128,11 @@ def attached_hub_state() -> AttachedHubState:
             # same-serial USB parent remain visibly unresolved.
             candidates.append(identity)
             non_hub_candidates += 1
-        elif serial not in single_claims or claim_counts[serial] != 1:
+        elif (
+            serial not in single_claims
+            or claim_counts[serial] != 1
+            or serial in misnamed_arms
+        ):
             # An exact raw single channel is a wheel/chest-class adapter whose
             # bus has not been identified yet (or whose serial is pinned to
             # both roles): hosted discovery probes it for the Damiao wheel
@@ -1075,6 +1141,7 @@ def attached_hub_state() -> AttachedHubState:
             candidates.append(identity)
             non_hub_candidates += 1
 
+    saved_singles = single_claims | set(arms.serials)
     claim_signature = tuple(
         sorted(
             (profile, serial or "")
@@ -1082,6 +1149,7 @@ def attached_hub_state() -> AttachedHubState:
                 **claims,
                 "wheels": single_claim_values[0],
                 "chest": single_claim_values[1],
+                **({"arm_l": arms.left, "arm_r": arms.right} if arms.serials else {}),
             }.items()
         )
     )
@@ -1100,18 +1168,22 @@ def attached_hub_state() -> AttachedHubState:
             if serial_counts[serial]
         )
     )
+    # A saved single-channel adapter needs checking too: its serial says
+    # nothing about which cable is plugged into it. Without this, an arm whose
+    # partner is unplugged leaves neither a candidate nor a profile behind.
     validation_identity: tuple[tuple[str, ...], ...] = ()
-    if candidates or trusted:
+    if candidates or profiles or any(serial_counts[key] for key in saved_singles):
         validation_identity = (
             tuple(("usb", identity, serial) for identity, serial in devices)
             + tuple(("claim", *record) for record in claim_signature)
             + tuple(("topology", *record) for record in topology_signature)
         )
     return AttachedHubState(
-        configured_profiles=frozenset(trusted),
+        configured_profiles=frozenset(profiles),
         candidate_identities=tuple(candidates),
         validation_identity=validation_identity,
         jelly_bus_unresolved=bool(non_hub_candidates),
+        separate_arms=any(serial_counts[serial] for serial in arms.serials),
     )
 
 
@@ -1161,14 +1233,69 @@ def _wait_for_dual_channel_serial(
         time.sleep(min(poll_interval, remaining))
 
 
+def _configured_arm_adapters() -> ArmAdapters:
+    """The per-arm adapters a previous identification pinned, if any.
+
+    Read from the generated rules only: a hub's rules also match ``dev_id``
+    and never parse as a separate arm adapter, and a live interface name is
+    not evidence of which arm is behind it.
+    """
+    try:
+        rules = _UDEV_RULES_FILE.read_text()
+    except OSError:
+        return ArmAdapters()
+
+    def pinned(name: str) -> str | None:
+        match = re.search(
+            r'^SUBSYSTEM=="net", ACTION=="add", ATTRS\{serial\}=="([^"\n]+)", '
+            rf'NAME="{re.escape(name)}"$',
+            rules,
+            re.MULTILINE,
+        )
+        if match is None:
+            return None
+        try:
+            return _validated_usb_serial(match.group(1))
+        except ValueError:
+            return None
+
+    return ArmAdapters(pinned(_CAN_L), pinned(_CAN_R))
+
+
+def _resolved_arm_adapters(
+    arms: ArmAdapters | None,
+    hub_serial: str | None,
+    wheels_serial: str | None,
+    chest_serial: str | None,
+) -> ArmAdapters:
+    """The arm adapters to write alongside the other roles.
+
+    ``None`` keeps the saved ones, so a rewrite of some other role can't
+    forget which arm is which. A hub carries both arms and replaces them, and
+    an adapter that was given another role stops being an arm's.
+    """
+    if hub_serial is not None:
+        return ArmAdapters()
+    if arms is not None:
+        return arms
+    taken = {wheels_serial, chest_serial} - {None}
+    return ArmAdapters(
+        *(None if serial in taken else serial for serial in _configured_arm_adapters())
+    )
+
+
 def _configured_serial(profile: _Profile = _AXOL_PROFILE) -> str | None:
     """A profile's adapter serial as pinned by a *previous* setup, if any.
 
     Preferred over live adapter detection: the arm hub and the Mantis use
     the same dual-channel board (same VID/PID), so a host with both attached
     is ambiguous to a fresh scan — but not to a machine that has already
-    named the profile's interfaces or written its udev rules.
+    named the profile's interfaces or written its udev rules. None while the
+    arms are on separate adapters (:func:`_configured_arm_adapters`): neither
+    of those is a hub.
     """
+    if profile is _AXOL_PROFILE and _configured_arm_adapters().serials:
+        return None
     for iface in (profile.left, profile.right):
         serial = _serial_of_interface(iface)
         if serial:
@@ -1207,10 +1334,14 @@ def hub_serial() -> str | None:
     hub candidates. Pure sysfs/udev — never touches the CAN bus, so it is safe
     to call beside a running robot process (unlike :func:`_resolve_hub_serial`,
     which probes an unpinned hub's identity over CAN).
+
+    With the arms on separate adapters the left arm's adapter serial is the
+    identity (the right one's on a right-arm-only robot).
     """
     claimed = _mantis_claimed_serials()
     attached = [s for s in _detect_serials() if s not in claimed]
-    return select_hub_serial(_configured_serial(), attached)
+    arms = _configured_arm_adapters()
+    return select_hub_serial(arms.left or arms.right or _configured_serial(), attached)
 
 
 def _stdin_is_tty() -> bool:
@@ -1469,6 +1600,9 @@ _JELLY_SET_RATE_OFF = bytes([0x05, 0x00, 0x00])
 # 60 (VBUS) is read-only.
 _DAMIAO_CFG_ID = 0x7FF
 _DAMIAO_WHEEL_IDS = (0x01, 0x02, 0x03, 0x04)
+# The wheels that prove a bus is Jelly's. The head's pan and tilt motors are
+# the same kind of Damiao at 0x01 and 0x02, so those two IDs say nothing.
+_DAMIAO_WHEEL_PROOF_IDS = (0x03, 0x04)
 _DAMIAO_FEEDBACK_BASE = 0x10
 _PROBE_ATTEMPTS = 3
 _PROBE_WINDOW_S = 0.4
@@ -1590,7 +1724,10 @@ def _probe_chest(iface: str) -> bool:
 
 
 def _probe_wheels(iface: str) -> bool:
-    """True when a Damiao wheel motor (ID 0x01-0x04) answers on ``iface``.
+    """True when a back wheel's Damiao motor (ID 0x03 or 0x04) answers on ``iface``.
+
+    Only the back pair is asked: the head's motors sit at 0x01 and 0x02, and
+    a head on its own adapter must never be named, and then driven, as wheels.
 
     The reply must arrive on the motor's own feedback ID as well as carry the
     register-read signature: on a bus shared with the jelly_legs board, a
@@ -1599,7 +1736,7 @@ def _probe_wheels(iface: str) -> bool:
     """
     frames = [
         (_DAMIAO_CFG_ID, bytes([mid, 0x00, 0x33, 60, 0, 0, 0, 0]))
-        for mid in _DAMIAO_WHEEL_IDS
+        for mid in _DAMIAO_WHEEL_PROOF_IDS
     ]
 
     def is_reply(can_id: int, data: bytes) -> bool:
@@ -1607,7 +1744,7 @@ def _probe_wheels(iface: str) -> bool:
             len(data) == 8
             and data[2] == 0x33
             and data[1] == 0x00
-            and data[0] in _DAMIAO_WHEEL_IDS
+            and data[0] in _DAMIAO_WHEEL_PROOF_IDS
             and can_id == _DAMIAO_FEEDBACK_BASE + data[0]
         )
 
@@ -1896,6 +2033,22 @@ def _probe_jelly_bus(iface: str) -> SingleBusIdentity | None:
     return None
 
 
+# Adapters already reset for the silence they are in now, as (key, USB
+# identity). Replugging gives a new identity and an answer clears the entry, so
+# either one allows a reset again.
+_reset_while_silent: set[tuple[str, str | None]] = set()
+
+
+def _usb_identity_of(key: str) -> str | None:
+    """Physical attachment of a single bus; it changes when it is replugged."""
+    found = [
+        identity
+        for identity, serial in _attached_supported_usb_devices()
+        if serial == key
+    ]
+    return found[0] if len(found) == 1 else None
+
+
 def _identify_adapter(
     serial: str, *, reset: bool = False, recover_silence: bool = True
 ) -> SingleBusIdentity | None:
@@ -1903,29 +2056,44 @@ def _identify_adapter(
 
     Returns ``"wheels"`` (Damiao motors answered), ``"chest"`` (the jelly_legs
     board answered), ``"shared"`` (both did — the lift is wired onto the wheel
-    bus), or None when nothing answered.
+    bus), ``"arm"`` (an Axol arm's shoulder motor answered; which arm is not
+    knowable from the bus), or None when nothing answered.
 
     Explicit ``can.setup`` passes ``reset=True`` for a previously identified
     wheel/Jelly or chest/lift adapter. Unknown generic gs_usb devices get a
     non-disruptive first probe with ``recover_silence=False``; a positive match
     is reset later during final setup, while an unrelated device is not flapped.
+
+    A silent adapter is reset once, in case its receive path is wedged, and
+    then only probed until it answers or is replugged. An unpowered bus is
+    silent on every pass, and cycling an adapter that still holds unsent frames
+    is the suspected cause of USB controller crashes seen on a Raspberry Pi 5.
     """
     iface = _iface_for_serial(serial)
     if iface is None:
         return None
+    attachment = (serial, _usb_identity_of(serial))
     was_up = iface_up(iface)
     try:
         bring_up_interfaces([iface], force_cycle=reset or not was_up)
     except RuntimeError:
         return None
 
-    attempts = 3 if recover_silence else 1
+    if reset:
+        _reset_while_silent.add(attachment)
+    may_reset = recover_silence and attachment not in _reset_while_silent
+    # An explicit reset still gets a second look at a device that is starting.
+    attempts = 2 if may_reset or reset else 1
     for attempt in range(attempts):
         found = _probe_jelly_bus(iface)
+        if found is None and _probe_axol_shoulder(iface):
+            found = "arm"
         if found is not None:
+            _reset_while_silent.discard(attachment)
             return found
-        if attempt < attempts - 1:
-            print(f"    No wheel/Jelly response on {iface}; resetting and retrying...")
+        if attempt < attempts - 1 and may_reset:
+            print(f"    No device response on {iface}; resetting and retrying...")
+            _reset_while_silent.add(attachment)
             try:
                 bring_up_interfaces([iface], force_cycle=True)
             except RuntimeError:
@@ -2010,18 +2178,55 @@ def _publish_privileged_text(path: Path, content: str, *, mode: str = "0644") ->
             run_root(["rm", "-f", str(destination_temp)], check=False)
 
 
+def _head_hub_serials(
+    hub_serial: str | None, wheels_serial: str | None, chest_serial: str | None
+) -> list[str]:
+    """USB serials of the hubs whose channel 2, if they have one, is the head bus.
+
+    The hub carrying the arms, or the one whose Jelly port is in use. A rev 1
+    hub and a single-channel adapter have no channel 2, so naming it matches
+    nothing there. At most one hub can own the name, and the arms' hub wins.
+    """
+    if hub_serial:
+        return [hub_serial]
+    for key in (wheels_serial, chest_serial):
+        if key is not None and _is_hub_port_key(key):
+            return [_usb_serial_of_key(key)]
+    return []
+
+
+def _head_channel_misnamed(hub_serial: str | None) -> bool:
+    """True when an attached rev 2 hub's head channel lacks its name."""
+    return hub_serial is not None and any(
+        bus.serial == hub_serial
+        and bus.key is None
+        and bus.resolved
+        and bus.name != _CAN_H
+        for bus in _scan_bus_channels()
+    )
+
+
 def _write_udev_rules(
     hub_serial: str | None,
     wheels_serial: str | None = None,
     chest_serial: str | None = None,
     profile: _Profile = _AXOL_PROFILE,
+    *,
+    arms: ArmAdapters | None = None,
 ) -> None:
+    """Publish a profile's naming rules. ``arms=None`` keeps saved arm adapters."""
     print(f"Writing udev rules to {profile.rules_file} (requires sudo)...")
     if hub_serial is not None:
         _validated_usb_serial(hub_serial)
     for key in (wheels_serial, chest_serial):
         if key is not None:
             _validated_bus_key(key)
+    if profile is _AXOL_PROFILE:
+        arms = _resolved_arm_adapters(arms, hub_serial, wheels_serial, chest_serial)
+        for serial in arms.serials:
+            _validated_usb_serial(serial)
+    else:
+        arms = ArmAdapters()
     content = ""
     hotplug_serials: set[str] = set()
     if hub_serial:
@@ -2032,6 +2237,8 @@ def _write_udev_rules(
     # exact adapter. A rev 2 hub's Jelly port shares its serial with three
     # other channels, so its rule also matches the hub's VID/PID and dev_id.
     for label, name, key in (
+        ("Left arm", _CAN_L, arms.left),
+        ("Right arm", _CAN_R, arms.right),
         ("Jelly wheel bus", _CAN_B, wheels_serial),
         ("Chest bus (Jelly lift controller)", _CAN_C, chest_serial),
     ):
@@ -2055,6 +2262,12 @@ def _write_udev_rules(
             continue
         hotplug_serials.add(serial)
         content += f'SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", ACTION=="add", ATTR{{serial}}=="{serial}", TAG+="systemd", ENV{{SYSTEMD_WANTS}}+="{profile.hotplug_unit}"\n'
+    if profile is _AXOL_PROFILE:
+        for serial in _head_hub_serials(hub_serial, wheels_serial, chest_serial):
+            content += (
+                f"# Head bus ({CAN_HUB_REV2.label} channel {REV2_HEAD_CHANNEL}, absent on other hubs)\n"
+                f'SUBSYSTEM=="net", ACTION=="add", ATTRS{{idVendor}}=="{_VID}", ATTRS{{idProduct}}=="{_PID}", ATTRS{{serial}}=="{serial}", ATTR{{dev_id}}=="{REV2_HEAD_CHANNEL:#x}", NAME="{_CAN_H}"\n'
+            )
     _publish_privileged_text(profile.rules_file, content)
     print("  Done.")
 
@@ -2096,7 +2309,11 @@ def drop_bridged_usb_rules() -> None:
         _configured_named_serial(_CAN_C),
     )
     kept = _without_bridged_roles(*configured)
-    if kept != configured:
+    arms_bridged = bool({_CAN_L, _CAN_R} & ethernet.bridged_interfaces())
+    if arms_bridged and _configured_arm_adapters().serials:
+        _write_udev_rules(*kept, arms=ArmAdapters())
+        _reload_udev()
+    elif kept != configured:
         _write_udev_rules(*kept)
         _reload_udev()
 
@@ -2170,11 +2387,14 @@ def _validate_adapter_assignments(
     hub_serial: str | None,
     wheels_serial: str | None,
     chest_serial: str | None,
+    arms: ArmAdapters = ArmAdapters(),
 ) -> None:
     """Reject one physical adapter being assigned to incompatible roles."""
     seen: dict[str, str] = {}
     for role, serial in (
         ("arm hub", hub_serial),
+        ("left arm", arms.left),
+        ("right arm", arms.right),
         ("wheel bus", wheels_serial),
         ("chest bus", chest_serial),
     ):
@@ -2200,6 +2420,8 @@ def _rename_interfaces(
     wheels_serial: str | None = None,
     chest_serial: str | None = None,
     profile: _Profile = _AXOL_PROFILE,
+    *,
+    arms: ArmAdapters | None = None,
 ) -> None:
     """Rename existing CAN interfaces to their target names without replug.
 
@@ -2209,7 +2431,11 @@ def _rename_interfaces(
     evicted even when their replacement is absent.
     """
     print("Renaming CAN interfaces (requires sudo)...")
-    _validate_adapter_assignments(hub_serial, wheels_serial, chest_serial)
+    if profile == _AXOL_PROFILE:
+        arms = _resolved_arm_adapters(arms, hub_serial, wheels_serial, chest_serial)
+    else:
+        arms = ArmAdapters()
+    _validate_adapter_assignments(hub_serial, wheels_serial, chest_serial, arms)
 
     # (bus key, channel within it) -> persistent name. The wheel/chest buses
     # are single-channel (an adapter or a rev 2 Jelly port), so their only
@@ -2218,20 +2444,35 @@ def _rename_interfaces(
     if hub_serial:
         target[(hub_serial, 0)] = profile.left
         target[(hub_serial, 1)] = profile.right
+    if arms.left:
+        target[(arms.left, 0)] = _CAN_L
+    if arms.right:
+        target[(arms.right, 0)] = _CAN_R
     if wheels_serial:
         target[(wheels_serial, 0)] = _CAN_B
     if chest_serial:
         target[(chest_serial, 0)] = _CAN_C
+    head_hubs: list[str] = []
+    if profile == _AXOL_PROFILE:
+        head_hubs = _head_hub_serials(hub_serial, wheels_serial, chest_serial)
 
     net_dir = Path("/sys/class/net")
     records: list[tuple[str, str, int]] = []
     physical_records: dict[tuple[str, str, int], tuple[str, str] | None] = {}
     for bus in _scan_bus_channels():
-        if bus.key is None:
-            # A rev 2 head channel keeps its kernel name: never renamed,
-            # staged or evicted.
-            continue
-        record = (bus.name, bus.key, bus.channel)
+        key = bus.key
+        if key is None:
+            # A rev 2 head channel. Its hub's Axol setup names it; any other
+            # one keeps its kernel name, and gives up the head's name if it
+            # still has it from an earlier setup.
+            wanted = bus.resolved and bus.serial in head_hubs
+            stale = profile == _AXOL_PROFILE and bus.name == _CAN_H
+            if not wanted and not stale:
+                continue
+            key = f"{bus.serial}#{REV2_HEAD_CHANNEL}"
+            if wanted:
+                target[(key, bus.channel)] = _CAN_H
+        record = (bus.name, key, bus.channel)
         records.append(record)
         # An unresolved rev 2 hub has no trusted physical topology.
         physical_records[record] = (
@@ -2250,6 +2491,8 @@ def _rename_interfaces(
 
     for role, serial, expected_ids in (
         ("dual-channel hub", hub_serial, {0, 1}),
+        ("left arm adapter", arms.left, {0}),
+        ("right arm adapter", arms.right, {0}),
         ("wheel bus", wheels_serial, {0}),
         ("chest bus", chest_serial, {0}),
     ):
@@ -2288,7 +2531,7 @@ def _rename_interfaces(
     # buses), and vice versa. Wheel/chest names belong only to the Axol pass.
     managed_names = {profile.left, profile.right}
     if profile == _AXOL_PROFILE:
-        managed_names.update({_CAN_B, _CAN_C})
+        managed_names.update({_CAN_B, _CAN_C, _CAN_H})
 
     temporary_stage, final_stage = _interface_rename_plan(
         records,
@@ -2341,6 +2584,30 @@ def _legacy_profile_scripts(profile: _Profile) -> set[Path]:
 # bus stays up and is left alone. Boot, setup and the e-stop purge run the
 # script without it and cycle every present interface.
 _ONLY_DOWN_ARG = "--only-down"
+
+
+def _lone_arm_script(profile: _Profile) -> str:
+    """Bring-up branch for one arm on its own adapter while the other is absent.
+
+    Only for an adapter with a single netdev: half of a dual-channel hub is
+    still skipped, because cycling one of its channels alone can wedge it.
+    """
+    if profile is not _AXOL_PROFILE:
+        return ""
+    return (
+        f"elif ip link show {profile.left} >/dev/null 2>&1 "
+        f"|| ip link show {profile.right} >/dev/null 2>&1; then\n"
+        f"    # Separate arm adapters, one of them unplugged.\n"
+        f"    for IFACE in {profile.left} {profile.right}; do\n"
+        f'        NETDEVS=("/sys/class/net/${{IFACE}}/device/net/"*)\n'
+        f'        if [ -e "${{NETDEVS[0]}}" ] && [ "${{#NETDEVS[@]}}" -eq 1 ]; then\n'
+        f'            ip link set "${{IFACE}}" down 2>/dev/null || true\n'
+        f'            ip link set "${{IFACE}}" type can bitrate {_BITRATE}\n'
+        f'            ip link set "${{IFACE}}" txqueuelen {_TXQUEUELEN}\n'
+        f'            ip link set "${{IFACE}}" up\n'
+        f"        fi\n"
+        f"    done\n"
+    )
 
 
 def _cron_script_text(profile: _Profile = _AXOL_PROFILE) -> str:
@@ -2417,6 +2684,7 @@ def _cron_script_text(profile: _Profile = _AXOL_PROFILE) -> str:
         f'            ip link set "${{IFACE}}" up\n'
         f"        done\n"
         f"    fi\n"
+        f"{_lone_arm_script(profile)}"
         f"else\n"
         f'    echo "{profile.left}/{profile.right} not present — skipping bring-up"\n'
         f"fi\n"
@@ -2424,10 +2692,10 @@ def _cron_script_text(profile: _Profile = _AXOL_PROFILE) -> str:
     if profile is _AXOL_PROFILE:
         script += _mic74x_transceiver_script()
         script += (
-            f"\n# Wheel and chest buses: their own single-channel adapters, so no\n"
+            f"\n# Wheel, chest and head buses: each cycles on its own, with no\n"
             f"# flap-together dance — and each skipped when absent, so an\n"
             f"# unplugged adapter never blocks the others' bring-up.\n"
-            f"for IFACE in {_CAN_B} {_CAN_C}; do\n"
+            f"for IFACE in {_CAN_B} {_CAN_C} {_CAN_H}; do\n"
             f'    if ip link show "${{IFACE}}" >/dev/null 2>&1; then\n'
             f'        if is_bridged "${{IFACE}}"; then\n'
             f'            echo "${{IFACE}} bridged over Ethernet — left alone"\n'
@@ -2492,8 +2760,9 @@ def _reset_script_text() -> str:
     Behind a stalled bus those are the session's last position commands, so a
     flap only defers the jump to whatever brings the bus back. A USB port
     reset re-enumerates the hub; the bring-up script then configures the
-    fresh interfaces. Only the arm hub is reset — the single-channel wheel
-    and chest adapters keep the plain flap the bring-up script gives them.
+    fresh interfaces. Arms on separate adapters have both of them reset. The
+    single-channel wheel and chest adapters keep the plain flap the bring-up
+    script gives them.
 
     The script reads the product string of the hub behind the arm channels.
     An Almond CAN Hub rev 2 drops everything queued for a channel when the
@@ -2516,50 +2785,67 @@ def _reset_script_text() -> str:
         f'    exec 8<"{_GLOBAL_LOCK_FILE}"\n'
         f"    flock 8\n"
         f"fi\n\n"
-        f"HUB=\n"
+        f"# One hub carries both arms. Arms on separate adapters have one each,\n"
+        f"# and each adapter holds its own arm's frames, so reset them all.\n"
+        f"HUBS=()\n"
+        f"NAMES=()\n"
+        f"RESET=0\n"
         f"for IFACE in {left} {right}; do\n"
         f'    if [ -e "/sys/class/net/${{IFACE}}/device" ]; then\n'
+        f'        NAMES+=("${{IFACE}}")\n'
         f'        HUB=$(readlink -f "/sys/class/net/${{IFACE}}/device/..")\n'
-        f"        break\n"
+        f'        if [ "${{#HUBS[@]}}" -eq 0 ] || [ "${{HUBS[0]}}" != "${{HUB}}" ]; then\n'
+        f'            HUBS+=("${{HUB}}")\n'
+        f"        fi\n"
         f"    fi\n"
         f"done\n\n"
-        f"# The {CAN_HUB_REV2.label} drops what it queued for a channel when\n"
-        f"# the channel closes, so cycling its arm channels clears it. A USB\n"
-        f"# reset would also drop its head and Jelly buses: never reset it.\n"
-        f"PRODUCT=\n"
-        f'if [ -n "${{HUB}}" ] && [ -f "${{HUB}}/product" ]; then\n'
-        f'    PRODUCT=$(cat "${{HUB}}/product" 2>/dev/null || true)\n'
-        f"fi\n\n"
-        f'if [ "${{PRODUCT}}" = "{CAN_HUB_REV2.product}" ]; then\n'
-        f"    for IFACE in {left} {right}; do\n"
-        f'        ip link set "${{IFACE}}" down 2>/dev/null || true\n'
-        f"    done\n"
-        f'    echo "arm hub ${{HUB##*/}}: {CAN_HUB_REV2.label}, arm channels cycled"\n'
-        f'elif [ -n "${{HUB}}" ] && [ -f "${{HUB}}/busnum" ]; then\n'
-        f'    BUS=$(cat "${{HUB}}/busnum")\n'
-        f'    DEV=$(cat "${{HUB}}/devnum")\n'
-        f"    if command -v usbreset >/dev/null 2>&1 && "
-        f'usbreset "$(printf "%03d/%03d" "${{BUS}}" "${{DEV}}")"; then\n'
-        f'        echo "arm hub ${{HUB##*/}}: USB reset"\n'
-        f"    else\n"
-        f"        # No usbreset (or it failed): deauthorize and reauthorize, which\n"
-        f"        # unbinds gs_usb and re-enumerates the hub the same way.\n"
-        f'        echo 0 > "${{HUB}}/authorized"\n'
-        f"        sleep 0.5\n"
-        f'        echo 1 > "${{HUB}}/authorized"\n'
-        f'        echo "arm hub ${{HUB##*/}}: reauthorized"\n'
-        f"    fi\n"
-        f"    # gs_usb rebinds inside the reset; udev renames the new netdevs.\n"
-        f"    for _ in $(seq 1 50); do\n"
-        f"        if ip link show {left} >/dev/null 2>&1 "
-        f"&& ip link show {right} >/dev/null 2>&1; then\n"
-        f"            break\n"
-        f"        fi\n"
-        f"        sleep 0.1\n"
-        f"    done\n"
-        f"else\n"
+        f'if [ "${{#HUBS[@]}}" -eq 0 ]; then\n'
         f'    echo "{left}/{right} not present — no hub to reset"\n'
         f"fi\n\n"
+        f'for HUB in ${{HUBS[@]+"${{HUBS[@]}}"}}; do\n'
+        f"    # The {CAN_HUB_REV2.label} drops what it queued for a channel when\n"
+        f"    # the channel closes, so cycling its arm channels clears it. A USB\n"
+        f"    # reset would also drop its head and Jelly buses: never reset it.\n"
+        f"    PRODUCT=\n"
+        f'    if [ -f "${{HUB}}/product" ]; then\n'
+        f'        PRODUCT=$(cat "${{HUB}}/product" 2>/dev/null || true)\n'
+        f"    fi\n"
+        f'    if [ "${{PRODUCT}}" = "{CAN_HUB_REV2.product}" ]; then\n'
+        f"        for IFACE in {left} {right}; do\n"
+        f'            ip link set "${{IFACE}}" down 2>/dev/null || true\n'
+        f"        done\n"
+        f'        echo "arm hub ${{HUB##*/}}: {CAN_HUB_REV2.label}, arm channels cycled"\n'
+        f'    elif [ -f "${{HUB}}/busnum" ]; then\n'
+        f'        BUS=$(cat "${{HUB}}/busnum")\n'
+        f'        DEV=$(cat "${{HUB}}/devnum")\n'
+        f"        RESET=1\n"
+        f"        if command -v usbreset >/dev/null 2>&1 && "
+        f'usbreset "$(printf "%03d/%03d" "${{BUS}}" "${{DEV}}")"; then\n'
+        f'            echo "arm hub ${{HUB##*/}}: USB reset"\n'
+        f"        else\n"
+        f"            # No usbreset (or it failed): deauthorize and reauthorize, which\n"
+        f"            # unbinds gs_usb and re-enumerates the hub the same way.\n"
+        f'            echo 0 > "${{HUB}}/authorized"\n'
+        f"            sleep 0.5\n"
+        f'            echo 1 > "${{HUB}}/authorized"\n'
+        f'            echo "arm hub ${{HUB##*/}}: reauthorized"\n'
+        f"        fi\n"
+        f"    fi\n"
+        f"done\n\n"
+        f"# gs_usb rebinds inside the reset; udev renames the new netdevs.\n"
+        f"for _ in $(seq 1 50); do\n"
+        f'    if [ "${{RESET}}" -eq 0 ]; then\n'
+        f"        break\n"
+        f"    fi\n"
+        f"    MISSING=0\n"
+        f'    for IFACE in ${{NAMES[@]+"${{NAMES[@]}}"}}; do\n'
+        f'        ip link show "${{IFACE}}" >/dev/null 2>&1 || MISSING=1\n'
+        f"    done\n"
+        f'    if [ "${{MISSING}}" -eq 0 ]; then\n'
+        f"        break\n"
+        f"    fi\n"
+        f"    sleep 0.1\n"
+        f"done\n\n"
         f"# fd 8 (the global lock) survives the exec; the flag stops the bring-up\n"
         f"# script from reopening it and deadlocking on itself. Only the reset\n"
         f"# hub's fresh interfaces are down: the Jelly buses stay up untouched.\n"
@@ -2963,6 +3249,16 @@ def _bring_up_can_locked(profile: _Profile = _AXOL_PROFILE) -> None:
                 "connection is intact."
             )
         return
+    lone_arm = [
+        side
+        for side, name in (("left", profile.left), ("right", profile.right))
+        if (Path("/sys/class/net") / name).exists()
+    ]
+    if not adapter_present and lone_arm and profile is _AXOL_PROFILE:
+        # Separate arm adapters with one unplugged (or a one-arm robot).
+        run_root(script_command, check=True)
+        print(f"  Done — only the {lone_arm[0]} arm's adapter is attached.")
+        return
     if not adapter_present:
         # Adapter-less host state: the script still brings up the wheel/chest
         # buses; the RX-wedge probe/re-flap is adapter-specific, so there's
@@ -3109,7 +3405,7 @@ def tx_backlog(channel: str) -> int | None:
 
 # Interfaces the generated bring-up script configures itself, so flapping
 # them is one granted command instead of four ungranted ones.
-_SCRIPT_MANAGED_CHANNELS = frozenset({_CAN_L, _CAN_R, _CAN_B, _CAN_C})
+_SCRIPT_MANAGED_CHANNELS = frozenset({_CAN_L, _CAN_R, _CAN_B, _CAN_C, _CAN_H})
 
 
 def _flap_for_purge(channels: list[str]) -> None:
@@ -4017,22 +4313,45 @@ def _apply_setup(
     hub_serial: str | None,
     wheels_serial: str | None,
     chest_serial: str | None,
+    *,
+    arms: ArmAdapters | None = None,
 ) -> None:
     """Write the persistent config for the given adapters and bring them up.
 
-    Each step is idempotent, so this is safe to re-run on a
-    partially-configured machine.
+    ``arms`` are the separate arm adapters; None keeps the saved ones. Each
+    step is idempotent, so this is safe to re-run on a partially-configured
+    machine.
     """
-    _validate_adapter_assignments(hub_serial, wheels_serial, chest_serial)
-    _write_udev_rules(hub_serial, wheels_serial, chest_serial)
+    arms = _resolved_arm_adapters(arms, hub_serial, wheels_serial, chest_serial)
+    _validate_adapter_assignments(hub_serial, wheels_serial, chest_serial, arms)
+    _write_udev_rules(hub_serial, wheels_serial, chest_serial, arms=arms)
     _write_cron_script()
     _write_reset_script()
     _write_hotplug_unit()
     _reload_udev()
-    _rename_interfaces(hub_serial, wheels_serial, chest_serial)
+    _rename_interfaces(hub_serial, wheels_serial, chest_serial, arms=arms)
     _register_cron()
     _setup_rp1_usb_quirk()
     bring_up_can()
+
+
+def _apply_or_clear(
+    hub_serial: str | None,
+    wheels_serial: str | None,
+    chest_serial: str | None,
+    **arms: ArmAdapters,
+) -> None:
+    """:func:`_apply_setup`, or with no role left, drop the saved ones.
+
+    Clearing renames too: an adapter must not keep an arm's name once its side
+    is unknown.
+    """
+    if hub_serial or wheels_serial or chest_serial:
+        _apply_setup(hub_serial, wheels_serial, chest_serial, **arms)
+        return
+    _write_udev_rules(None, None, None, **arms)
+    _reload_udev()
+    _rename_interfaces(None, None, None, **arms)
 
 
 def _configure_mantis(serial: str) -> None:
@@ -4110,20 +4429,46 @@ def _ensure_setup_locked(
     else:
         # USB adapters may still carry the Jelly buses the bridge does not.
         hub_serial = None
+    arms_found: list[str] = []
     if wheels_serial is None and chest_serial is None:
         wheels_serial, chest_serial, _lift_on_wheel_bus = _find_single_serials(
-            hub_serial, _configured_serial(_MANTIS_PROFILE), interactive=False
+            hub_serial,
+            _configured_serial(_MANTIS_PROFILE),
+            interactive=False,
+            arms_found=arms_found,
         )
     else:
         wheels_serial = wheels_serial or _configured_named_serial(_CAN_B)
         chest_serial = chest_serial or _configured_named_serial(_CAN_C)
-    if not (hub_serial or wheels_serial or chest_serial):
+    arms: ArmAdapters | None = None
+    if arms_bridged:
+        arms = ArmAdapters()
+    elif _cables_moved(arms_found, wheels_serial, chest_serial) and not _hub_attached(
+        hub_serial
+    ):
+        # Save what each bus proved to be and forget the sides, so nothing
+        # connects to the wrong device before the arms are identified again.
+        _apply_or_clear(None, wheels_serial, chest_serial, arms=ArmAdapters())
+        raise RuntimeError(_ARMS_UNIDENTIFIED)
+    elif arms_found and not _hub_attached(hub_serial):
+        # A saved hub that is no longer plugged in gives way to live arms.
+        hub_serial = None
+        arms = _configured_arm_adapters()
+        if not _arms_are_known(arms_found, arms):
+            raise RuntimeError(_ARMS_UNIDENTIFIED)
+    if not (
+        hub_serial
+        or wheels_serial
+        or chest_serial
+        or (arms or _configured_arm_adapters()).serials
+    ):
         if arms_bridged:
             return
         raise RuntimeError("Robot not detected")
-    _apply_setup(hub_serial, wheels_serial, chest_serial)
-    if hub_serial:
-        _pull_factory_calibration(hub_serial)
+    _apply_setup(hub_serial, wheels_serial, chest_serial, arms=arms)
+    identity = hub_serial or _arm_identity(arms or _configured_arm_adapters())
+    if identity:
+        _pull_factory_calibration(identity)
 
 
 def ensure_mantis_setup() -> None:
@@ -4355,6 +4700,7 @@ def _resolve_headless_single_roles(
             previous is not None
             and previous in attached_serials
             and previous_observed not in opposite
+            and previous_observed != "arm"
         ):
             selected[role] = previous
         elif len(matches) == 1:
@@ -4459,6 +4805,7 @@ def _setup_detected_hubs_locked(
     for key in (configured_wheels, configured_chest):
         if key is not None:
             _validated_bus_key(key)
+    configured_arms = _configured_arm_adapters()
 
     # Classify structural ambiguity before probing or publishing anything.
     # An exact raw single channel is a legitimate wheel/chest-class adapter;
@@ -4545,13 +4892,14 @@ def _setup_detected_hubs_locked(
     # pass, so unrelated hardware is never flapped merely for being attached.
     observed_single: dict[str, SingleBusIdentity | None] = {}
     for serial in sorted(eligible_single):
-        known = serial in {configured_wheels, configured_chest}
-        if known and not probe_pinned_single and serial not in candidate_serials:
+        pinned_jelly = serial in {configured_wheels, configured_chest}
+        if pinned_jelly and not probe_pinned_single and serial not in candidate_serials:
             # Left unobserved, the pin resolves exactly like a silent one: it
             # keeps its role and nothing is rewritten for it.
             print(f"  {_bus_label(serial)}: Jelly bus already set up; not probed.")
             continue
         print(f"  {_bus_label(serial)}: probing wheel drive / Jelly lift controller...")
+        known = pinned_jelly or serial in configured_arms.serials
         observed_single[serial] = (
             _identify_adapter(serial)
             if known
@@ -4573,6 +4921,20 @@ def _setup_detected_hubs_locked(
         configured_mantis=configured_mantis,
     )
 
+    # Arms on separate adapters. An attached hub that carries the arms wins;
+    # one that is only remembered gives way to arms that answer. Which arm is
+    # which is only ever taken from a saved identification.
+    arms_found = [
+        serial for serial, found in sorted(observed_single.items()) if found == "arm"
+    ]
+    hub_carries_arms = desired_axol is not None and desired_axol in attached_serials
+    # A saved arm adapter that now answers as something else is no arm.
+    desired_arms = ArmAdapters(
+        *(
+            None if observed_single.get(serial or "") not in {None, "arm"} else serial
+            for serial in configured_arms
+        )
+    )
     positive_axol = desired_axol is not None and observed.get(desired_axol) == "axol"
     positive_mantis = (
         desired_mantis is not None and observed.get(desired_mantis) == "mantis"
@@ -4582,7 +4944,10 @@ def _setup_detected_hubs_locked(
         strict_before.get("mantis") != desired_mantis or legacy_mantis_config
     )
     repair_axol_names = positive_axol and (
-        desired_axol in candidate_serials or axol_name_mismatch
+        desired_axol in candidate_serials
+        or axol_name_mismatch
+        # A hub set up before its head bus had a name.
+        or _head_channel_misnamed(desired_axol)
     )
     repair_mantis_names = positive_mantis and (
         desired_mantis in candidate_serials or mantis_name_mismatch
@@ -4614,6 +4979,22 @@ def _setup_detected_hubs_locked(
         configured_wheels=configured_wheels,
         configured_chest=configured_chest,
     )
+    # Sides are settled last: cables that moved between adapters make every
+    # saved side doubtful, including those of arms that still answer.
+    if hub_carries_arms or _cables_moved(
+        arms_found,
+        desired_wheels,
+        desired_chest,
+        saved_arms=configured_arms,
+        saved_wheels=configured_wheels,
+        saved_chest=configured_chest,
+    ):
+        desired_arms = ArmAdapters()
+    arms_unidentified = (
+        not hub_carries_arms
+        and bool(arms_found)
+        and not _arms_are_known(arms_found, desired_arms)
+    )
     single_roles_changed = (desired_wheels, desired_chest) != (
         configured_wheels,
         configured_chest,
@@ -4626,7 +5007,12 @@ def _setup_detected_hubs_locked(
         serial is not None
         and observed_single.get(serial) is not None
         and eligible_single.get(serial) != name
-        for serial, name in ((desired_wheels, _CAN_B), (desired_chest, _CAN_C))
+        for serial, name in (
+            (desired_wheels, _CAN_B),
+            (desired_chest, _CAN_C),
+            (desired_arms.left, _CAN_L),
+            (desired_arms.right, _CAN_R),
+        )
     )
 
     stale_axol_claim = (
@@ -4648,16 +5034,17 @@ def _setup_detected_hubs_locked(
         or repair_axol_names
         or single_roles_changed
         or repair_single_names
+        or desired_arms != configured_arms
     ):
         if before_single_bus_reset is not None:
             # The robot profile's bring-up cycles the wheel and chest buses.
             before_single_bus_reset()
-        if desired_axol or desired_wheels or desired_chest:
-            _apply_setup(desired_axol, desired_wheels, desired_chest)
+        if desired_arms.serials:
+            _apply_setup(None, desired_wheels, desired_chest, arms=desired_arms)
         else:
-            _write_udev_rules(None, None, None)
-            _reload_udev()
-            _rename_interfaces(None, None, None)
+            # Without this, saved arms would be kept (see _resolved_arm_adapters).
+            drop = {"arms": desired_arms} if configured_arms.serials else {}
+            _apply_or_clear(desired_axol, desired_wheels, desired_chest, **drop)
 
     if mantis_changed or reapply_mantis or repair_mantis_names:
         assert desired_mantis is not None
@@ -4676,6 +5063,13 @@ def _setup_detected_hubs_locked(
     )
     final_state = attached_hub_state()
     remaining = final_state.candidate_count
+    if arms_unidentified:
+        return HeadlessHubSetupResult(
+            status="identify_arms",
+            configured_count=configured_count,
+            message=_ARMS_UNIDENTIFIED,
+            validation_identity=final_state.validation_identity,
+        )
     # A silent pinned wheel/chest adapter is deliberately not an incumbent
     # here: an unpowered Jelly is an everyday state on a bench and must never
     # hold up the arms' automatic connection.
@@ -4689,6 +5083,13 @@ def _setup_detected_hubs_locked(
         and serial in attached_serials
         and observed.get(serial) in {None, "silent"}
     ]
+    if (
+        "Axol" not in silent_incumbents
+        and not arms_found
+        and desired_arms.serials
+        and attached_serials.issuperset(desired_arms.serials)
+    ):
+        silent_incumbents.insert(0, "Axol")
     if silent_incumbents:
         return HeadlessHubSetupResult(
             status="unidentified",
@@ -4704,6 +5105,10 @@ def _setup_detected_hubs_locked(
         return HeadlessHubSetupResult(
             status="partial",
             configured_count=configured_count,
+            silent_adapters=_silent_leftovers(
+                final_state,
+                {key for key, found in observed_single.items() if found is None},
+            ),
             message=(
                 "Known CAN hardware is ready, but another attached CAN adapter "
                 "remains unassigned. Power its Axol motors, Mantis triggers, or "
@@ -4742,6 +5147,7 @@ def _find_single_serials(
     *,
     interactive: bool = True,
     verified: set[str] | None = None,
+    arms_found: list[str] | None = None,
 ) -> SingleBusRoles:
     """Assign single-channel adapters to the wheel/chest buses.
 
@@ -4761,6 +5167,9 @@ def _find_single_serials(
     lift has provably been found there — a stale chest pin that no live board
     backs is dropped rather than kept as an unverified fallback.
 
+    Adapters on which an Axol arm answered get no role here, because the bus
+    can't say which arm it is; their serials are appended to ``arms_found``.
+
     Returns :class:`SingleBusRoles` — ``(wheels_serial, chest_serial,
     lift_on_wheel_bus)``; either serial may be None. When ``verified`` is
     given, it receives the roles (``"wheels"`` / ``"chest"``) that an adapter
@@ -4772,6 +5181,7 @@ def _find_single_serials(
         "wheels": _configured_named_serial(_CAN_B),
         "chest": _configured_named_serial(_CAN_C),
     }
+    saved_arms = set(_configured_arm_adapters().serials)
     selected_dual = {serial for serial in (hub_serial, mantis_serial) if serial}
     exclude = set(selected_dual)
     exclude |= _mantis_claimed_serials()
@@ -4781,23 +5191,29 @@ def _find_single_serials(
     if attached:
         configured_note = (
             ", including previously configured adapters"
-            if any(configured.values())
+            if any(configured.values()) or saved_arms
             else ""
         )
         print(
             f"Identifying {len(attached)} single-channel CAN adapter(s) by "
-            f"probing{configured_note} (wheel motors / Jelly lift must be "
-            "powered)..."
+            f"probing{configured_note} (Axol, the wheel motors and the Jelly "
+            "lift must be powered)..."
         )
     detected: dict[str, SingleBusIdentity | None] = {}
     for serial in attached:
         print(f"  {_bus_label(serial)}: probing wheel drive / Jelly lift controller...")
-        known = serial in configured.values()
+        known = serial in configured.values() or serial in saved_arms
         detected[serial] = (
             _identify_adapter(serial, reset=True)
             if known
             else _identify_adapter(serial, recover_silence=False)
         )
+
+    for serial, found in detected.items():
+        if found == "arm":
+            print(f"  {_bus_label(serial)}: an Axol arm answered.")
+            if arms_found is not None:
+                arms_found.append(serial)
 
     conflicting = configured["wheels"]
     if conflicting and conflicting == configured["chest"]:
@@ -4909,6 +5325,9 @@ def _find_single_serials(
         for serial, role in sorted(detected.items())
         if role is None and serial not in assigned.values()
     ]
+    for serial in [serial for serial in unidentified if serial in saved_arms]:
+        print(f"  {_bus_label(serial)}: no arm answered; keeping its saved assignment.")
+        unidentified.remove(serial)
     for serial in unidentified:
         print(f"  {_bus_label(serial)}: nothing answered on this adapter's bus.")
         if not interactive:
@@ -4958,6 +5377,315 @@ def _find_single_serials(
     return SingleBusRoles(wheels, chest, lift_on_wheel_bus)
 
 
+# --------------------------------------------------------------------------
+# Left / right arm identification (arms on separate adapters)
+# --------------------------------------------------------------------------
+
+_ARMS_UNIDENTIFIED = (
+    "Axol's left and right arms are not identified yet. Move one arm by hand when "
+    "the control panel asks, or run `axol can.setup` in a terminal."
+)
+# How long the control panel and a run without a terminal wait for movement.
+_ARM_MOTION_TIMEOUT_S = 120.0
+
+
+def _hub_attached(hub_serial: str | None) -> bool:
+    """True when ``hub_serial`` is plugged in, not merely remembered."""
+    return hub_serial is not None and hub_serial in _detect_serials()
+
+
+def _arms_are_known(arms_found: list[str], arms: ArmAdapters) -> bool:
+    """True when every arm that answered already has a saved, distinct side."""
+    return set(arms_found) <= set(arms.serials) and len(set(arms.serials)) == len(
+        arms.serials
+    )
+
+
+def _cables_moved(
+    arms_found: list[str],
+    wheels: str | None,
+    chest: str | None,
+    *,
+    saved_arms: ArmAdapters | None = None,
+    saved_wheels: str | None = None,
+    saved_chest: str | None = None,
+) -> bool:
+    """True when a separate adapter now carries a different device than saved.
+
+    ``wheels`` and ``chest`` are the roles that follow from what answered, and
+    ``saved_*`` those before (read from the rules when ``saved_arms`` is None).
+    One moved cable is enough to doubt the saved sides: if Jelly changed
+    places, the two arms may have too, and nothing on the bus would show it.
+    Always False when no arm has a side to doubt.
+    """
+    if saved_arms is None:
+        saved_arms = _configured_arm_adapters()
+        saved_wheels = _configured_named_serial(_CAN_B)
+        saved_chest = _configured_named_serial(_CAN_C)
+    if not saved_arms.serials:
+        return False
+    return (
+        bool({saved_wheels, saved_chest} & set(arms_found))
+        or bool({wheels, chest} & set(saved_arms.serials))
+        or (None not in (saved_wheels, wheels) and wheels != saved_wheels)
+        or (None not in (saved_chest, chest) and chest != saved_chest)
+    )
+
+
+def _silent_leftovers(state: AttachedHubState, silent: set[str]) -> tuple[str, ...]:
+    """The leftover adapters, if all of them are separate and silent."""
+    leftovers = [serial for _identity, serial in state.candidate_identities]
+    if all(key in silent and not _is_hub_port_key(key) for key in leftovers):
+        return tuple(leftovers)
+    return ()
+
+
+def _arm_identity(arms: ArmAdapters) -> str | None:
+    """The robot identity of separate arm adapters (see :func:`hub_serial`)."""
+    return arms.left or arms.right
+
+
+def _assign_moved_arm(
+    moved: str, side: ArmSide, arms_found: list[str], saved: ArmAdapters
+) -> ArmAdapters:
+    """Both sides from one moved arm: the other adapter carries the other arm.
+
+    When only the moved arm answered, a saved adapter for the other side is
+    kept (it may be unpowered) unless that is the adapter just moved.
+    """
+    others = [serial for serial in arms_found if serial != moved]
+    opposite = others[0] if others else getattr(saved, other_side(side))
+    if opposite == moved:
+        opposite = None
+    return (
+        ArmAdapters(moved, opposite) if side == "left" else ArmAdapters(opposite, moved)
+    )
+
+
+def _watch_arms(
+    arms_found: list[str],
+    session: ArmIdentification,
+    *,
+    timeout: float | None,
+    on_tick: Callable[[ArmMotionDetector], None] | None = None,
+) -> str | None:
+    """Serial of the arm adapter whose arm the operator moved, or None."""
+    import asyncio
+
+    if len(arms_found) > 2:
+        raise ArmMotionError(
+            "More than two arms answered. Unplug the CAN adapters that don't belong "
+            "to this Axol, then try again."
+        )
+    interfaces: dict[str, str] = {}
+    for serial in arms_found:
+        iface = _iface_for_serial(serial)
+        if iface is None:
+            raise ArmMotionError(
+                "An arm's CAN adapter was unplugged. Plug it in, then try again."
+            )
+        interfaces[serial] = iface
+    return asyncio.run(
+        watch_for_motion(interfaces, session, timeout=timeout, on_tick=on_tick)
+    )
+
+
+def _find_answering_arms() -> list[str]:
+    """Serials of the attached single-channel adapters an arm answers on."""
+    found: list[str] = []
+    for serial in sorted(_detect_single_serials(_mantis_claimed_serials())):
+        if _is_hub_port_key(serial):
+            continue
+        iface = _iface_for_serial(serial)
+        if iface is None:
+            continue
+        was_up = iface_up(iface)
+        try:
+            bring_up_interfaces([iface])
+        except RuntimeError:
+            continue
+        if _probe_axol_shoulder(iface):
+            found.append(serial)
+        elif not was_up:
+            run_root(["ip", "link", "set", iface, "down"], check=False)
+    return found
+
+
+def identify_arms(session: ArmIdentification) -> HeadlessHubSetupResult | None:
+    """Identify the arms by movement and save them, for the control panel.
+
+    Runs until the operator moves an arm, ``session`` is cancelled or the wait
+    times out; the last two return None with nothing changed. The caller must
+    have released every CAN link first, as for :func:`setup_detected_hubs`.
+
+    Raises:
+        ArmMotionError: With what the operator should do about it.
+    """
+    with _global_setup_lock():
+        if _hub_attached(_configured_serial()):
+            raise ArmMotionError(
+                "The Axol Hub is plugged in and already tells the arms apart."
+            )
+        from .wiring import answering_devices, misplaced_interfaces
+
+        if misplaced_interfaces():
+            # Give Jelly its own adapter back before the arms are told apart.
+            _setup_detected_hubs_locked()
+        arms_found = _find_answering_arms()
+        if not arms_found:
+            raise ArmMotionError(
+                "No arm is answering. Turn on Axol's power, then try again."
+            )
+        topology = _headless_topology_snapshot()
+        moved = _watch_arms(arms_found, session, timeout=_ARM_MOTION_TIMEOUT_S)
+        if moved is None:
+            return None
+        if _headless_topology_snapshot() != topology:
+            raise ArmMotionError("A CAN adapter was plugged in or removed. Try again.")
+        arms = _assign_moved_arm(
+            moved, session.settle(), arms_found, _configured_arm_adapters()
+        )
+        wheels, chest = (
+            None if key in arms.serials else key
+            for key in (
+                _configured_named_serial(_CAN_B),
+                _configured_named_serial(_CAN_C),
+            )
+        )
+        _apply_setup(None, wheels, chest, arms=arms)
+        identity = _arm_identity(arms)
+        if identity:
+            _pull_factory_calibration(identity)
+        state = attached_hub_state()
+        leftovers = {
+            iface: serial
+            for _identity, serial in state.candidate_identities
+            if (iface := _iface_for_serial(serial)) is not None
+        }
+        answers = answering_devices(dict.fromkeys(leftovers))
+        return HeadlessHubSetupResult(
+            status="partial" if state.candidate_count else "configured",
+            configured_count=len(arms.serials),
+            validation_identity=state.validation_identity,
+            silent_adapters=_silent_leftovers(
+                state,
+                {leftovers[iface] for iface, found in answers.items() if not found},
+            ),
+        )
+
+
+# What a shell reports for a command ended by Ctrl-C.
+_STOPPED_EXIT_CODE = 130
+
+
+def _identify_arms_in_terminal(
+    arms_found: list[str], saved: ArmAdapters, *, interactive: bool
+) -> ArmAdapters:
+    """Ask the operator to move one arm; the sides that follow from it.
+
+    Always asks, even when both sides are saved: this is an explicit setup
+    run, and swapped CAN cables look the same to every other check. Skipping
+    keeps the saved sides. Without a terminal there is no way to answer, but
+    moving the arm needs none, so it waits for a bounded time instead.
+    """
+    import select
+
+    known = _arms_are_known(arms_found, saved)
+    skip = "keep the saved arms" if known else "skip"
+    lone = len(arms_found) == 1
+    session = ArmIdentification(confirm_lone=lone)
+
+    def not_identified() -> ArmAdapters:
+        if known:
+            print("  Keeping the saved left and right arms.")
+        else:
+            print(
+                "  The arms were not identified. Run `axol can.setup` again before "
+                "you use them."
+            )
+        return saved
+
+    def ask() -> None:
+        side = session.arm
+        print()
+        print(f"  >>> Move the {side.upper()} arm by hand, about 15 cm.")
+        if lone:
+            return
+        print(f"      Leave the {other_side(side)} arm still.")
+        if interactive:
+            print(
+                f"      Or type {other_side(side)[0]} and Enter to move the "
+                f"{other_side(side)} arm instead, s and Enter to {skip}."
+            )
+
+    warned = False
+
+    def on_tick(detector: ArmMotionDetector) -> None:
+        nonlocal warned
+        if detector.both_moved and not warned:
+            warned = True
+            print(f"      Both arms moved. Move only the {session.arm} arm.")
+        elif not detector.both_moved:
+            warned = False
+        if not interactive or not select.select([sys.stdin], [], [], 0)[0]:
+            return
+        line = sys.stdin.readline()
+        choice = line.strip().lower()
+        if choice.startswith("s") or not line:
+            session.cancel()
+        elif choice[:1] in ("l", "r"):
+            session.choose("left" if choice[0] == "l" else "right", confirm=True)
+            ask()
+
+    print()
+    if lone:
+        print("Only one arm is answering. The other arm or its CAN adapter is missing.")
+        print("  Check that:")
+        print("  - Both arms' CAN adapters are plugged into this computer.")
+        print("  - Both arms' CAN cables are connected at each end.")
+        print("  - Both arms have power and the E-stop is released.")
+        print("  Then run `axol can.setup` again.")
+        if not interactive:
+            print(
+                "  To set up only the connected arm, run `axol can.setup` in a "
+                "terminal, or press Identify arms in the control panel."
+            )
+            return not_identified()
+        print()
+        print("  To set up only the connected arm, type l and Enter if it is the left")
+        print(
+            f"  arm, or r and Enter if it is the right arm. Type s and Enter to {skip}."
+        )
+    else:
+        print(
+            "Each arm is on its own CAN adapter, so Axol needs you to show which arm "
+            "is which."
+        )
+        ask()
+    try:
+        moved = _watch_arms(
+            arms_found,
+            session,
+            timeout=None if interactive else _ARM_MOTION_TIMEOUT_S,
+            on_tick=on_tick,
+        )
+    except ArmMotionError as exc:
+        _die(str(exc))
+        raise  # unreachable: _die exits
+    except KeyboardInterrupt:
+        print("\nStopped. The arms were not saved.")
+        raise SystemExit(_STOPPED_EXIT_CODE) from None
+    if moved is None:
+        return not_identified()
+    side = session.settle()
+    arms = _assign_moved_arm(moved, side, arms_found, saved)
+    print(f"  Found the {side} arm (adapter {moved}).")
+    opposite = getattr(arms, other_side(side))
+    if opposite:
+        print(f"  The other one is the {other_side(side)} arm (adapter {opposite}).")
+    return arms
+
+
 def _pull_factory_calibration(serial: str) -> None:
     """Best-effort fetch of this robot's factory calibration (public bucket).
 
@@ -4997,8 +5725,12 @@ def _pull_factory_calibration(serial: str) -> None:
 
 def run(args: object = None) -> None:
     """Configure persistent CAN interfaces and a @reboot bring-up entry."""
-    with _global_setup_lock():
-        _run_locked(args)
+    try:
+        with _global_setup_lock():
+            _run_locked(args)
+    except KeyboardInterrupt:
+        print("\nStopped before CAN setup finished. Run `axol can.setup` again.")
+        raise SystemExit(_STOPPED_EXIT_CODE) from None
 
 
 def _run_locked(args: object = None) -> None:
@@ -5016,6 +5748,12 @@ def _run_locked(args: object = None) -> None:
         # The freshly-loaded driver may claim adapters the old one ignored
         # (CANable 2.0); give their interfaces a moment to appear.
         time.sleep(2.0)
+    for name in driver.serial_firmware_adapters():
+        print(
+            f"WARNING: CAN adapter {name} runs serial (slcan) firmware, so Axol can't "
+            "use it. Flash it with candleLight firmware (see canable.io), then run "
+            "`axol can.setup` again."
+        )
 
     configured_axol = _configured_serial(_AXOL_PROFILE)
     configured_mantis = _configured_serial(_MANTIS_PROFILE)
@@ -5024,22 +5762,56 @@ def _run_locked(args: object = None) -> None:
     interactive = _stdin_is_tty()
     hub_serial, mantis_serial = _find_dual_serials(interactive=interactive)
     verified: set[str] = set()
+    arms_found: list[str] = []
     roles = _find_single_serials(
-        hub_serial, mantis_serial, interactive=interactive, verified=verified
+        hub_serial,
+        mantis_serial,
+        interactive=interactive,
+        verified=verified,
+        arms_found=arms_found,
     )
-    # A configured hub that is unplugged keeps its rules, but only an attached
-    # one stops the search for arms on the computer's own CAN interfaces.
+    # A configured hub that is unplugged keeps its rules, but only attached arm
+    # hardware stops the search for arms on the computer's own CAN interfaces:
+    # the hub, or an arm that answered (or is saved) on an adapter of its own.
     # Jelly is looked for there unless USB adapters answered for all of it.
-    hub_attached = hub_serial in _attached_supported_usb_serials()
+    attached_usb = set(_attached_supported_usb_serials())
+    hub_attached = hub_serial in attached_usb
+    saved_arms = set(_configured_arm_adapters().serials)
+    arms_on_usb = hub_attached or bool(arms_found) or bool(saved_arms & attached_usb)
     jelly_on_usb = "wheels" in verified and ("chest" in verified or roles[2])
     (direct_left, direct_right), jelly_found = _find_direct_buses(
-        {s for s in (hub_serial, mantis_serial, roles[0], roles[1]) if s},
-        arms=not hub_attached,
+        {
+            s
+            for s in (
+                hub_serial,
+                mantis_serial,
+                roles[0],
+                roles[1],
+                *arms_found,
+                *saved_arms,
+            )
+            if s
+        },
+        arms=not arms_on_usb,
         jelly=not jelly_on_usb,
     )
     direct_jelly, roles = _assign_direct_jelly(jelly_found, roles, verified)
     wheels_serial, chest_serial, lift_on_wheel_bus = roles
     bridged = ethernet.bridged_interfaces()
+    arms = ArmAdapters()
+    moved = _cables_moved(arms_found, wheels_serial, chest_serial)
+    if not ({_CAN_L, _CAN_R} & bridged) and not _hub_attached(hub_serial):
+        # Once a cable has moved, neither saved side can be trusted.
+        arms = ArmAdapters() if moved else _configured_arm_adapters()
+        if arms_found:
+            arms = _identify_arms_in_terminal(arms_found, arms, interactive=interactive)
+            if arms.serials:
+                # Identified arms replace a saved hub that is not plugged in.
+                hub_serial = None
+    elif arms_found:
+        print(
+            "  Axol's arms are on the hub; the arms on separate adapters are ignored."
+        )
     if bridged:
         hub_serial, wheels_serial, chest_serial = _without_bridged_roles(
             hub_serial, wheels_serial, chest_serial
@@ -5051,7 +5823,9 @@ def _run_locked(args: object = None) -> None:
     direct_found = bool(direct_left or direct_right)
     if (
         bridged
-        and not (hub_serial or mantis_serial or wheels_serial or chest_serial)
+        and not (
+            hub_serial or mantis_serial or wheels_serial or chest_serial or arms.serials
+        )
         and not (direct_found or direct_jelly)
     ):
         drop_bridged_usb_rules()
@@ -5060,9 +5834,11 @@ def _run_locked(args: object = None) -> None:
             "instead, run `axol can.ethernet --remove`, then `axol can.setup`."
         )
         return
-    if not (hub_serial or mantis_serial or wheels_serial or chest_serial) and (
-        not (direct_found or direct_jelly)
-    ):
+    if not (
+        hub_serial or mantis_serial or wheels_serial or chest_serial or arms.serials
+    ) and not (direct_found or direct_jelly):
+        if arms_found:
+            _die("The arms were not identified, so nothing was set up.")
         _die(
             "No arms, Jelly or CAN adapters found. Power on Axol and Jelly, "
             "check the CAN connections, then re-run. To name the arms' CAN "
@@ -5071,6 +5847,8 @@ def _run_locked(args: object = None) -> None:
     assignments = {
         "Axol": hub_serial,
         "Mantis": mantis_serial,
+        "left arm": arms.left,
+        "right arm": arms.right,
         "wheels": wheels_serial,
         "chest/lift": chest_serial,
     }
@@ -5091,8 +5869,15 @@ def _run_locked(args: object = None) -> None:
         configured_mantis is not None and configured_mantis == hub_serial
     )
     _release_direct_jelly(direct_jelly)
-    if hub_serial or wheels_serial or chest_serial:
-        _apply_setup(hub_serial, wheels_serial, chest_serial)
+    if arms.serials:
+        _apply_setup(None, wheels_serial, chest_serial, arms=arms)
+    elif hub_serial or wheels_serial or chest_serial:
+        _apply_setup(
+            hub_serial,
+            wheels_serial,
+            chest_serial,
+            **({"arms": arms} if moved else {}),
+        )
     elif axol_role_reclassified:
         # _configure_mantis below reloads udev and renames the live interfaces;
         # erase every stale Axol role for this serial first. In particular, a
@@ -5116,7 +5901,7 @@ def _run_locked(args: object = None) -> None:
         _reload_udev()
 
     _apply_direct_jelly(direct_jelly)
-    if hub_attached:
+    if hub_attached or arms.serials:
         _forget_direct_arms()
     elif direct_found:
         try:
@@ -5124,16 +5909,18 @@ def _run_locked(args: object = None) -> None:
         except ValueError as exc:
             _die(str(exc))
 
-    if hub_serial:
-        _pull_factory_calibration(hub_serial)
+    identity = hub_serial or _arm_identity(arms)
+    if identity:
+        _pull_factory_calibration(identity)
 
     print()
     print("Setup complete.")
     if direct_found:
         print(f"  Left arm : {direct_left or 'off (no arm found)'}")
         print(f"  Right arm: {direct_right or 'off (no arm found)'}")
-    elif hub_serial:
+    if not direct_found and (hub_serial or arms.left):
         print(f"  Left arm : {_CAN_L}")
+    if not direct_found and (hub_serial or arms.right):
         print(f"  Right arm: {_CAN_R}")
     on_computer = {
         name: f" (the computer's {kernel})"
@@ -5145,7 +5932,16 @@ def _run_locked(args: object = None) -> None:
         print(f"  Chest    : {_CAN_C}{on_computer.get(_CAN_C, '')} (Jelly lift)")
     elif lift_on_wheel_bus:
         print(f"  Lift     : {_CAN_B} (Jelly lift shares the wheel bus)")
-    if hub_serial or wheels_serial or chest_serial or direct_found or direct_jelly:
+    if (Path("/sys/class/net") / _CAN_H).exists():
+        print(f"  Head     : {_CAN_H} (pan and tilt motors, when a head is fitted)")
+    if (
+        hub_serial
+        or arms.serials
+        or wheels_serial
+        or chest_serial
+        or direct_found
+        or direct_jelly
+    ):
         print(f"  Startup  : {_CRON_SCRIPT} (runs at @reboot via root crontab)")
     if hub_serial or wheels_serial or chest_serial:
         print(

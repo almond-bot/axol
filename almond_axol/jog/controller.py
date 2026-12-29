@@ -252,7 +252,8 @@ _NO_TWIST = (0.0,) * 6
 
 @dataclass(frozen=True)
 class HoldCommand:
-    """What one source is holding: base velocity, lift direction, gripper jogs.
+    """What one source is holding: base velocity, lift direction, gripper jogs
+    and head turns (pan to the left and tilt up, each -1..1).
 
     ``left`` / ``right`` are each gripper's jog twist, ``(x, y, z, roll,
     pitch, yaw)`` in -1..1, in ``frame`` and scaled by ``speed`` (0..1).
@@ -266,6 +267,7 @@ class HoldCommand:
     right: tuple[float, ...] = _NO_TWIST
     frame: Frame = "torso"
     speed: float = 1.0
+    head: tuple[float, float] = (0.0, 0.0)
 
     @property
     def base(self) -> tuple[float, float, float, int]:
@@ -274,7 +276,7 @@ class HoldCommand:
 
     @property
     def engaged(self) -> bool:
-        return any(v != 0 for v in (*self.base, *self.left, *self.right))
+        return any(v != 0 for v in (*self.base, *self.left, *self.right, *self.head))
 
     @property
     def jogging(self) -> bool:
@@ -284,7 +286,8 @@ class HoldCommand:
     @property
     def intends(self) -> bool:
         """Whether someone is really driving: a base command or a gripper
-        jog past :data:`TAKEOVER_DEADZONE`, or a lift button."""
+        jog past :data:`TAKEOVER_DEADZONE`, or a lift button. Turning the
+        head is looking, not driving."""
         if self.lift != 0:
             return True
         if max(abs(self.vx), abs(self.vy), abs(self.wz)) >= TAKEOVER_DEADZONE:
@@ -704,6 +707,7 @@ class JogController(TwoArmMoves):
         arms: dict[str, Any] | None = None,
         frame: str = "torso",
         speed: float = 1.0,
+        head: Any = None,
     ) -> None:
         """Latch ``source``'s held controls.
 
@@ -711,6 +715,7 @@ class JogController(TwoArmMoves):
         the lift direction. ``arms`` maps ``"left"`` / ``"right"`` to that
         gripper's jog twist, ``(x, y, z, roll, pitch, yaw)`` in -1..1, in
         ``frame`` (``"torso"`` or ``"gripper"``), scaled by ``speed`` (0..1).
+        ``head`` is ``(pan, tilt)``, each -1..1, positive left and up.
 
         Each connected page is its own source. Everything follows the source
         that most recently started holding something, so a second page
@@ -730,6 +735,13 @@ class JogController(TwoArmMoves):
             if not _finite(speed):
                 raise JogError("The jog speed must be a finite number.")
             left, right = _twist(arms.get("left")), _twist(arms.get("right"))
+            head = (0.0, 0.0) if head is None else head
+            if (
+                not isinstance(head, (list, tuple))
+                or len(head) != 2
+                or not all(_finite(v) for v in head)
+            ):
+                raise JogError("A head jog needs two finite numbers: pan and tilt.")
         except JogError:
             self.release(source)
             raise
@@ -750,6 +762,7 @@ class JogController(TwoArmMoves):
                 right,
                 frame,  # type: ignore[arg-type]
                 max(0.0, min(1.0, float(speed))),
+                (clamp(head[0]), clamp(head[1])),
             ),
         )
 
@@ -2210,6 +2223,8 @@ class JogController(TwoArmMoves):
             }
         jogs = self._jogs
         robot = self._robot
+        # Optional on a robot: most have no motorized head.
+        head_state = getattr(robot, "head_state", None)
         arms = None
         if command is not None:
             arms = {
@@ -2233,10 +2248,12 @@ class JogController(TwoArmMoves):
             "tips": tips,
             "lift": robot.lift_state(),
             "base": robot.base_state(),
+            "head": None if head_state is None else head_state(),
             "hold": {
                 "active": hold is not None,
                 "drive": list((hold or _IDLE).base[:3]),
                 "lift": (hold or _IDLE).lift,
+                "head": list((hold or _IDLE).head),
                 "arms": {
                     "left": list((hold or _IDLE).left),
                     "right": list((hold or _IDLE).right),

@@ -1144,7 +1144,8 @@ COMMANDS: dict[str, CommandDef] = {
         "motor.set-zero-pos",
         "motor.set-zero-pos",
         "Set zero position",
-        "Set a motor's zero, or walk every joint with guided end-stop zeroing.",
+        "Set a motor's zero, or walk every joint of an arm or the head with guided "
+        "end-stop zeroing.",
         "Calibrate",
         "argparse",
         _argparse_loader("..cli.motor.set_zero_pos"),

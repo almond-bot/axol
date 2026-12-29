@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from lerobot.teleoperators.config import TeleoperatorConfig
 
 from ...kinematics.config import KinematicsConfig
+from ...robot.head import HeadConfig
 from ...robot.jelly import JellyConfig
 from ...teleop.config import VRTeleopConfig
 from ...vr.config import VRServerConfig
@@ -29,6 +30,10 @@ class AxolVRTeleopConfig(TeleoperatorConfig):
                             the base/lift during a session, but Jelly state is
                             never recorded into the dataset and policies never
                             control it.
+        head:               The motorized head, used when its motors answer (see
+                            :func:`~almond_axol.robot.head.detect_head`). It
+                            turns with the operator's headset. Its angles are
+                            recorded in their own columns, never in the action.
         has_gripper:        Whether the robot has grippers. ``False`` (the
                             gripperless SKU) drops the gripper keys from the
                             emitted actions so they match the robot's action
@@ -44,5 +49,6 @@ class AxolVRTeleopConfig(TeleoperatorConfig):
     kinematics_config: KinematicsConfig = field(default_factory=KinematicsConfig)
     vr_server_config: VRServerConfig = field(default_factory=VRServerConfig)
     jelly: JellyConfig = field(default_factory=JellyConfig)
+    head: HeadConfig = field(default_factory=HeadConfig)
     has_gripper: bool = True
     record_raw_tcp: bool = False

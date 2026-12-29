@@ -247,7 +247,7 @@ class CanSetupAssignmentTest(unittest.TestCase):
             [("wait", "AXOL"), ("wait", "MANTIS"), ("detect", "MANTIS")],
         )
         resolve.assert_called_once_with()
-        apply_setup.assert_called_once_with("AXOL", None, None)
+        apply_setup.assert_called_once_with("AXOL", None, None, arms=None)
         configure_mantis.assert_called_once_with("MANTIS")
 
     def test_axol_pin_is_not_preserved_when_serial_now_enumerates_single(self) -> None:
@@ -518,13 +518,16 @@ class CanSetupAssignmentTest(unittest.TestCase):
         text = setup._cron_script_text()
         self.assertIn(f'if [ "${{1:-}}" = "{setup._ONLY_DOWN_ARG}" ]; then', text)
         # The arm pair is skipped only when both halves are already up, and
-        # each Jelly bus is skipped on its own.
+        # the wheel, chest and head buses are each skipped on their own.
         self.assertIn(
             f'if [ "${{ONLY_DOWN}}" = "1" ] && is_up {setup.CAN_LEFT} '
             f"&& is_up {setup.CAN_RIGHT}; then",
             text,
         )
-        self.assertIn(f"for IFACE in {setup.CAN_BASE} {setup.CAN_CHEST}; do", text)
+        self.assertIn(
+            f"for IFACE in {setup.CAN_BASE} {setup.CAN_CHEST} {setup.CAN_HEAD}; do",
+            text,
+        )
         self.assertIn('if [ "${ONLY_DOWN}" = "1" ] && is_up "${IFACE}"; then', text)
         # Mantis has no Jelly section at all.
         self.assertNotIn(setup.CAN_BASE, setup._cron_script_text(setup._MANTIS_PROFILE))
@@ -2114,13 +2117,18 @@ class IdentifyAdapterTest(unittest.TestCase):
             setup._probe_wheels(setup.CAN_BASE)
 
         match = captured["match"]
-        reply = bytes([0x02, 0x00, 0x33, 60, 0, 0, 0, 0])
-        self.assertTrue(match(0x12, reply))
+        reply = bytes([0x03, 0x00, 0x33, 60, 0, 0, 0, 0])
+        self.assertTrue(match(0x13, reply))
         self.assertFalse(match(setup._JELLY_STATUS_ID, reply))
         self.assertFalse(match(0x11, reply))
+        # The head's pan and tilt motors are Damiaos at 0x01 and 0x02: they
+        # never make a bus the wheels'.
+        for motor_id in (0x01, 0x02):
+            head = bytes([motor_id, 0x00, 0x33, 60, 0, 0, 0, 0])
+            self.assertFalse(match(0x10 + motor_id, head))
         self.assertEqual(
             [can_id for can_id, _data in captured["frames"]],
-            [setup._DAMIAO_CFG_ID] * 4,
+            [setup._DAMIAO_CFG_ID] * 2,
         )
 
 

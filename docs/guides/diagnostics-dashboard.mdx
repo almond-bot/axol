@@ -56,7 +56,7 @@ The buttons above the motor cards run these commands:
 
 In these tools, **Bus** picks the motor's arm. For a motor on a test stand, pick its CAN interface, such as `can0`, instead.
 
-**Set zero position** has two tabs. **Specific motor** zeroes one motor. **Guided** zeroes a whole arm, so it shows **Arm** in place of **Bus** and lists only the left and right arms. Pick one before you press **Run**. See [`motor.set-zero-pos`](/cli/motor-set-zero-pos#from-the-control-panel) for the steps.
+**Set zero position** has three tabs. **Specific motor** zeroes one motor. **Guided** zeroes a whole arm, so it shows **Arm** in place of **Bus** and lists only the left and right arms. **Head** zeroes the motorized head. Pick one before you press **Run**. See [`motor.set-zero-pos`](/cli/motor-set-zero-pos#from-the-control-panel) for the steps.
 
 Mantis grippers calibrate themselves, so Mantis has no zeroing. To restore a saved configuration file, run [`motor.restore-config`](/cli/motor-restore-config) in a terminal.
 
@@ -126,7 +126,7 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 
 | Test | What it does |
 |---|---|
-| **Arm cycle** ([`diag.arm-cycle`](/cli/diag-arm-cycle)) | Moves every joint through its full range of motion in a loop. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. It also streams every camera and fails the test if a camera stops. |
+| **Arm cycle** ([`diag.arm-cycle`](/cli/diag-arm-cycle)) | Moves every joint through its full range of motion in a loop. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. It also streams every camera and fails the test if a camera stops. After the first cycle it checks the torque of the shoulders and elbows, and corrects a motor that is set up wrong. |
 | **Lift cycle** ([`diag.lift-cycle`](/cli/diag-lift-cycle)) | Runs the lift up and down on a mounted Axol. Axol only. |
 | **Base cycle** ([`diag.base-cycle`](/cli/diag-base-cycle)) | Drives Jelly up to 0.5 m in each direction, turns it both ways and runs the lift up and down. Jelly only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |

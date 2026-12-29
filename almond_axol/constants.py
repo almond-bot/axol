@@ -37,6 +37,11 @@ CAN_BASE = "can_alm_axol_b"
 # interface does not exist and the lift driver uses CAN_BASE — see
 # almond_axol.robot.lift.resolve_lift_channel.
 CAN_CHEST = "can_alm_axol_c"
+# The motorized head's bus: two Damiao J4310 motors, pan at 0x01 and tilt at
+# 0x02 (see almond_axol/robot/head.py). It is channel 2 of an Almond CAN Hub
+# rev 2. The name exists on every such hub, head fitted or not, so its presence
+# alone does not mean there is a head: detect_head() asks the motors.
+CAN_HEAD = "can_alm_axol_h"
 
 # CAN bring-up script written by `axol can.setup`. Runs at boot and on adapter
 # hotplug, and is also the sanctioned way to reset the interfaces at runtime:

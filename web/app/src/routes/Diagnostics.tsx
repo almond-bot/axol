@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { ArmIdentifyDialog, IdentifyArmsRow } from "@/components/arm-identify-dialog"
+import { offersArmIdentification, useArmIdentificationDialog } from "@/lib/arm-identification"
 import { discoveryNeedsRecheck, discoveryNotice, useSettledDiscovery } from "@/lib/hardware-status"
 import { Navigate, useLocation, useNavigate } from "react-router-dom"
 import {
@@ -229,6 +231,8 @@ export default function Diagnostics() {
   )
   const [canProfiles, setCanProfiles] = useState<CanProfileInventory | null>(null)
   const [canDiscovery, setCanDiscovery] = useState<CanDiscoveryState | null>(null)
+  // Each arm is on its own CAN adapter. Never true with an Axol Hub.
+  const [canIdentifyArms, setCanIdentifyArms] = useState(false)
   const [canServerInstanceId, setCanServerInstanceId] = useState<string | null>(null)
   const canServerInstanceIdRef = useRef<string | null>(null)
   const previousCanServerInstanceIdRef = useRef<string | null>(null)
@@ -261,6 +265,7 @@ export default function Diagnostics() {
     canServerInstanceIdRef.current = instanceId
     setCanServerInstanceId(instanceId)
     setCanDiscovery(inventory.discovery ?? null)
+    setCanIdentifyArms(inventory.canIdentifyArms === true)
     setCanDevices(inventory.devices ?? null)
     if (inventory.profiles) {
       setCanProfiles(inventory.profiles)
@@ -729,6 +734,10 @@ export default function Diagnostics() {
   const settledCanDiscovery = useSettledDiscovery(canDiscovery)
   const canDiscoveryNeedsRetry = discoveryNeedsRecheck(settledCanDiscovery)
   const hardwareNotice = discoveryNotice(settledCanDiscovery)
+  const armIdentification = useArmIdentificationDialog(
+    settledCanDiscovery,
+    canServerInstanceId ?? ""
+  )
   const canDiscoveryChecking = canDiscoveryRetryBusy || canDiscovery?.status === "running"
   const retryCanIdentification = useCallback(async () => {
     if (canDiscoveryRetryBusy) return
@@ -1139,7 +1148,7 @@ export default function Diagnostics() {
           description:
             "Set one motor's zero to its current position and save it to flash. " +
             "Damiao motors need a power cycle afterwards.",
-          hideKeys: ["guided", "joints"],
+          hideKeys: ["guided", "joints", "head"],
         },
         {
           key: "guided",
@@ -1151,7 +1160,17 @@ export default function Diagnostics() {
             "for Continue. On Jelly with a safety board, after the last joint it asks you " +
             "to press Power-cycle Axol so the new wrist zeros take effect.",
           presetArgs: { guided: true },
-          hideKeys: ["id", "type"],
+          hideKeys: ["id", "type", "head"],
+        },
+        {
+          key: "head",
+          label: "Head",
+          description:
+            "Zero the motorized head against two of its end stops: left for pan and " +
+            "down for tilt. Each step shows instructions and waits for Continue. Turn " +
+            "Axol's power off and on afterwards so the new zeros take effect.",
+          presetArgs: { head: true, guided: true },
+          hideKeys: ["arm", "channel", "id", "type", "joints"],
         },
       ],
     },
@@ -1318,6 +1337,15 @@ export default function Diagnostics() {
               </div>
             )}
 
+            {serverOk && settledCanDiscovery?.status === "identify_arms" && hardwareNotice && (
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.05] p-3">
+                <p className="min-w-0 flex-1 text-sm text-amber-100/80">{hardwareNotice.text}</p>
+                <Button variant="outline" size="sm" onClick={armIdentification.show}>
+                  Identify arms
+                </Button>
+              </div>
+            )}
+
             {/* Robot link gate */}
             {robot && robot.state === "disconnected" && (
               <div className="flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] p-3">
@@ -1397,6 +1425,9 @@ export default function Diagnostics() {
                 batteryPacks={batteryPacks}
                 onBatteryPacks={setBatteryPacks}
               />
+              {serverOk && offersArmIdentification(canIdentifyArms, settledCanDiscovery) && (
+                <IdentifyArmsRow onIdentify={armIdentification.show} />
+              )}
             </PageSection>
 
             {/* Motor status */}
@@ -1680,6 +1711,11 @@ export default function Diagnostics() {
           />
         )}
       </AppShell>
+
+      <ArmIdentifyDialog
+        open={serverOk && armIdentification.open}
+        onClose={armIdentification.close}
+      />
 
       {/* Per-motor service tool dialog (CAN ID / zero / config / firmware) */}
       {openTool && openToolSpec && (

@@ -99,7 +99,9 @@ def _status_line(jelly: Jelly, engaged: bool) -> str:
     if (status := jelly.lift_status) is not None:
         pct = status.height_percent
         height = f" {pct:.1f}%" if pct is not None else " ---"
-        if status.stall_fault:
+        if status.legs_uneven:
+            height += " LEGS UNEVEN"
+        elif status.stall_fault:
             height += " STALL"
     warn = "  [CMD ERR]" if jelly.send_failed else ""
     if jelly.wheel_fault:

@@ -131,6 +131,8 @@ class _RobotLink:
         self._snap_deg = float(snap_deg)
         self.enabled = False
         self._pose = [0.0, 0.0, 0.0]
+        # The motorized head (jog.head.HeadJog), shared with the arbiter.
+        self.head: Any = None
         # Reads the arms' measured joints (TeleopArbiter.bind_measured).
         self.read_arms: Callable[[], tuple[np.ndarray, np.ndarray] | None] | None = None
 
@@ -204,6 +206,9 @@ class _RobotLink:
         if self.jelly is None or not self.jelly.has_wheels:
             return None
         return full_speed(self.jelly.config)
+
+    def head_state(self) -> dict[str, Any] | None:
+        return None if self.head is None else self.head.state()
 
     def lift_state(self) -> dict[str, Any] | None:
         from ..jog.sim import LIFT_FULL_TRAVEL_S
@@ -299,11 +304,15 @@ class TeleopArbiter:
                              Jelly with its wheels off).
         """
         from ..jog.controller import JogController
+        from ..jog.head import HeadJog
         from ..jog.servo import JogLimits
         from ..jog.settle_log import SettleLog
 
         page = page or PagePlanConfig()
         self._link = _RobotLink(jelly, mode=mode, has_arms=has_arms, snap_deg=snap_deg)
+        # The motorized head, once the session has it running (bind_head).
+        self._head = HeadJog()
+        self._link.head = self._head
         self.controller: JogController = JogController(
             self._link,
             planner_factory,
@@ -357,6 +366,18 @@ class TeleopArbiter:
         """Attach what reads the arms' measured joints (``VRTeleop``), so a
         page move settles on its target."""
         self._link.read_arms = read
+
+    def bind_head(self, head: Any | None) -> None:
+        """The session's running motorized head, or None without one."""
+        self._head.head = head
+
+    def center_head(self) -> None:
+        """Turn the head back to straight ahead."""
+        from ..jog.controller import JogError
+
+        if self._head.state() is None:
+            raise JogError("The head is not connected.")
+        self._head.center()
 
     def bind_motors(self, motors: Any) -> None:
         """Attach the session's Motors switch (``VRTeleop``: ``motors_state``,
@@ -447,6 +468,7 @@ class TeleopArbiter:
                     hold, started, watched=self._headset_connected()
                 )
                 self._link.drive(base, elapsed, exact=navigating)
+                self._head.jog((0.0, 0.0) if hold is None else hold.head)
                 if tick % tips_every == 0:
                     controller.refresh_tips()
                 if tick % feed_every == 0:
@@ -455,6 +477,7 @@ class TeleopArbiter:
                 await asyncio.sleep(max(0.0, period - (time.monotonic() - started)))
         finally:
             self._link.drive(None, 0.0)
+            self._head.jog((0.0, 0.0))
 
     def _publish_base(self, feed: Any) -> None:
         pose = self._link.base_pose()
@@ -643,11 +666,12 @@ class TeleopArbiter:
         arms: dict[str, Any] | None = None,
         frame: str = "torso",
         speed: float = 1.0,
+        head: Any = None,
     ) -> None:
         """Latch ``source``'s held controls.
 
         A gripper jog held while the headset drives the arms is refused; the
-        drive pad and the lift in the same hold still work.
+        drive pad, the lift and the head in the same hold still work.
         """
         jogging = bool(arms) and any(
             isinstance(twist, list | tuple) and any(v != 0 for v in twist)
@@ -657,10 +681,12 @@ class TeleopArbiter:
         if blocker is not None:
             from ..jog.controller import JogError
 
-            self.controller.hold(vx, vy, wz, lift, source, frame=frame, speed=speed)
+            self.controller.hold(
+                vx, vy, wz, lift, source, frame=frame, speed=speed, head=head
+            )
             raise JogError(blocker)
         self.controller.hold(
-            vx, vy, wz, lift, source, arms=arms, frame=frame, speed=speed
+            vx, vy, wz, lift, source, arms=arms, frame=frame, speed=speed, head=head
         )
 
     def release(self, source: str = "page") -> None:

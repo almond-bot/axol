@@ -27,6 +27,8 @@ from typing import Any
 
 import numpy as np
 
+from ...robot.head import AXES as HEAD_AXES
+from ...robot.head import JOINT_NAMES as HEAD_JOINT_NAMES
 from . import messages
 from .mounts import EpisodeFrames, joint_offsets, mounted_joints, resolve
 from .odometry import XDriveOdometry
@@ -223,6 +225,8 @@ class EpisodeRecording:
         self._cmd_wheels: tuple[float, ...] | None = None
         self._vr_key: float | None = None
         self._base_command_id: float | None = None
+        self._head_t: float | None = None
+        self._head_command_id: float | None = None
         self.imu_samples: dict[str, int] = {}
         self._imu_last: dict[str, float] = {}
         # Application times from the joint feed: per arm, target seq -> perf.
@@ -626,6 +630,7 @@ class EpisodeRecording:
                     )
         self._teleop(row, ts)
         self._jelly(row, ts)
+        self._head(row, ts)
 
     def _teleop(self, row: np.ndarray, tick_ts: float) -> None:
         seq = self._col(row, "vr.seq")
@@ -645,6 +650,14 @@ class EpisodeRecording:
                 f"/teleop/{side}/pose",
                 "geometry_msgs/PoseStamped",
                 messages.pose_stamped(stamp, self.frame(VR_FRAME), pose),
+                stamp,
+            )
+        gaze = [self._col(row, f"vr.head.{axis}") for axis in POSE_AXES]
+        if all(math.isfinite(v) for v in gaze):
+            self.file.write(
+                "/teleop/head/pose",
+                "geometry_msgs/PoseStamped",
+                messages.pose_stamped(stamp, self.frame(VR_FRAME), gaze),
                 stamp,
             )
         axes = [self._col(row, f"vr.{name}") for name in VR_AXES]
@@ -750,6 +763,42 @@ class EpisodeRecording:
                     ),
                     stamp,
                 )
+
+    def _head(self, row: np.ndarray, tick_ts: float) -> None:
+        """The motorized head's readings and setpoints, one message each."""
+        names = [HEAD_JOINT_NAMES[axis] for axis in HEAD_AXES]
+
+        def pair(suffix: str) -> list[float]:
+            return [self._col(row, f"head.{axis}{suffix}") for axis in HEAD_AXES]
+
+        t = self._col(row, "head.t")
+        if math.isfinite(t) and (
+            self._head_t is None or abs(t - self._head_t) > _SAME_SAMPLE_S
+        ):
+            position = pair("")
+            if all(math.isfinite(v) for v in position):
+                self._head_t = t
+                stamp = self.stamp(t)
+                self.file.write(
+                    "/head/joint_states",
+                    "sensor_msgs/JointState",
+                    messages.joint_state(
+                        stamp, names, position, pair("_vel"), pair("_trq")
+                    ),
+                    stamp,
+                )
+        command_id = self._col(row, "head.cmd_id")
+        if math.isfinite(command_id) and command_id != self._head_command_id:
+            self._head_command_id = command_id
+            issued = self._col(row, "head.cmd_t")
+            stamp = self.stamp(issued if math.isfinite(issued) else tick_ts)
+            target = [self._col(row, f"head.cmd_{axis}") for axis in HEAD_AXES]
+            self.file.write(
+                "/head/joint_command",
+                "sensor_msgs/JointState",
+                messages.joint_state(stamp, names, target),
+                stamp,
+            )
 
     def _wheel_sample(
         self, t: float, positions: np.ndarray, speeds: np.ndarray

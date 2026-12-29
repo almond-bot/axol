@@ -21,6 +21,8 @@ import {
 } from "react"
 import {
   ArrowDown,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   ChevronDown,
   CircleQuestionMark,
@@ -97,6 +99,7 @@ import { useToast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
 import {
   cancelJogMove,
+  centerHead,
   combineHold,
   describePlanError,
   DRIVE_KEYS,
@@ -121,6 +124,7 @@ import {
   useJogLink,
   viewState,
   withArmJog,
+  type HeadTurn,
   type JogArm,
   type JogFrame,
   type JogHold,
@@ -585,6 +589,7 @@ function RobotStatus({
   const planSides = (["left", "right"] as const).filter((side) => planParts[side])
   const lift = state?.lift
   const base = state?.base
+  const head = state?.head
   const row = "contents"
   const name = "text-white/50"
   const value = "text-right font-mono text-white/80 tabular-nums"
@@ -673,6 +678,20 @@ function RobotStatus({
             <span className={value}>
               {base ? base.command.map((c) => `${Math.round(c * 100)}`).join(" / ") + " %" : "–"}
             </span>
+            {head && (
+              <>
+                <span className={name}>Head pan / tilt</span>
+                <span data-testid="status-head" className={value}>
+                  {deg(head.pan)} / {deg(head.tilt)}
+                </span>
+              </>
+            )}
+            {head?.fault && (
+              <span className="col-span-2 text-amber-300">
+                <Zap className="mr-1 inline size-3.5" />
+                The head stopped. {head.fault}
+              </span>
+            )}
             {base?.fault && (
               <span className="col-span-2 text-amber-300">
                 <Zap className="mr-1 inline size-3.5" />A wheel is faulted.
@@ -762,6 +781,7 @@ export default function TeleopWorkspace({
   const pad = useRef<Vec3>([0, 0, 0])
   const turn = useRef<-1 | 0 | 1>(0)
   const lift = useRef<-1 | 0 | 1>(0)
+  const headTurn = useRef<HeadTurn>([0, 0])
   const armJog = useRef<JogTwist>([...NO_TWIST])
   // The drive keys held down, and what a game controller asks for (unscaled).
   const keys = useRef(new Set<string>())
@@ -790,7 +810,10 @@ export default function TeleopWorkspace({
       driveSpeed
     )
     const twist = armJog.current.some((v) => v !== 0) ? armJog.current : stickTwist.current
-    holdRef.current = withArmJog(base, arm, twist, jogFrame, jogSpeed)
+    holdRef.current = {
+      ...withArmJog(base, arm, twist, jogFrame, jogSpeed),
+      head: headTurn.current,
+    }
     setOtherDrive((shown) =>
       shown.pad[0] === other.pad[0] &&
       shown.pad[1] === other.pad[1] &&
@@ -811,12 +834,13 @@ export default function TeleopWorkspace({
   } = useJogLink(true, holdRef)
 
   // Let go of everything when the window loses focus: a missed pointer-up
-  // must never leave the base, lift or an arm running.
+  // must never leave the base, lift, head or an arm running.
   useEffect(() => {
     const releaseAll = () => {
       pad.current = [0, 0, 0]
       turn.current = 0
       lift.current = 0
+      headTurn.current = [0, 0]
       armJog.current = [...NO_TWIST]
       keys.current.clear()
       stick.current = NO_DRIVE
@@ -1197,13 +1221,21 @@ export default function TeleopWorkspace({
   const armLimited = Boolean(state?.armJog?.[arm]?.limited)
   const canDrive = running && Boolean(baseState)
   const canLift = running && Boolean(liftState)
+  const headState = state?.head ?? null
+  const canTurnHead =
+    running && headState !== null && headState.powered !== false && !headState.fault
+  const turnHead = (turn: HeadTurn) => (held: boolean) => {
+    headTurn.current = held ? turn : [0, 0]
+    pushHold()
+  }
   // A connected controller: its id, "" for one without the standard layout,
   // or null; and what its sticks control.
   const [gamepad, setGamepad] = useState<string | null>(null)
   const [gamepadMode, setGamepadMode] = useState<GamepadMode>("drive")
 
   // The controls, one tab at a time. The keyboard and a controller work on
-  // every tab. The lift and the base only exist on Axol on Jelly.
+  // every tab. The lift and the base only exist on Axol on Jelly, and the
+  // head only where one is attached.
   const controlTabs: { key: ControlTab; label: string }[] = [
     { key: "arm", label: "Arm" },
     { key: "jog", label: "Jog" },
@@ -1213,6 +1245,7 @@ export default function TeleopWorkspace({
           { key: "drive" as const, label: "Drive" },
         ]
       : []),
+    ...(headState ? [{ key: "head" as const, label: "Head" }] : []),
     // Driving to waypoints needs the lidar. Without a saved map the tab
     // says how to choose or make one.
     ...(robotModel === "mobile" && lidarAvailable
@@ -2503,6 +2536,56 @@ export default function TeleopWorkspace({
                   </div>
                 )}
 
+                {shownTab === "head" && headState && (
+                  <div
+                    role="tabpanel"
+                    aria-label="Head"
+                    className="flex flex-col gap-4 select-none compact:gap-3"
+                  >
+                    <p className="text-xs text-white/50">
+                      {headState.powered === false
+                        ? "Turn on Motors to move the head."
+                        : "Hold a button to turn the head. It stops when you let go."}
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <HoldButton
+                        label="Left"
+                        icon={<ArrowLeft />}
+                        disabled={!canTurnHead}
+                        onHold={turnHead([1, 0])}
+                      />
+                      <HoldButton
+                        label="Right"
+                        icon={<ArrowRight />}
+                        disabled={!canTurnHead}
+                        onHold={turnHead([-1, 0])}
+                      />
+                      <HoldButton
+                        label="Up"
+                        icon={<ArrowUp />}
+                        disabled={!canTurnHead}
+                        onHold={turnHead([0, 1])}
+                      />
+                      <HoldButton
+                        label="Down"
+                        icon={<ArrowDown />}
+                        disabled={!canTurnHead}
+                        onHold={turnHead([0, -1])}
+                      />
+                    </div>
+                    <Button
+                      variant="outline"
+                      disabled={!canTurnHead}
+                      onClick={() =>
+                        centerHead().catch((error: Error) => toast.error(error.message))
+                      }
+                    >
+                      <House />
+                      Look straight ahead
+                    </Button>
+                  </div>
+                )}
+
                 {shownTab === "drive" && (
                   <div
                     role="tabpanel"
@@ -2635,9 +2718,9 @@ export default function TeleopWorkspace({
   )
 }
 
-type ControlTab = "arm" | "jog" | "lift" | "drive" | "navigate"
+type ControlTab = "arm" | "jog" | "lift" | "drive" | "head" | "navigate"
 const CONTROL_TAB_KEY = "axolTeleopTab"
-const CONTROL_TABS: readonly string[] = ["arm", "jog", "lift", "drive", "navigate"]
+const CONTROL_TABS: readonly string[] = ["arm", "jog", "lift", "drive", "head", "navigate"]
 
 function loadControlTab(): ControlTab {
   const saved = loadSetting(CONTROL_TAB_KEY, "axolJogTab")

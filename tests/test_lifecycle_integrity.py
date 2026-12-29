@@ -166,7 +166,7 @@ class CollectDataAffinityIntegrityTest(unittest.TestCase):
                 name="test-robot",
             )
             robot.get_joint_observation.return_value = {}
-            teleop = Mock(cart=None)
+            teleop = Mock(cart=None, head=None)
             recorder = Mock(pid=None)
             diag = Mock()
             diag.start.side_effect = KeyboardInterrupt("diagnostic start interrupted")

@@ -49,7 +49,8 @@ class LiveSettingDef:
         min / max / step: Range and increment for ``"number"``.
         unit: Display unit for ``"number"`` (``"Nm"``, ``"×"``, ``"rev/s"``…).
         source: ``"core"`` (applied through :meth:`VRTeleopCore.set_live`) or
-            ``"robot"`` (applied to the robot object by :class:`LiveSettings`).
+            ``"robot"`` (applied to the robot object by :class:`LiveSettings`)
+            or ``"head"`` (applied to the motorized head).
         group: The section the control panel files it under (``"Arms"``,
             ``"Haptics"``, ``"Box mode"``).
         requires: Key of a boolean setting this one only matters under; the
@@ -65,12 +66,22 @@ class LiveSettingDef:
     max: float | None = None
     step: float | None = None
     unit: str = ""
-    source: Literal["core", "robot"] = "core"
+    source: Literal["core", "robot", "head"] = "core"
     group: str = "Arms"
     requires: str | None = None
 
 
 LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
+    LiveSettingDef(
+        key="head_follow",
+        label="Head follows you",
+        type="boolean",
+        help=(
+            "Axol's head turns with your headset. Turn off to keep it looking "
+            "straight ahead."
+        ),
+        source="head",
+    ),
     LiveSettingDef(
         key="box_mode",
         group="Box mode",
@@ -362,6 +373,8 @@ class LiveSettings:
             else — the sim — hides the robot-side settings).
         publish: Callback ``(snapshot: dict) -> None`` that ships the
             ``settings`` message to clients and stores it for late joiners.
+        head: The session's motorized head, or ``None``, which hides its
+            setting.
     """
 
     def __init__(
@@ -369,10 +382,12 @@ class LiveSettings:
         core: VRTeleopCore,
         robot: object,
         publish: Callable[[dict[str, Any]], None],
+        head: Any = None,
     ) -> None:
         self._core = core
         self._robot = robot
         self._publish = publish
+        self._head = head
 
     def set_robot(self, robot: object) -> None:
         """Attach (or swap) the robot the robot-side settings act on.
@@ -381,6 +396,11 @@ class LiveSettings:
         so clients pick up the newly available knobs.
         """
         self._robot = robot
+        self.announce()
+
+    def set_head(self, head: Any) -> None:
+        """Attach or drop (``None``) the motorized head, and re-announce."""
+        self._head = head
         self.announce()
 
     # -- Robot-side accessors ----------------------------------------------
@@ -404,6 +424,8 @@ class LiveSettings:
         return callable(getattr(self._robot, "set_spring_caps", None))
 
     def _hidden(self, d: LiveSettingDef) -> bool:
+        if d.key == "head_follow":
+            return self._head is None
         if d.key.startswith("box_") and not self._core.box_available:
             # Box mode exists only with the parcel gripper.
             return True
@@ -440,7 +462,9 @@ class LiveSettings:
         for d in LIVE_SETTINGS:
             if self._hidden(d):
                 continue
-            if d.key == "gripper_torque":
+            if d.key == "head_follow":
+                vals[d.key] = bool(self._head.follow)
+            elif d.key == "gripper_torque":
                 arms = [a for a in self._arms() if a._arm_config.gripper is not None]
                 if not arms:
                     continue
@@ -483,6 +507,10 @@ class LiveSettings:
             coerced = not bool(self.values().get(d.key))
         else:
             coerced = self._coerce(d, value)
+        if d.key == "head_follow":
+            self._head.set_follow(coerced)
+            self.announce()
+            return
         if d.key == "gripper_torque":
             arms = [a for a in self._arms() if a._arm_config.gripper is not None]
             for arm in arms:

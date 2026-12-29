@@ -433,6 +433,12 @@ def check(path: Path) -> list[Result]:
             n = len(s.times.get(topic, []))
             add(True if n else None, topic, f"{n} messages")
 
+    # Motorized head.
+    if robot.get("motorized_head") == "yes":
+        for topic in ("/head/joint_states", "/head/joint_command"):
+            n = len(s.times.get(topic, []))
+            add(n > 0, topic, f"{n} messages")
+
     # Metadata.
     for record, key in (
         ("episode", "task"),

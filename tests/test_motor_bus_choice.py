@@ -86,6 +86,12 @@ class OffArmLaunchTest(unittest.TestCase):
             with self.subTest(args):
                 self.assertFalse(self._off_arm(args))
 
+    def test_the_head_skips_the_arm_survey_except_on_an_arm_bus(self) -> None:
+        self.assertTrue(self._off_arm({"head": True, "guided": True}))
+        self.assertTrue(self._off_arm({"head": True, "channel": "can0", "id": 1}))
+        self.assertFalse(self._off_arm({"head": True, "channel": "can9"}))
+        self.assertFalse(self._off_arm({"head": False, "guided": True}))
+
     def test_only_listed_commands_qualify(self) -> None:
         self.assertFalse(self._off_arm({"channel": "can0"}, "diag.arm-cycle"))
 

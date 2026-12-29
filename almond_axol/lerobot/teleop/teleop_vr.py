@@ -55,6 +55,7 @@ from lerobot.utils.decorators import check_if_already_connected, check_if_not_co
 from ... import progress
 from ...constants import AxolModel, Joint
 from ...robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
+from ...robot.head import Head, enable_or_warn, head_for_session
 from ...robot.jelly import Jelly, detect_jelly
 from ...settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
 from ...teleop.core import (
@@ -90,6 +91,9 @@ class AxolVRTeleop(Teleoperator):
 
     config_class = AxolVRTeleopConfig
     name = "axol_vr"
+
+    # The motorized head, or None without one.
+    _head: Head | None = None
 
     def __init__(self, config: AxolVRTeleopConfig) -> None:
         super().__init__(config)
@@ -133,6 +137,14 @@ class AxolVRTeleop(Teleoperator):
         jelly_cfg = detect_jelly(config.jelly)
         self._jelly: Jelly | None = Jelly(jelly_cfg) if jelly_cfg is not None else None
 
+        # The motorized head, when one is attached (see detect_head). A Mantis
+        # rig has none, and its operator's own head is not the robot's.
+        self._head: Head | None = (
+            None
+            if config.vr_teleop_config.absolute_mode
+            else head_for_session(config.head)
+        )
+
         # Enabling Jelly means this is the mobile Axol: the IK solver and the
         # headset overlay use its URDF unless the kinematics config names one.
         # Written back so the session's config records the version it ran.
@@ -175,7 +187,7 @@ class AxolVRTeleop(Teleoperator):
         # headset HUD / control panel. This teleoperator never holds the robot
         # (LeRobot owns it), so the robot-side knobs (grip force) stay hidden
         # here unless the owner hands it over via ``live_settings.set_robot``.
-        self._live = LiveSettings(self._core, None, self._publish_settings)
+        self._live = LiveSettings(self._core, None, self._publish_settings, self._head)
         # The robot whose measured joints feed box mode's squeeze lean (see
         # VRTeleopCore.run_ik_loop / measured_arms); collect-data sets it
         # once it owns the hardware. None (the default) adds no lean.
@@ -252,6 +264,15 @@ class AxolVRTeleop(Teleoperator):
         from ``action_features``: Jelly is never part of the dataset.
         """
         return self._jelly
+
+    @property
+    def head(self) -> Head | None:
+        """The motorized head when one is attached, else None.
+
+        It never appears in ``action_features``. Data collection records it in
+        its own columns (:mod:`almond_axol.recording.head_state`).
+        """
+        return self._head
 
     @property
     def live_settings(self) -> LiveSettings:
@@ -394,6 +415,12 @@ class AxolVRTeleop(Teleoperator):
             # lives here too — off the caller's synchronous control loop.
             progress.step("jelly")
             await self._jelly.enable()
+        if self._head is not None:
+            progress.step("head")
+            head = await enable_or_warn(self._head)
+            if head is None:
+                self._head = None
+                self._live.set_head(None)
 
         ctx = multiprocessing.get_context("spawn")
         parent_conn, child_conn = ctx.Pipe()
@@ -699,6 +726,12 @@ class AxolVRTeleop(Teleoperator):
             except BaseException as exc:
                 _logger.exception("Jelly disable failed")
                 hardware_failures.append(("jelly", exc))
+        if self._head is not None:
+            try:
+                await self._head.disable()
+            except BaseException as exc:
+                _logger.exception("head disable failed")
+                hardware_failures.append(("head", exc))
 
         thread = self._ik_thread
         thread_alive = False
@@ -1308,6 +1341,7 @@ class AxolVRTeleop(Teleoperator):
                 out,
                 self.measured_robot,
                 lift=self._jelly.lift_raised if self._jelly is not None else None,
+                head=self._head,
             )
             self._core.maybe_broadcast_haptics(self.measured_robot)
         # The core's output layout is fixed at (16,): left arm at [0:8], right
@@ -1486,6 +1520,11 @@ class AxolVRTeleop(Teleoperator):
                 sticks,
                 resetting=self._core.is_resetting or self._core.is_parking,
                 box_mode=self._core.box_mode,
+            )
+        if self._head is not None:
+            self._head.apply_vr_frame(
+                frame,
+                resetting=self._core.is_resetting or self._core.is_parking,
             )
 
         # Episode state transitions. Latch writes take _event_lock so they

@@ -53,6 +53,14 @@ A leg stalling mid-move sets the ``stall fault`` status flag and aborts the
 move. Any new motion command clears the fault and retries, so a host must
 not blindly re-send: :class:`Lift` latches the fault against the held
 direction and refuses to jog again until the operator releases to STOP.
+
+Firmware before v0.10 clears the stall on the next streamed JOG and restarts
+both legs: one jammed leg then lets the other run on alone and rack the frame.
+:class:`Lift` therefore asks for a status right before every JOG, while the
+flag is still up. As a backstop it watches ``drift`` (leg 1 - leg 2): it stops,
+and refuses to move the legs together, while they are :data:`MAX_DRIFT_COUNTS` or more apart. Releasing the
+control does not clear that; levelling the legs does. Position is the mean of
+the two legs and must not be trusted while they are apart.
 """
 
 from __future__ import annotations
@@ -139,13 +147,22 @@ TRAVEL_ARMS_M = 0.672
 # mm/s per stage.
 JOG_SPEED_ARMS_M_S = TRAVEL_ARMS_M * JOG_SPEED / TRAVEL_COUNTS
 
+# Legs this far apart (counts, ~7 mm) are racking the frame. Healthy legs stay
+# within a few counts; firmware v0.10+ stops at 100 by itself, and the status
+# frame saturates at 127.
+MAX_DRIFT_COUNTS = 120
+# Consecutive status frames that must agree before a drift reading counts: on
+# older firmware a leg that starts late can pass the limit for an instant.
+_DRIFT_FRAMES = 2
+
 # The firmware's jog deadman (s): a JOG not refreshed within it stops the legs.
 JOG_DEADMAN_S = 0.3
 
 # Motion-frame stream cadence while a command source is attached (JOG or
 # STOP every tick); must stay well inside the firmware's jog deadman.
 _JOG_RESEND_S = 0.05
-# Status poll cadence (broadcast is off — see the module docstring).
+# Status poll cadence while not jogging (broadcast is off — see the module
+# docstring). A jog polls on every motion frame.
 _STATUS_POLL_S = 0.2
 # Power telemetry poll cadence (polling mode only). The pack voltage moves
 # over minutes; this is plenty and adds one frame a second to the bus.
@@ -189,6 +206,18 @@ class LiftStatus:
     fw_trial: bool | None = None  # new firmware on trial, motion locked
     fw_updating: bool | None = None  # CAN firmware update, motion locked
     independent_homing: bool | None = None  # HOME mode 1 in progress
+    # v0.10 driver-state bit 7: the firmware refuses to move the legs together.
+    uneven_fault: bool | None = None
+
+    @property
+    def legs_uneven(self) -> bool:
+        """The legs are too far apart to be moved together (any firmware).
+
+        Always False while homing: the counts are not a height yet.
+        """
+        if self.homing:
+            return False
+        return bool(self.uneven_fault) or abs(self.drift) >= MAX_DRIFT_COUNTS
 
     @property
     def height_percent(self) -> float | None:
@@ -232,6 +261,7 @@ def decode_status(data: bytes) -> LiftStatus:
         independent_homing=(
             bool(driver_state & 0x40) if driver_state is not None else None
         ),
+        uneven_fault=(bool(driver_state & 0x80) if driver_state is not None else None),
     )
 
 
@@ -272,6 +302,10 @@ def power_under_load(power: PowerStatus, status: LiftStatus | None) -> bool:
     """Whether a power sample was taken while the legs drew current."""
     moving = status is not None and (status.moving or status.homing)
     return moving or max(power.leg_currents) > _LEG_LOAD_A
+
+
+class LegsUnevenError(RuntimeError):
+    """The lift's legs are too far apart to be moved together."""
 
 
 class Lift:
@@ -339,6 +373,8 @@ class Lift:
         # until the operator releases to STOP (see the module docstring).
         self._stall_dir = STOP
         self._stall_logged = False
+        self._uneven_frames = 0  # consecutive status frames with legs apart
+        self._uneven_logged = False
         self._status: LiftStatus | None = None
         self._last_status_monotonic: float | None = None
         self._status_timestamps: deque[float] = deque(maxlen=64)
@@ -383,6 +419,21 @@ class Lift:
     def status(self) -> LiftStatus | None:
         """The latest status frame, or None before the board first answers."""
         return self._status
+
+    @property
+    def legs_uneven(self) -> bool:
+        """True while the legs are apart: jogs and moves are refused."""
+        status = self._status
+        if status is None or not status.legs_uneven:
+            return False
+        return bool(status.uneven_fault) or self._uneven_frames >= _DRIFT_FRAMES
+
+    def _require_level_legs(self) -> None:
+        if self.legs_uneven:
+            raise LegsUnevenError(
+                "the lift's legs are at different heights, so moving them "
+                "together would twist the frame"
+            )
 
     @property
     def last_status_monotonic(self) -> float | None:
@@ -459,6 +510,8 @@ class Lift:
         # A Lift instance may be restarted; never let a previous connection's
         # status satisfy a new connection's readiness/freshness checks.
         self._status = None
+        self._uneven_frames = 0
+        self._uneven_logged = False
         self._last_status_monotonic = None
         self._status_timestamps.clear()
         self._power = None
@@ -650,11 +703,16 @@ class Lift:
         stops, which levels loose legs that start at different heights —
         only with the legs off the robot. Firmware before v0.9 ignores the
         mode and always homes the legs independently.
+
+        Homing together keeps the height difference and calls it level, so it
+        raises :class:`LegsUnevenError` while the legs are apart.
         """
         # Never let HOME implicitly supersede a jog or another one-shot move.
         await self.stop_motion()
         if before_send is not None:
             await before_send()
+        if not independent:
+            self._require_level_legs()
         self._one_shot_active = True
         try:
             mode = HOME_MODE_INDEPENDENT if independent else HOME_MODE_TOGETHER
@@ -679,7 +737,8 @@ class Lift:
         One-shot and not deadman-guarded (unlike jogging): the move runs to
         completion on its own. The firmware refuses it while unhomed — check
         ``status.homed`` first. Watch ``status.moving`` / ``status.pos_move``
-        for completion and ``status.stall_fault`` for an aborted move.
+        for completion and ``status.stall_fault`` for an aborted move. Raises
+        :class:`LegsUnevenError` while the legs are apart.
         """
         try:
             permille_value = operator.index(permille)
@@ -707,6 +766,7 @@ class Lift:
         # motion opcode is issued.
         if before_send is not None:
             await before_send()
+        self._require_level_legs()
         self._one_shot_active = True
         try:
             await self._send_required(_OP_SET_POS, struct.pack("<HH", permille, vmax))
@@ -814,7 +874,9 @@ class Lift:
 
     def _on_message(self, msg) -> None:  # noqa: ANN001 - can.Message, typed lazily
         if msg.arbitration_id == _ID_STATUS and len(msg.data) >= 6:
-            self._status = decode_status(bytes(msg.data))
+            status = decode_status(bytes(msg.data))
+            self._uneven_frames = self._uneven_frames + 1 if status.legs_uneven else 0
+            self._status = status
             received_at = time.monotonic()
             self._last_status_monotonic = received_at
             self._status_timestamps.append(received_at)
@@ -879,6 +941,36 @@ class Lift:
                     )
                 direction = STOP
 
+            # Backstop for a stall the flag did not show. Not re-armed by a release: one leg stays where it is, so
+            # every retry would rack the frame further.
+            if self.legs_uneven:
+                if not self._uneven_logged:
+                    self._uneven_logged = True
+                    _logger.error(
+                        "lift: the legs are at different heights (drift %+d "
+                        "counts) — stopped, and refusing to move them together. "
+                        "Inspect both columns before using the lift again",
+                        status.drift if status is not None else 0,
+                    )
+                if direction != STOP or (status is not None and status.pos_move):
+                    self._stop_requested = True
+                direction = STOP
+            else:
+                self._uneven_logged = False
+
+            # Ask for a status right before every JOG: firmware before v0.10
+            # clears its stall flag on the next JOG, so this is the only moment
+            # it can be read. A STOP never waits behind a poll.
+            polled = False
+            if (
+                self._status_period_ms == 0
+                and direction != STOP
+                and not self._stop_requested
+            ):
+                polled = True
+                next_poll = now + _STATUS_POLL_S
+                await self._send(_OP_GET_STATUS)
+
             if self._stop_requested:
                 delivered = await self._send(_OP_STOP)
                 if delivered is not False:
@@ -913,7 +1005,7 @@ class Lift:
             should_poll = self._status_period_ms == 0 or (
                 broadcast_stale and self._recover_stale_broadcasts
             )
-            if should_poll and now >= next_poll:
+            if should_poll and not polled and now >= next_poll:
                 next_poll = now + _STATUS_POLL_S
                 if broadcast_stale:
                     # CanBus deliberately drops sends while its interface is

@@ -46,6 +46,11 @@ The table below lists the common flags. Every field of the nested `axol`, `teleo
 | `--jelly.lift_channel <ch\|null>` | CAN interface for the lift. Default `null` uses `can_alm_axol_c` if it exists, otherwise the wheel bus `can_alm_axol_b`. |
 | `--jelly.imu BOOL` | Use the carrier board's IMU to hold Jelly's heading while driving straight (default: `false`). |
 | `--jelly.<field> VALUE` | Any other Jelly setting, such as `--jelly.max_speed` or the stick response curve `--jelly.stick_expo`. The full set is the `JellyConfig` dataclass, also shown under **Advanced** in the [control panel](/guides/control-panel#settings). |
+| `--head.enabled BOOL` | Drive the [motorized head](/guides/vr-interface#motorized-head) when it is attached (default: `true`). Control panel: **Head**. |
+| `--head.follow BOOL` | Turn the head with the headset (default: `true`). `false` keeps it looking straight ahead. Control panel: **Head follows you**. |
+| `--head.max_speed FLOAT` | Fastest the head turns, in deg/s (default: `180`). Control panel: **Head speed**. |
+| `--head.channel IFACE` | CAN interface of the head. Default: `can_alm_axol_h`, set by [`can.setup`](/cli/can-setup). |
+| `--head.simulate BOOL` | With `--sim`, add a simulated head (default: `false`). |
 | `--axol.left_stiffness S` | Left arm stiffness, from `0` (fully hand-guidable) to `1` (default, the tuned production gains). A scalar (`0.8`) or one value per joint (`[1.0,1.0,0.8,0.8,0.5,0.5,0.2]`). See [`AxolConfig.left_stiffness`](/api/robot). |
 | `--axol.right_stiffness S` | Same, for the right arm. |
 | `--axol.left.gripper.torque_limit FLOAT` | Max torque (Nm) for the left gripper (default: 0.5, at most 5). Use `right` for the right gripper. |

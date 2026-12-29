@@ -13,6 +13,7 @@ everywhere without being re-entered:
   skips it; ``--settings_path PATH`` reads a different settings file.
 - The SDK constructors (:class:`~almond_axol.robot.Axol`,
   :class:`~almond_axol.robot.Mantis`, :class:`~almond_axol.robot.Jelly`,
+  :class:`~almond_axol.robot.Head`,
   :class:`~almond_axol.teleop.VRTeleop`) build their default configs through
   :func:`shared_config` when no explicit config is passed, and resolve their
   CAN channels through :func:`shared_can_channels` /
@@ -21,7 +22,7 @@ everywhere without being re-entered:
 
 The file is a nested tree keyed by canonical sections (see
 :mod:`almond_axol.serve.settings`): its ``axol``, ``teleop``, ``kinematics``,
-``jelly`` and ``vr_server`` objects have exactly the shape of the matching
+``jelly``, ``head`` and ``vr_server`` objects have exactly the shape of the matching
 config dataclasses, so the same vocabulary serves the panel, a
 ``--config_path`` file and the SDK. The translation is exactly the control
 panel's: every stored value is mapped to the operation's dotted config keys by

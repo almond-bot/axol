@@ -130,7 +130,10 @@ async def _run(args: argparse.Namespace) -> None:
         if args.value is None:
             return
         if current == args.value:
-            print("  already at the requested value — nothing written")
+            # It may only be in RAM, from a write whose save never ran: write
+            # it again so it is saved either way.
+            await motor.write_config(param, args.value)
+            print("  already at the requested value — saved again")
             return
 
         if not args.yes:

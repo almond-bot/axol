@@ -25,6 +25,7 @@ from almond_axol.cli.run_policy import (
 )
 from almond_axol.lerobot import action_schema as action_schema_module
 from almond_axol.lerobot.rollout import IKResetController
+from almond_axol.robot.head import HeadConfig
 from almond_axol.robot.base import HardwareCleanupError
 
 
@@ -84,6 +85,7 @@ class RunPolicySafetyTest(unittest.TestCase):
             "rerun_ip": None,
             "rerun_port": 9876,
             "robot_config": object(),
+            "head": HeadConfig(enabled=False),
         }
         values.update(overrides)
         return SimpleNamespace(**values)
@@ -342,6 +344,7 @@ class RunPolicySafetyTest(unittest.TestCase):
                 rerun_ip=None,
                 rerun_port=9876,
                 robot_config=object(),
+                head=HeadConfig(enabled=False),
             )
 
             with (

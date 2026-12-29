@@ -12,6 +12,7 @@ import type { OperationProgress } from "@/lib/supervisor"
  * claiming to be done before the host says so.
  */
 const STEPS: Record<string, { label: string; seconds: number }> = {
+  head: { label: "Starting the head", seconds: 2 },
   headset: { label: "Opening the headset connection", seconds: 1 },
   arms: { label: "Connecting to {device}", seconds: 4 },
   jelly: { label: "Connecting to Jelly", seconds: 3 },

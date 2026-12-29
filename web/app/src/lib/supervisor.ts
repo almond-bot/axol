@@ -176,11 +176,14 @@ export function wsBaseUrl(): string {
 
 export class ApiRequestError extends Error {
   readonly status: number
+  /** False when the host says that asking again won't help by itself. */
+  readonly retryable: boolean
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, retryable = true) {
     super(message)
     this.name = "ApiRequestError"
     this.status = status
+    this.retryable = retryable
   }
 }
 
@@ -189,7 +192,8 @@ async function json<T>(res: Response): Promise<T> {
     const body = await res.json().catch(() => ({}))
     throw new ApiRequestError(
       (body as { error?: string }).error ?? `HTTP ${res.status}`,
-      res.status
+      res.status,
+      (body as { retryable?: boolean }).retryable !== false
     )
   }
   // A non-JSON 200 means whatever answered isn't axol serve (typically the
@@ -697,6 +701,8 @@ export type CanDiscoveryStatus =
   | "configured"
   | "partial"
   | "unidentified"
+  /** Each arm is on its own adapter: the operator must show which is which. */
+  | "identify_arms"
   | "error"
 
 /** Server-owned discovery of an attached, not-yet-trusted Axol/Mantis hub. */
@@ -706,6 +712,8 @@ export interface CanDiscoveryState {
   /** Opaque server-local epoch; changes when unresolved attached hardware changes. */
   generation: number
   message?: string
+  /** Ends of the serial numbers of leftover adapters nothing answers on. */
+  silentAdapters?: string[]
 }
 
 /** Presence of one Jelly device's pinned CAN interface in the host's inventory. */
@@ -731,6 +739,8 @@ export interface CanInterfaceInventory {
   devices?: CanDeviceInventory
   /** Omitted by serve releases that predate safe, non-interactive discovery. */
   discovery?: CanDiscoveryState
+  /** Each arm is on its own adapter, so the operator can show which is which. */
+  canIdentifyArms?: boolean
 }
 
 export async function fetchCanInterfaces(): Promise<CanInterfaceInventory> {
@@ -741,6 +751,44 @@ export async function fetchCanInterfaces(): Promise<CanInterfaceInventory> {
 export async function discoverCanHardware(force = false): Promise<CanInterfaceInventory> {
   const path = force ? "/api/can/discover?force=true" : "/api/can/discover"
   return json(await fetch(apiUrl(path), { method: "POST" }))
+}
+
+export type ArmSide = "left" | "right"
+
+/** The host waiting for the operator to move one arm by hand. */
+export interface ArmIdentificationState {
+  phase: "idle" | "starting" | "waiting" | "saving" | "done" | "timeout" | "cancelled" | "error"
+  /** The arm the operator is asked to move. */
+  arm?: ArmSide
+  /** How many arms answer on their own adapters. */
+  armsAnswering?: number
+  /** Only one arm answers, and the operator must say which one it is. */
+  sideNeeded?: boolean
+  bothMoved?: boolean
+  /** Movement seen so far, 0 to 1. */
+  progress?: number
+  message?: string
+}
+
+/**
+ * Start waiting for `arm` to be moved, or switch a running wait to it.
+ * `confirm` says that the only arm answering is `arm`.
+ */
+export async function startArmIdentification(
+  arm: ArmSide,
+  confirm = false
+): Promise<ArmIdentificationState> {
+  const query = `arm=${arm}${confirm ? "&confirm=true" : ""}`
+  return json(await fetch(apiUrl(`/api/can/identify-arms?${query}`), { method: "POST" }))
+}
+
+/** Progress. The host stops waiting when nobody asks for it any more. */
+export async function fetchArmIdentification(): Promise<ArmIdentificationState> {
+  return json(await fetch(apiUrl("/api/can/identify-arms")))
+}
+
+export async function cancelArmIdentification(): Promise<ArmIdentificationState> {
+  return json(await fetch(apiUrl("/api/can/identify-arms"), { method: "DELETE" }))
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +823,8 @@ export interface LiftBoardStatus {
   moving: boolean
   homing: boolean
   stallFault: boolean
+  /** The legs are at different heights; the lift refuses to move. */
+  legsUneven?: boolean
   atLower: boolean
   atUpper: boolean
   /** Firmware v0.4+ driver health; null on legacy frames. */
@@ -1139,12 +1189,13 @@ export function wheelFaults(status: JellyWheelsStatus | null | undefined): Wheel
   return status.motors.filter((m) => m.reachable != null && !wheelMotorHealthy(m))
 }
 
-/** Lift board problems worth a red dot: silent board, stall, or driver fault. */
+/** Lift board problems worth a red dot: silent board, uneven legs, stall, or driver fault. */
 export function liftFaultLabel(status: JellyLiftStatus | null | undefined): string | null {
   if (!status || status.state !== "connected") return null
   if (status.reachable === false) return "Lift board not answering"
   const board = status.status
   if (!board) return null
+  if (board.legsUneven) return "Lift legs uneven"
   if (board.stallFault) return "Lift stalled"
   if (board.driverFaultMask) return "Lift driver fault"
   if (board.vmPresent === false) return "No power to lift motors"

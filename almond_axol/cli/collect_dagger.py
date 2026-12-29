@@ -300,6 +300,10 @@ class DaggerConfig:
     robot_config: RobotConfig = field(default_factory=_default_robot_config)
     teleop_config: TeleoperatorConfig = field(default_factory=AxolVRTeleopConfig)
     root: str | None = None
+    # As in collect-data: record the motorized head's angles when one is
+    # attached. The head looks straight ahead for the session, as it does in
+    # Run policy; "Head follows you" in the headset turns following on.
+    record_head: bool = True
     push_to_hub: bool = False
     rerun_ip: str | None = None
     rerun_port: int = 9876
@@ -1429,6 +1433,15 @@ def _run(
     if isinstance(cfg.robot_config, AxolRobotConfig) and teleop_model is not None:
         cfg.robot_config.axol_config.robot_model = teleop_model
     teleop.set_hold_to_intervene(cfg.hold_to_intervene)
+    from ..recording.head_state import session_head_features
+
+    head = teleop.head
+    if head is not None:
+        # The policy can't move the head, so its camera view stays put.
+        head.set_follow(False)
+    head_extra_features = session_head_features(
+        cfg.record_head, head, dataset_root if is_complete else None
+    )
     from ..recording.datasets import (
         dataset_features_for_robot,
         require_dataset_resume_schema,
@@ -1438,7 +1451,7 @@ def _run(
     recorder_features = dataset_features_for_robot(
         _recording_view(robot, cfg.record_joint_actions),
         image_shape=(height, width, 3),
-        extra_features={"intervention": INTERVENTION_FEATURE},
+        extra_features={"intervention": INTERVENTION_FEATURE, **head_extra_features},
     )
     if is_complete:
         require_dataset_resume_schema(
@@ -1557,7 +1570,10 @@ def _run(
         robot.set_external_cameras({k: relay.raw_cameras[k] for k in expected})
         recorder_features = dataset_features_for_robot(
             _recording_view(robot, cfg.record_joint_actions),
-            extra_features={"intervention": INTERVENTION_FEATURE},
+            extra_features={
+                "intervention": INTERVENTION_FEATURE,
+                **head_extra_features,
+            },
         )
         if is_complete:
             # The shared-memory readers now expose the exact downscaled shapes;
@@ -1858,6 +1874,17 @@ def _run(
         # reads the measured arms.
         teleop.live_settings.set_robot(robot.axol)
         teleop.measured_robot = robot.axol
+        head_reader = None
+        if head_extra_features:
+            from ..recording.head_state import HEAD_KEYS, HeadRecorder, HeadStateReader
+
+            if teleop.head is None:
+                raise RuntimeError(
+                    "The head did not start, so its angles can't be recorded. Fix "
+                    "the head and start again, or pass --record_head false."
+                )
+            head_reader = HeadStateReader(teleop.head)
+            head_reader.wait_ready()
         spring_caps = _SpringCaps(robot, teleop)
 
         # Stream the cameras to the headset via the relay's out-of-process
@@ -1875,7 +1902,10 @@ def _run(
         recorder = DatasetRecorderProcess(
             raw_cond=relay.raw_cond,
             raw_meta=relay.raw_meta,
-            obs_keys=list(robot.get_joint_observation().keys()),
+            obs_keys=[
+                *robot.get_joint_observation(),
+                *(HEAD_KEYS if head_reader is not None else ()),
+            ],
             action_keys=list(
                 _recording_view(robot, cfg.record_joint_actions).action_features
             ),
@@ -1899,6 +1929,8 @@ def _run(
                 "share_ik_core": True,
             },
         )
+        if head_reader is not None:
+            recorder = HeadRecorder(recorder, head_reader)
         episode_idx = recorder.episode_count()
 
         if cfg.home_on_start or not cfg.start_from_current_pose:

@@ -61,6 +61,7 @@ import numpy as np
 from ..constants import CAN_LEFT, CAN_RIGHT
 from ..kinematics.config import KinematicsConfig
 from ..robot.config import AxolConfig
+from ..robot.head import HeadConfig
 from ..robot.jelly import JellyConfig
 from ..teleop.config import ReengageMode, VRTeleopConfig
 from ..teleop.page import PagePlanConfig
@@ -653,6 +654,10 @@ class TeleopCmdConfig:
     on the nested ``jelly`` config — e.g. ``--jelly.max_speed 5`` or
     ``--jelly.channel can0``.
 
+    A motorized head is driven when its two motors answer on
+    ``can_alm_axol_h``, and turns with the headset. ``--head.enabled false``
+    leaves it off and ``--head.follow false`` keeps it looking straight ahead.
+
     With the arms off (or their CAN interfaces absent while Jelly's are
     present) the session drives *just* Jelly: the arms are never constructed
     and the Axol hub CAN channels are never touched — only the VR server
@@ -687,6 +692,7 @@ class TeleopCmdConfig:
     vr_server: VRServerConfig = field(default_factory=VRServerConfig)
     jelly: JellyConfig = field(default_factory=JellyConfig)
     page: PagePlanConfig = field(default_factory=PagePlanConfig)
+    head: HeadConfig = field(default_factory=HeadConfig)
     left_channel: str | None = CAN_LEFT
     right_channel: str | None = CAN_RIGHT
     cameras: dict[str, int] = field(default_factory=dict)

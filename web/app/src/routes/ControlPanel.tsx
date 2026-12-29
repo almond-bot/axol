@@ -163,6 +163,8 @@ import {
 import { showsDatasetPreview } from "@/lib/dataset-operations"
 import { useStartupView } from "@/lib/operation-progress"
 import { SetupDialog, type ConnState } from "@/components/setup-dialog"
+import { ArmIdentifyDialog, IdentifyArmsRow } from "@/components/arm-identify-dialog"
+import { offersArmIdentification, useArmIdentificationDialog } from "@/lib/arm-identification"
 import { StopArmsDialog, type StopArmsChoice } from "@/components/stop-arms-dialog"
 import { SettingsSection } from "@/components/settings/settings-section"
 import { MountChooser, MountRequired } from "@/components/settings/mount-required"
@@ -329,6 +331,8 @@ export default function ControlPanel() {
   const autoJellyAttemptsRef = useRef(new Set<string>())
   const manualJellyOverrideRef = useRef(new Set<JellyDevice>())
   const [canDiscovery, setCanDiscovery] = useState<CanDiscoveryState | null>(null)
+  // Each arm is on its own CAN adapter. Never true with an Axol Hub.
+  const [canIdentifyArms, setCanIdentifyArms] = useState(false)
   const [canServerInstanceId, setCanServerInstanceId] = useState<string | null>(null)
   const canServerInstanceIdRef = useRef<string | null>(null)
   const previousCanServerInstanceIdRef = useRef<string | null>(null)
@@ -349,6 +353,7 @@ export default function ControlPanel() {
     canServerInstanceIdRef.current = instanceId
     setCanServerInstanceId(instanceId)
     setCanDiscovery(inventory.discovery ?? null)
+    setCanIdentifyArms(inventory.canIdentifyArms === true)
     setCanDevices(inventory.devices ?? null)
     if (inventory.profiles) {
       setCanProfiles(inventory.profiles)
@@ -1421,6 +1426,10 @@ export default function ControlPanel() {
   const updateBusyReason = isLive ? "Stop the running operation" : "The Host Computer is busy"
   const settledCanDiscovery = useSettledDiscovery(canDiscovery)
   const canDiscoveryNeedsRetry = discoveryNeedsRecheck(settledCanDiscovery)
+  const armIdentification = useArmIdentificationDialog(
+    settledCanDiscovery,
+    canServerInstanceId ?? ""
+  )
   const canDiscoveryChecking = canDiscoveryRetryBusy || canDiscovery?.status === "running"
 
   // Bring up each detected Jelly device once per (device, interface, server
@@ -2304,7 +2313,13 @@ export default function ControlPanel() {
   }
 
   const badges: NavBadges = {
-    "/control/devices": needsMount || lockout || canDiscoveryNeedsRetry ? "attention" : undefined,
+    "/control/devices":
+      needsMount ||
+      lockout ||
+      canDiscoveryNeedsRetry ||
+      settledCanDiscovery?.status === "identify_arms"
+        ? "attention"
+        : undefined,
     "/control/operations": isLive ? "running" : undefined,
     "/control/settings": settingsDirty ? "attention" : undefined,
   }
@@ -2637,6 +2652,9 @@ export default function ControlPanel() {
     <HardwareNoticeCard
       notice={hardwareNotice}
       onCheckAgain={hardwareCheck}
+      onIdentifyArms={
+        settledCanDiscovery?.status === "identify_arms" ? armIdentification.show : undefined
+      }
       checking={canDiscoveryChecking}
     />
   )
@@ -2776,6 +2794,10 @@ export default function ControlPanel() {
               selectSaving={hardwareProfileSaving}
               onOpenSettings={openSettingsScope}
             />
+
+            {connected && offersArmIdentification(canIdentifyArms, settledCanDiscovery) && (
+              <IdentifyArmsRow onIdentify={armIdentification.show} />
+            )}
 
             {mountCard}
 
@@ -3050,6 +3072,11 @@ export default function ControlPanel() {
           </>
         )}
       </AppShell>
+
+      <ArmIdentifyDialog
+        open={conn.state === "ok" && armIdentification.open}
+        onClose={armIdentification.close}
+      />
 
       <StopArmsDialog
         open={stopChoiceOpen}

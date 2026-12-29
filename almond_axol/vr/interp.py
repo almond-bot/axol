@@ -1085,6 +1085,11 @@ def _build_frame(
         l_stick_click=latest.l_stick_click,
         r_stick_click=latest.r_stick_click,
         stow=latest.stow,
+        # The headset's own pose turns the motorized head, which smooths it
+        # itself, so it is passed on as received.
+        head=latest.head,
+        head_neutral_yaw=latest.head_neutral_yaw,
+        head_neutral_pitch=latest.head_neutral_pitch,
     )
     motion = np.concatenate(
         [

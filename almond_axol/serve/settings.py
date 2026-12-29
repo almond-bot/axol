@@ -21,7 +21,7 @@ The file is a nested tree keyed by **canonical sections**
     }
 
 Each subsystem section (``axol``, ``teleop``, ``kinematics``, ``jelly``,
-``vr_server``) is the *same shape as its config dataclass*, so for ``axol
+``head``, ``vr_server``) is the *same shape as its config dataclass*, so for ``axol
 teleop`` the file is literally a partial ``--config_path`` file. The same ops
 embed those subsystems at different dotted paths (stiffness is
 ``axol.left_stiffness`` on teleop but
@@ -165,6 +165,18 @@ SECTIONS: tuple[Section, ...] = (
         targets={"teleop": "jelly", "collect-data": f"{_TELEOP_CFG}.jelly"},
         ref_op="teleop",
         ref_prefix="jelly",
+    ),
+    Section(
+        key="head",
+        label="Head",
+        targets={
+            "teleop": "head",
+            "collect-data": f"{_TELEOP_CFG}.head",
+            "run-policy": "head",
+            "replay-dataset": "head",
+        },
+        ref_op="teleop",
+        ref_prefix="head",
     ),
     Section(
         key="vr_server",
@@ -655,6 +667,38 @@ SETTINGS: tuple[SettingCategory, ...] = (
                     "controller, D-pad up raises it and D-pad down lowers it. Turn "
                     "off to leave the lift still even when it is attached."
                 ),
+            ),
+        ),
+    ),
+    SettingCategory(
+        key="head",
+        label="Head",
+        description="The motorized head, for an Axol that has one.",
+        settings=(
+            SettingDef(
+                key="head.enabled",
+                label="Head",
+                type="boolean",
+                help=(
+                    "Drive the motorized head when it is attached. Turn off to "
+                    "leave its motors unpowered."
+                ),
+            ),
+            SettingDef(
+                key="head.follow",
+                label="Head follows you",
+                type="boolean",
+                help=(
+                    "Turn the head with your headset in teleop and data "
+                    "collection. Turn off to keep it looking straight ahead."
+                ),
+            ),
+            SettingDef(
+                key="head.max_speed",
+                label="Head speed (deg/s)",
+                type="number",
+                help="The fastest the head turns while it follows your headset.",
+                ui={"widget": "slider", "min": 30, "max": 360, "step": 10},
             ),
         ),
     ),
@@ -1271,6 +1315,16 @@ SETTINGS: tuple[SettingCategory, ...] = (
                     "Jelly's lift or wheels are off."
                 ),
                 targets={"collect-data": ("record_jelly",)},
+            ),
+            SettingDef(
+                key="recording.record_head",
+                label="Record head",
+                type="boolean",
+                help=(
+                    "Also record the motorized head's angles in each frame when "
+                    "a head is attached."
+                ),
+                targets={"collect-data": ("record_head",)},
             ),
             SettingDef(
                 key="recording.vcodec",

@@ -151,6 +151,12 @@ def _validate_controller(status: LiftStatus, context: str) -> None:
         raise DiagnosticFailure(f"{context}: the 24 V motor supply is not present")
     if not status.drivers_enabled:
         raise DiagnosticFailure(f"{context}: the leg motor drivers are disabled")
+    if status.legs_uneven:
+        raise DiagnosticFailure(
+            f"{context}: the lift's legs are at different heights "
+            f"(drift {status.drift:+d} counts). Inspect both columns before you "
+            "move the lift again"
+        )
     if status.stall_fault:
         raise DiagnosticFailure(f"{context}: a leg stall fault is latched")
 

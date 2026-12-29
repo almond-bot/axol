@@ -7,8 +7,10 @@ from typing import Any
 
 import numpy as np
 
+from ..robot.head import Head, enable_or_warn
 from ..robot.jelly import JellyConfig
 from ..robot.lift import JOG_SPEED
+from .head import HeadJog
 from .sim import (
     LIFT_FULL_TRAVEL_S,
     BaseSim,
@@ -54,7 +56,14 @@ class SimBackend:
     connects_arms = True
     has_arms = True
 
-    def __init__(self, robot_model: str, jelly: JellyConfig | None = None) -> None:
+    def __init__(
+        self,
+        robot_model: str,
+        jelly: JellyConfig | None = None,
+        head: Head | None = None,
+    ) -> None:
+        self._head = head
+        self._head_jog = HeadJog(head)
         mobile = robot_model in MOBILE_MODELS
         self.has_lift = mobile
         self.has_base = mobile
@@ -66,10 +75,12 @@ class SimBackend:
         self.touch: Any = None
 
     async def start(self) -> None:
-        return None
+        self._head = await enable_or_warn(self._head)
+        self._head_jog.head = self._head
 
     async def stop(self) -> None:
-        return None
+        if self._head is not None:
+            await self._head.disable()
 
     async def arm_positions(self) -> tuple[np.ndarray, np.ndarray]:
         return self._left.copy(), self._right.copy()
@@ -125,6 +136,15 @@ class SimBackend:
             "estimated": False,
         }
 
+    def jog_head(self, command: tuple[float, float]) -> None:
+        self._head_jog.jog(command)
+
+    def center_head(self) -> None:
+        self._head_jog.center()
+
+    def head_state(self) -> dict[str, Any] | None:
+        return self._head_jog.state()
+
 
 class HardwareBackend:
     """The arms through the realtime core, the lift and base through Jelly.
@@ -139,6 +159,7 @@ class HardwareBackend:
         self,
         axol: Any | None,
         jelly: Any | None,
+        head: Head | None = None,
         *,
         snap_deg: float = 0.0,
     ) -> None:
@@ -152,7 +173,12 @@ class HardwareBackend:
                       it. Jelly's own snap is fixed when it starts, so Jog
                       opens it with the snap off and snaps here instead,
                       which leaves navigation's headings exact.
+            head:     A motorized :class:`~almond_axol.robot.head.Head` that
+                      isn't started, or None. One that won't start is left
+                      out, unless it is all there is to jog.
         """
+        self._head = head
+        self._head_jog = HeadJog(head)
         self._axol = axol
         self._jelly = jelly
         self._snap_deg = float(snap_deg)
@@ -164,6 +190,10 @@ class HardwareBackend:
     @property
     def connects_arms(self) -> bool:
         return self._axol is not None
+
+    @property
+    def connects_jelly(self) -> bool:
+        return self._jelly is not None
 
     @property
     def has_arms(self) -> bool:
@@ -193,8 +223,24 @@ class HardwareBackend:
                 await self.stop()
                 raise
             self._jelly_open = True
+        if self._head is None:
+            return
+        try:
+            if self._axol is None and self._jelly is None:
+                await self._head.enable()
+            else:
+                self._head = await enable_or_warn(self._head)
+                self._head_jog.head = self._head
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
+        if self._head is not None:
+            try:
+                await self._head.disable()
+            except Exception:  # noqa: BLE001 - still release the rest
+                _logger.warning("jog: head shutdown failed", exc_info=True)
         if self._jelly is not None and self._jelly_open:
             self._jelly_open = False
             try:
@@ -314,3 +360,12 @@ class HardwareBackend:
             "estimated": True,
             "fault": bool(jelly.wheel_fault),
         }
+
+    def jog_head(self, command: tuple[float, float]) -> None:
+        self._head_jog.jog(command)
+
+    def center_head(self) -> None:
+        self._head_jog.center()
+
+    def head_state(self) -> dict[str, Any] | None:
+        return self._head_jog.state()

@@ -69,7 +69,7 @@ _PING_TIMEOUT_S = 0.5
 # Per-parameter budget for a config read/write over the idle link. A write also
 # commits to ROM, so it gets longer than a read.
 _CONFIG_READ_TIMEOUT_S = 0.5
-_CONFIG_WRITE_TIMEOUT_S = 2.0
+_CONFIG_WRITE_TIMEOUT_S = 3.0
 
 # Per-read timeout for the fast telemetry sweep. Tighter than the ping's: a
 # skipped sample is invisible on a chart, a flapping health dot is not.

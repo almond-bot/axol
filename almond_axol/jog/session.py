@@ -139,6 +139,17 @@ class JogBackend(Protocol):
     def lift_state(self) -> dict[str, Any] | None: ...
     def base_speed(self) -> tuple[float, float] | None: ...
     def base_state(self) -> dict[str, Any] | None: ...
+    def jog_head(self, command: tuple[float, float]) -> None:
+        """Turn the head while held: pan (left) and tilt (up), each -1..1."""
+        ...
+
+    def center_head(self) -> None:
+        """Turn the head back to straight ahead."""
+        ...
+
+    def head_state(self) -> dict[str, Any] | None:
+        """The head's angles in rad, or None without a head."""
+        ...
 
 
 class JogSession:
@@ -192,11 +203,18 @@ class JogSession:
         arms: dict[str, Any] | None = None,
         frame: str = "torso",
         speed: float = 1.0,
+        head: Any = None,
     ) -> None:
         """Latch ``source``'s held controls (see :meth:`JogController.hold`)."""
         self.controller.hold(
-            vx, vy, wz, lift, source, arms=arms, frame=frame, speed=speed
+            vx, vy, wz, lift, source, arms=arms, frame=frame, speed=speed, head=head
         )
+
+    def center_head(self) -> None:
+        """Turn the head back to straight ahead."""
+        if self._backend.head_state() is None:
+            raise JogError("The head is not connected.")
+        self._backend.center_head()
 
     def release(self, source: str = "page") -> None:
         self.controller.release(source)
@@ -396,7 +414,13 @@ class JogSession:
         backend = self._backend
         controller = self.controller
         # A Jelly-only run connects to Jelly instead of the arms.
-        connect = "arms" if backend.connects_arms else "jelly"
+        connect = (
+            "arms"
+            if backend.connects_arms
+            else "jelly"
+            if getattr(backend, "connects_jelly", True)
+            else "head"
+        )
         progress.plan([connect, "ik"])
         progress.step(connect)
         controller.start_planner()
@@ -438,6 +462,7 @@ class JogSession:
                     backend.drive(base, elapsed, exact=True)
                 else:
                     backend.drive(base, elapsed)
+                backend.jog_head((0.0, 0.0) if hold is None else hold.head)
                 if tick % max(1, round(self._rate / 15)) == 0:
                     controller.refresh_tips()
                 tick += 1

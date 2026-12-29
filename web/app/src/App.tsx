@@ -16,6 +16,7 @@ import * as THREE from "three"
 import {
   type AxolAlert,
   AxolConnectionStatus,
+  type AxolHeadNeutral,
   type AxolJointSample,
   type AxolMode,
   type AxolSettingDef,
@@ -38,6 +39,7 @@ import {
   useAxolVideo,
   useAxolVRClient,
 } from "@almond/axol-vr-client"
+import { directionOf, followHead, type HeadAngles, wrapAngle } from "@/lib/head-view"
 import { Headset, Loader2, ShieldCheck } from "lucide-react"
 import { configureTextBuilder } from "troika-three-text"
 import interFontUrl from "@fontsource/inter/files/inter-latin-700-normal.woff"
@@ -302,6 +304,10 @@ const _yawFwd = new THREE.Vector3()
 const _yAxis = new THREE.Vector3(0, 1, 0)
 const _robotPos = new THREE.Vector3()
 const _robotYaw = new THREE.Quaternion()
+// The motorized head's turn, applied to the overhead screen, and its inverse.
+const _headEuler = new THREE.Euler(0, 0, 0, "YXZ")
+const _headTurn = new THREE.Quaternion()
+const _headTurnInverse = new THREE.Quaternion()
 // Per-hand controller ray (origin + forward), refreshed each frame so both the
 // single-hand drag and the two-hand resize can read either hand's pointing ray.
 const _handRay = {
@@ -367,6 +373,7 @@ function ImmersiveCameraFeed({
   jointsRef,
   reanchorSeq,
   grabBlockedRef,
+  headNeutralRef,
 }: {
   wsRef: RefObject<WebSocket | null>
   hostname: string
@@ -377,6 +384,9 @@ function ImmersiveCameraFeed({
   // True while the map is open: the trigger points at the map then, so it
   // must not grab screens.
   grabBlockedRef: RefObject<boolean>
+  // Kept at the direction of the overhead screen's resting place, which is
+  // where the operator looks for the robot's head to look straight ahead.
+  headNeutralRef: RefObject<AxolHeadNeutral | null>
 }) {
   const { gl } = useThree()
   const session = useXR((s) => s.session)
@@ -411,6 +421,9 @@ function ImmersiveCameraFeed({
   const everLiveRef = useRef<Set<string>>(new Set())
   // Whether the screen group has been world-anchored for this XR session.
   const anchoredRef = useRef(false)
+  // The yaw the screens were anchored at, and the head angles they show.
+  const anchorYawRef = useRef(0)
+  const shownHeadRef = useRef<HeadAngles>({ pan: 0, tilt: 0 })
   // Per-hand active grab (trigger held while pointing at a plane), if any.
   // When both hands hold the same slot we resize it instead of dragging.
   // `lastLocal` is the group-local point along the hand's ray (at the captured
@@ -554,10 +567,18 @@ function ImmersiveCameraFeed({
       scalesRef.current = {}
       group.position.copy(cam.position)
       _yawFwd.set(0, 0, -1).applyQuaternion(cam.quaternion)
-      group.quaternion.setFromAxisAngle(_yAxis, Math.atan2(-_yawFwd.x, -_yawFwd.z))
+      anchorYawRef.current = Math.atan2(-_yawFwd.x, -_yawFwd.z)
+      group.quaternion.setFromAxisAngle(_yAxis, anchorYawRef.current)
       group.updateMatrixWorld(true)
     }
-    if (!presenting) anchoredRef.current = false
+    if (!presenting) {
+      anchoredRef.current = false
+      headNeutralRef.current = null
+    }
+    shownHeadRef.current = followHead(shownHeadRef.current, jointsRef.current?.head, delta)
+    _headEuler.set(shownHeadRef.current.tilt, shownHeadRef.current.pan, 0)
+    _headTurn.setFromEuler(_headEuler)
+    _headTurnInverse.copy(_headTurn).invert()
     if (presenting) {
       spinner.position.copy(cam.position)
       spinner.quaternion.copy(cam.quaternion)
@@ -759,6 +780,8 @@ function ImmersiveCameraFeed({
         const cur = localRayPoint(hand, grab.distance) // shared scratch
         _dragDelta.copy(cur).sub(grab.lastLocal)
         grab.lastLocal.copy(cur)
+        // The overhead's offset is kept as if the head looked straight ahead.
+        if (grab.slot === "overhead") _dragDelta.applyQuaternion(_headTurnInverse)
         const off = dragOffsetsRef.current[grab.slot] ?? new THREE.Vector3()
         dragOffsetsRef.current[grab.slot] = off.add(_dragDelta)
       }
@@ -770,7 +793,17 @@ function ImmersiveCameraFeed({
       if (!m) return
       const off = dragOffsetsRef.current[slot]
       if (off) m.position.add(off)
+      // The head camera's screen turns around the operator with the head.
+      if (slot === "overhead") m.position.applyQuaternion(_headTurn)
       m.lookAt(cam.position)
+    }
+    if (presenting) {
+      const off = dragOffsetsRef.current["overhead"]
+      const rest = directionOf(off?.x ?? 0, FEED_Y + (off?.y ?? 0), -FEED_DISTANCE + (off?.z ?? 0))
+      headNeutralRef.current = {
+        yaw: wrapAngle(anchorYawRef.current + rest.yaw),
+        pitch: rest.pitch,
+      }
     }
     orient(overheadMesh, "overhead")
     orient(aMesh, "left")
@@ -1825,6 +1858,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const { status, connect, disconnect, wsRef } = useAxolVRClient(hostname)
   const jointsRef = useAxolJoints(wsRef, status === AxolConnectionStatus.Open)
+  const headNeutralRef = useRef<AxolHeadNeutral | null>(null)
   // Live session settings (box mode, re-engage, grip force, …) mirrored from
   // the server: null until it announces them on connect. Every control here
   // sends a `set` and shows the server's echoed value.
@@ -2214,6 +2248,7 @@ export default function App() {
               onDiscardSaves={setDiscardSaves}
               onAlert={setFaultAlert}
               onBothStickClick={handleBothStickClick}
+              headNeutralRef={headNeutralRef}
               onExit={() => store.getState().session?.end()}
               pausedRef={vrMap.frozenRef}
               viewRef={viewRef}
@@ -2226,6 +2261,7 @@ export default function App() {
                 wsRef={wsRef}
                 hostname={hostname}
                 jointsRef={jointsRef}
+                headNeutralRef={headNeutralRef}
                 reanchorSeq={reanchorSeq}
                 grabBlockedRef={vrMap.frozenRef}
               />

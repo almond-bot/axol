@@ -3,7 +3,7 @@ import { act, type ComponentProps } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { JogHold, JogPose, JogState } from "@/lib/jog"
+import type { JogHeadState, JogHold, JogPose, JogState } from "@/lib/jog"
 import type { SceneSnapshot } from "@/lib/scene-stream"
 import type { SessionInfo } from "@/lib/supervisor"
 import type { NavLayerInput } from "@/components/nav/use-nav-controller"
@@ -677,12 +677,57 @@ describe("TeleopWorkspace", () => {
   })
 })
 
+const headState = (part: Partial<JogHeadState> = {}): JogHeadState => ({
+  pan: 0.1,
+  tilt: -0.2,
+  targetPan: 0.1,
+  targetTilt: -0.2,
+  limits: { pan: [-1.3, 1.3], tilt: [-0.96, 0.61] },
+  powered: true,
+  fault: null,
+  ...part,
+})
+
+describe("the head", () => {
+  const tabNames = () => [...container.querySelectorAll('[role="tab"]')].map((t) => t.textContent)
+  const openHead = async () => {
+    const tab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (t) => t.textContent === "Head"
+    )!
+    await act(async () => tab.click())
+  }
+
+  it("has a tab only where one is attached", async () => {
+    fake.state = liveState({ owner: "page" })
+    await render()
+    expect(tabNames()).not.toContain("Head")
+  })
+
+  it("waits for the motors", async () => {
+    fake.state = liveState({ owner: "page", head: headState({ powered: false }) })
+    await render()
+    await openHead()
+    expect(button("Left")!.disabled).toBe(true)
+    expect(button("Look straight ahead")!.disabled).toBe(true)
+    expect(container.textContent).toContain("Turn on Motors to move the head.")
+  })
+
+  it("turns with the motors on", async () => {
+    fake.state = liveState({ owner: "page", head: headState() })
+    await render()
+    await openHead()
+    expect(button("Left")!.disabled).toBe(false)
+    expect(button("Look straight ahead")!.disabled).toBe(false)
+  })
+})
+
 describe("held controls", () => {
   const onJelly = {
     simRobot: { model: "mobile", gripper: "parallel", jelly: "v1" },
   } as const
   const moving = () =>
     fake.hold.current.lift !== 0 ||
+    (fake.hold.current.head ?? []).some((v) => v !== 0) ||
     fake.hold.current.drive.some((v) => v !== 0) ||
     Object.values(fake.hold.current.arms ?? {}).some((twist) => twist.some((v) => v !== 0))
   const press = (el: Element, type: string) => {
@@ -709,11 +754,13 @@ describe("held controls", () => {
       owner: "page",
       base: { x: 0, y: 0, yaw: 0, velocity: [0, 0, 0] },
       lift: { raised: 0.5, velocity: 0 },
+      head: headState(),
     } as Partial<JogState>)
   })
 
   const CONTROLS = [
     ["Lift", () => button("Raise")!],
+    ["Head", () => button("Left")!],
     ["Drive", () => button("Turn left")!],
     ["Drive", () => container.querySelector('[aria-label="Drive pad"]')!],
     ["Jog", () => container.querySelector('[aria-label="Jog X plus"]')!],

@@ -386,6 +386,7 @@ class _LiftDevice:
                     "moving": status.moving,
                     "homing": status.homing,
                     "stallFault": status.stall_fault,
+                    "legsUneven": status.legs_uneven,
                     "atLower": status.at_lower,
                     "atUpper": status.at_upper,
                     "driversEnabled": status.drivers_enabled,
@@ -483,6 +484,19 @@ class JellyLink:
             return self.status()
         self._set_state(link, STATE_CONNECTED)
         return self.status()
+
+    def answers(self, device: str) -> bool:
+        """True when ``device`` answers now on the interface saved for it.
+
+        Read-only, and safe while either link is open: it asks on a
+        short-lived bus of its own.
+        """
+        link = self._link(device)
+        try:
+            return bool(self._submit(link.device.probe()))
+        except Exception as exc:  # noqa: BLE001 - no answer is the safe reading
+            _logger.debug("Jelly %s check failed: %s", device, exc)
+            return False
 
     def disconnect(self, device: str) -> dict[str, Any]:
         """Stop pinging and close the device's bus."""
