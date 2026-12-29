@@ -293,7 +293,7 @@ describe("AxolVRClient pause", () => {
     vi.stubGlobal("WebSocket", FakeSocket)
     frameCallbacks.length = 0
     const session = { inputSources: [source("left"), source("right")] }
-    const frame = { getPose: () => pose, body: { get: () => ({}) } }
+    const frame = { getPose: () => pose, getViewerPose: () => pose, body: { get: () => ({}) } }
     fakeGl.xr.getSession = () => session
     fakeGl.xr.getFrame = () => frame
     fakeGl.xr.getReferenceSpace = () => ({})

@@ -1223,7 +1223,7 @@ export default function TeleopWorkspace({
   const headState = state?.head ?? null
   const canTurnHead =
     running && headState !== null && headState.powered !== false && !headState.fault
-  const turnHead = (turn: HeadTurn) => (held: boolean) => {
+  const turnHead = (turn: HeadTurn, held: boolean) => {
     headTurn.current = held ? turn : [0, 0]
     pushHold()
   }
@@ -2596,25 +2596,25 @@ export default function TeleopWorkspace({
                         label="Left"
                         icon={<ArrowLeft />}
                         disabled={!canTurnHead}
-                        onHold={turnHead([1, 0])}
+                        onHold={(held) => turnHead([1, 0], held)}
                       />
                       <HoldButton
                         label="Right"
                         icon={<ArrowRight />}
                         disabled={!canTurnHead}
-                        onHold={turnHead([-1, 0])}
+                        onHold={(held) => turnHead([-1, 0], held)}
                       />
                       <HoldButton
                         label="Up"
                         icon={<ArrowUp />}
                         disabled={!canTurnHead}
-                        onHold={turnHead([0, 1])}
+                        onHold={(held) => turnHead([0, 1], held)}
                       />
                       <HoldButton
                         label="Down"
                         icon={<ArrowDown />}
                         disabled={!canTurnHead}
-                        onHold={turnHead([0, -1])}
+                        onHold={(held) => turnHead([0, -1], held)}
                       />
                     </div>
                     <Button
