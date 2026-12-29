@@ -43,6 +43,8 @@ from almond_axol.agent.robot import (
     AgentError,
     RobotTools,
 )
+from almond_axol.jog.session import JogError
+from almond_axol.jog.stops import stopped
 from almond_axol.scene import clouds as live_clouds
 
 # -- the pick math (as web/app/src/lib/grasp.test.ts) ------------------------------
@@ -706,6 +708,72 @@ def test_the_chat_needs_a_key_and_one_task_at_a_time_and_stop_ends_it(
 
 def without_key_items(items: list[dict[str, Any]]) -> list[str]:
     return [i["text"] for i in items]
+
+
+def test_a_move_still_planning_when_stop_is_pressed_never_starts(
+    tmp_path: Path,
+) -> None:
+    from almond_axol.agent.chat import server_tools
+
+    planning, planned = threading.Event(), threading.Event()
+
+    class SlowSession(_FakeSession):
+        def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
+            planning.set()
+            planned.wait(5.0)
+            if stopped():  # as the jog controller does when it starts a move
+                raise JogError("Stopped.")
+            self.moves.append(("both", []))
+            return super().go_to_rest(obstacles=obstacles)
+
+        def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
+            assert not stopped()
+            return super().set_grip(arm, opening)
+
+    session = SlowSession()
+    hub = _TableHub(_camera_cloud(_looking_down(np.zeros(3), 1.0), 1.0), z=0.0)
+    tools = _tools(session, hub)
+    started: list[asyncio.Task[Any]] = []
+
+    async def call_rest() -> Any:
+        # The SDK runs a tool as a task of its own and ends the reply on
+        # interrupt without waiting for its thread.
+        handler = {t.name: t for t in server_tools(chat)}["go_to_rest"].handler
+        started.append(asyncio.create_task(handler({})))
+        while not client.interrupted:
+            await asyncio.sleep(0.01)
+        return SimpleNamespace()
+
+    async def nothing() -> Any:
+        return SimpleNamespace()
+
+    chat = _chat(tmp_path, tools)
+    client = _FakeClient(chat, [[call_rest], [nothing]])
+
+    async def factory(options: Any) -> _FakeClient:
+        return client
+
+    chat._client_factory = factory  # noqa: SLF001
+
+    async def main() -> dict[str, Any]:
+        await chat.send("go to rest")
+        assert await asyncio.to_thread(planning.wait, 5.0)
+        await chat.stop()
+        await _settle(chat)
+        # A new request, while the old plan still runs.
+        await chat.send("open the gripper")
+        await _settle(chat)
+        planned.set()
+        result = await started[0]
+        # The new request's own tools work.
+        by_name = {t.name: t for t in server_tools(chat)}
+        await by_name["set_gripper"].handler({"arm": "left", "opening": 1.0})
+        return result
+
+    result = asyncio.run(main())
+    assert session.moves == []
+    assert result.get("is_error") and "Stopped" in json.dumps(result)
+    assert session.grips and session.grips[0][0] == "left"
 
 
 def test_navigate_drives_to_the_waypoint_and_reports_failures(tmp_path: Path) -> None:

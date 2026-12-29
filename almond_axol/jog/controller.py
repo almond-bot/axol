@@ -81,6 +81,7 @@ from .reach import ReachGoal
 from .servo import FRAMES, ArmJog, Frame, JogLimits
 from .settle import DEFAULT as SETTLE_DEFAULT
 from .settle import Settle, SettleConfig, fade
+from .stops import stopped
 from .two_arms import TwoArmMoves
 from .ways import Budget
 
@@ -504,6 +505,9 @@ class JogController(TwoArmMoves):
         self._reach: Any = None
         # Other motions Stop also stops (the agent's servo): see on_cancel.
         self._cancel_hooks: list[Callable[[], bool]] = []
+        # Counts Stop, so a move still being planned when it is pressed
+        # doesn't start afterwards (_check_wanted).
+        self._cancels = 0
         # A gripper working in contact (agent/comply.py), by arm: how far its
         # joints' torques may be off gravity (Nm), and until when that holds.
         self._contact: dict[str, tuple[float, float]] = {}
@@ -521,6 +525,7 @@ class JogController(TwoArmMoves):
         self._gripper_joints: GripperJoints | None = None
         self._planner_error: str | None = None
         self._planner_ready = threading.Event()
+        self._planner_started = False
         self._planner_factory = planner_factory
         self._jog_limits = jog_limits or JogLimits()
         self._jogs: dict[Arm, ArmJog] | None = None
@@ -547,10 +552,18 @@ class JogController(TwoArmMoves):
     # -- planner -----------------------------------------------------------
 
     def start_planner(self) -> None:
-        """Build the planner on its own thread (see ``planner_factory``)."""
+        """Build the planner on its own thread (see ``planner_factory``), once."""
+        with self._lock:
+            if self._planner_started:
+                return
+            self._planner_started = True
         threading.Thread(
             target=self._build_planner, name="axol-jog-ik", daemon=True
         ).start()
+
+    def wait_planner(self, timeout: float) -> bool:
+        """Wait until the planner is built or failed; False on ``timeout``."""
+        return self._planner_ready.wait(timeout)
 
     def _build_planner(self) -> None:
         try:
@@ -1320,6 +1333,7 @@ class JogController(TwoArmMoves):
         value = _opening(opening)
         measured = self._measured_grips()
         with self._lock:
+            self._check_wanted(self._cancels)
             if self._command is None:
                 raise JogError("The arms are still starting.")
             self._note_let_go_locked(arm, value, measured)
@@ -1427,12 +1441,14 @@ class JogController(TwoArmMoves):
         centimetres to an object).
         """
         speed = min(1.0, max(0.05, float(speed))) if _finite(speed) else 1.0
+        cancels = self._cancels
         measured = self._measured_grips()
         with self._lock:
             plan = self._plans.get(plan_id)
         if plan is not None and plan.problem is None:
             self._check_path(plan.arm, plan.trajectory)
         with self._lock:
+            self._check_wanted(cancels)
             plan = self._plans.get(plan_id)
             if plan is None:
                 raise JogError("That plan is out of date. Plan the move again.")
@@ -1502,6 +1518,7 @@ class JogController(TwoArmMoves):
             raise JogError("Choose the left or right arm.")
         if not self._robot.has_arms:
             raise JogError("The arms are not connected.")
+        cancels = self._cancels
         planner = self._require_planner()
         kin = planner.kinematics
         arms = list(SIDES) if arm == "both" else [arm]
@@ -1552,6 +1569,7 @@ class JogController(TwoArmMoves):
             raise JogError(why)
         self._check_path(arm, trajectory)
         with self._lock:
+            self._check_wanted(cancels)
             if self._execution is not None or self._lanes:
                 raise JogError("A move is already running. Stop it first.")
             if (
@@ -1698,6 +1716,7 @@ class JogController(TwoArmMoves):
         rest pose, where the arms' own trace in the scene is left out."""
         if not self._robot.has_arms:
             raise JogError("The arms are not connected.")
+        cancels = self._cancels
         planner = self._require_planner()
         with self._lock:
             if self._execution is not None or self._lanes:
@@ -1780,6 +1799,7 @@ class JogController(TwoArmMoves):
                 why["timedOut"] = True
         self._check_path(arms[0] if len(arms) == 1 else "both", trajectory)
         with self._lock:
+            self._check_wanted(cancels)
             if self._execution is not None or self._lanes:
                 raise JogError("A move is already running. Stop it first.")
             if (
@@ -2023,6 +2043,8 @@ class JogController(TwoArmMoves):
         and what :meth:`on_cancel` hooks run) where it is. False when nothing
         was running. :meth:`cancel_arm` stops one arm only."""
         stopped_scan = False
+        with self._lock:
+            self._cancels += 1
         for job in (self._scan, self._reach):
             if job is not None and job.running and not job.stopping:
                 job.stop()
@@ -2040,6 +2062,13 @@ class JogController(TwoArmMoves):
                 return stopped_scan
             self._execution.cancelled = True
             return True
+
+    def _check_wanted(self, cancels: int) -> None:
+        """Refuse to start a move whose preparation began at ``cancels`` when
+        Stop was pressed since, or when the work it is part of was stopped
+        (:mod:`.stops`). Called with the lock held, as the move starts."""
+        if self._cancels != cancels or stopped():
+            raise JogError("Stopped.")
 
     def on_cancel(self, hook: Callable[[], bool]) -> Callable[[], None]:
         """Run ``hook`` when Stop (:meth:`cancel`) is pressed, outside the
@@ -2089,6 +2118,7 @@ class JogController(TwoArmMoves):
         """Take ``job`` (a :class:`~almond_axol.jog.scan.ScanJob`, not yet
         started) as the running scan. Refused while a move or job runs."""
         with self._lock:
+            self._check_wanted(self._cancels)
             if self._job_running():
                 raise JogError("A move is already running. Stop it first.")
             self._scan = job
@@ -2097,6 +2127,7 @@ class JogController(TwoArmMoves):
         """Take ``job`` (a :class:`~almond_axol.jog.reach.ReachJob`, not yet
         started) as the running reach. Refused while a move or job runs."""
         with self._lock:
+            self._check_wanted(self._cancels)
             if self._job_running():
                 raise JogError("A move is already running. Stop it first.")
             self._reach = job

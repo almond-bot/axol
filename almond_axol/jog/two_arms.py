@@ -345,6 +345,7 @@ class TwoArmMoves:
             both = self._both_plans.get(plan_id)
         if both is None:
             raise JogError("That plan is out of date. Plan the move again.")
+        cancels = self._cancels
         for arm, plan in both["plans"].items():
             self._check_path(arm, plan.trajectory)
         speeds = speed or {}
@@ -355,6 +356,7 @@ class TwoArmMoves:
             both = {**both, **self._settle_slower(both, speeds, first)}
         lanes: dict[str, Lane] = both["lanes"]
         with self._lock:
+            self._check_wanted(cancels)
             self._both_plans = {}
             for arm in SIDES:
                 self._require_free(arm)
@@ -415,6 +417,7 @@ class TwoArmMoves:
         arm, plan, openings = found
         if plan.problem is not None:
             raise JogError(plan.problem)
+        cancels = self._cancels
         self._check_path(arm, plan.trajectory)
         speed = min(1.0, max(0.05, float(speed)))
         if speed < 1.0:
@@ -466,6 +469,7 @@ class TwoArmMoves:
                         f"{other} arm to finish, then plan the move again."
                     )
             with self._lock:
+                self._check_wanted(cancels)
                 now = self._lanes.get(other)
                 if (now is None) != (copy is None) or (
                     now is not None and copy is not None and now.id != copy.id

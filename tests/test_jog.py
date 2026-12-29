@@ -27,6 +27,7 @@ from almond_axol.jog.session import (
     JogSession,
     active_session,
 )
+
 from almond_axol.jog.sim import (
     LIFT_FULL_TRAVEL_S,
     LIFT_RAMP_S,
@@ -34,6 +35,7 @@ from almond_axol.jog.sim import (
     LiftSim,
     body_velocity,
 )
+from almond_axol.jog.stops import StopFlag
 from almond_axol.robot.head import HeadConfig, SimHead
 from almond_axol.robot.jelly import JellyConfig
 from tests.safety_isolation import setUpModule, tearDownModule  # noqa: F401
@@ -744,6 +746,54 @@ class JogSessionArmTest(unittest.TestCase):
         time.sleep(0.2)
         np.testing.assert_array_equal(self.session.current_q(), halted)
         self.assertGreater(float(np.max(np.abs(halted - rest_q()))), 0.01)
+
+    def test_stop_pressed_while_a_route_is_planned_keeps_the_arms_still(self) -> None:
+        self._move_left_away()
+        away = self.session.current_q()
+        controller = self.session.controller
+        find = controller._find_route
+        planning, go_on = threading.Event(), threading.Event()
+
+        def slow(*args: Any, **kwargs: Any) -> Any:
+            planning.set()
+            go_on.wait(5.0)
+            return find(*args, **kwargs)
+
+        said: list[str] = []
+
+        def rest() -> None:
+            try:
+                self.session.go_to_rest()
+            except JogError as exc:
+                said.append(str(exc))
+
+        with patch.object(controller, "_find_route", slow):
+            thread = threading.Thread(target=rest)
+            thread.start()
+            self.assertTrue(planning.wait(5.0))
+            self.session.cancel()
+            go_on.set()
+            thread.join(10.0)
+        self.assertEqual(said, ["Stopped."])
+        self.assertIsNone(self.session.state()["execution"])
+        np.testing.assert_array_equal(self.session.current_q(), away)
+        # Asked again, it goes.
+        self.assertIsNotNone(self.session.go_to_rest()["id"])
+
+    def test_a_stopped_task_starts_no_move_and_a_new_one_does(self) -> None:
+        self._move_left_away()
+        flag = StopFlag()
+        with flag.bind():
+            flag.set()
+            flag.clear()  # a new task began; this work is still the old one's
+            self.assertTrue(flag.is_set())
+            with self.assertRaisesRegex(JogError, "Stopped"):
+                self.session.go_to_rest()
+            with self.assertRaisesRegex(JogError, "Stopped"):
+                self.session.set_grip("left", 1.0)
+        self.assertFalse(flag.is_set())
+        with flag.bind():
+            self.assertIsNotNone(self.session.go_to_rest()["id"])
 
     def test_bad_arm_jog_commands_are_refused_and_release(self) -> None:
         self.session.hold(0, 0, 0, 0, arms={"left": [0, 0, 1, 0, 0, 0]})

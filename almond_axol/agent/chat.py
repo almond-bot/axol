@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import json
 import logging
 import math
@@ -1263,8 +1264,11 @@ class AgentChat:
             if self._stopping:
                 self._add("note", text="Stopped.")
             self.transcript.end(stopped=self._stopping)
+            if not self._stopping:
+                self.tools.resume()
+            # Stopped, the tools stay stopped until the next turn: a tool may
+            # still be planning on its thread.
             self._stopping = False
-            self.tools.resume()
             # The desk is watched only while a task runs.
             self.sight.stop()
             self._set_busy(False)
@@ -4386,8 +4390,20 @@ def server_tools(chat: AgentChat) -> list[Any]:
             if t.name not in routines.NOT_IN_ROUTINES
         }
 
-    # Each tool's result also goes to the conversation's transcript.
-    return chat.transcript.wrap(every)
+    # Each call belongs to the turn it started in: once that is stopped, it
+    # moves nothing, even when its planning ends after Stop. Its result also
+    # goes to the conversation's transcript.
+    return chat.transcript.wrap([_until_stop(tools, t) for t in every])
+
+
+def _until_stop(robot: RobotTools, tool: Any) -> Any:
+    handler = tool.handler
+
+    async def run(args: Any) -> Any:
+        with robot.bound():
+            return await handler(args)
+
+    return dataclasses.replace(tool, handler=run)
 
 
 def build_tool_server(chat: AgentChat) -> Any:

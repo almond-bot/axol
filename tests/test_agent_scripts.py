@@ -6,13 +6,21 @@ from __future__ import annotations
 import json
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from almond_axol.agent import scripts
-from almond_axol.agent.scripts import ScriptProblem, ScriptStore, check_code
+from almond_axol.agent.scripts import (
+    ALLOWED_IMPORTS,
+    ALLOWED_SUBMODULES,
+    ScriptProblem,
+    ScriptStore,
+    _facade,
+    check_code,
+)
 
 GOOD = '''"""Take a labelled box out of the shelf."""
 
@@ -90,6 +98,19 @@ def test_a_plain_script_passes_the_check() -> None:
         ("def go(robot):\n    pass", "run(robot"),
         ("def run(arm):\n    pass", "robot"),
         ("def run(robot)\n    pass", "Line 1"),
+        ("from dataclasses import sys\ndef run(robot): pass", "import sys"),
+        ("from numpy import savetxt\ndef run(robot): pass", "import savetxt"),
+        ("from numpy import *\ndef run(robot): pass", "import *"),
+        ("import numpy.f2py\ndef run(robot): pass", "numpy.f2py"),
+        (
+            "def run(robot):\n    try:\n        pass\n    except:\n        pass",
+            "except",
+        ),
+        (
+            "def run(robot):\n    try:\n        pass\n    finally:\n        pass",
+            "finally",
+        ),
+        ("import numpy as np\ndef run(robot):\n    np.ones(3).dump('x')", ".dump"),
     ],
 )
 def test_the_check_refuses_what_a_script_may_not_do(code: str, word: str) -> None:
@@ -212,6 +233,27 @@ def test_a_script_has_no_way_to_the_interpreter() -> None:
     assert not out["finished"] and "NameError" in out["why"]
     out = _run("def run(robot):\n    import os\n    return os.getcwd()\n")
     assert not out["finished"] and "isn't allowed" in out["why"]
+
+
+def test_an_allowed_module_leads_to_no_other() -> None:
+    # Modules hold the ones they import: dataclasses has sys and inspect,
+    # and those have importlib.
+    for way in ("dataclasses.inspect.importlib", "statistics.random", "numpy.core"):
+        name = way.split(".")[0]
+        code = f"import {name}\ndef run(robot):\n    return {way}\n"
+        out = _run(code)
+        assert not out["finished"] and "AttributeError" in out["why"], way
+    assert _facade("numpy.linalg") is not None
+    for path in (*ALLOWED_IMPORTS, *ALLOWED_SUBMODULES):
+        for name, value in vars(_facade(path)).items():
+            if isinstance(value, types.ModuleType):
+                assert f"{path}.{name}" in ALLOWED_SUBMODULES
+    out = _run(
+        "import numpy as np\nfrom numpy.linalg import norm\nfrom math import hypot\n"
+        "def run(robot):\n    return [float(norm(np.ones(4))), "
+        "float(np.linalg.norm([3, 4])), hypot(3, 4)]\n"
+    )
+    assert out["finished"] and out["result"] == [2.0, 5.0, 5.0], out
 
 
 def test_the_store_keeps_how_runs_went(tmp_path: Path) -> None:

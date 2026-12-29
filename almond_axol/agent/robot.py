@@ -73,6 +73,7 @@ checks every servo runs (see :data:`~almond_axol.servo.control.Guard`).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import threading
@@ -85,6 +86,7 @@ from typing import Any
 import numpy as np
 
 from ..constants import GRIPPER_TIP_OFFSET
+from ..jog.stops import StopFlag
 from . import corrections, feel, hold, jaws, measure
 from .grasp import Approach, Grasp, axes_quat, closest_arm, grasp_from_hit, quat_axes
 from .guard import FOLLOW_M, MoveGuard, Verdict, Watch
@@ -730,7 +732,7 @@ class RobotTools:
         # two views of one camera (perceive.triangulate).
         self._earlier: dict[str, Look] = {}
         self._lock = threading.Lock()
-        self._stop = threading.Event()
+        self._stop = StopFlag()
         # The last move's guard, for its verdict and what its checks cost.
         self._guard: MoveGuard | None = None
         # Each arm lined up by line_up or align, for grasp.
@@ -768,7 +770,14 @@ class RobotTools:
                 _logger.exception("agent: stopping the move failed")
 
     def resume(self) -> None:
+        """Let new work run. What :meth:`bound` tied to a turn that was
+        stopped stays stopped, however long it still plans."""
         self._stop.clear()
+
+    def bound(self) -> contextlib.AbstractContextManager[None]:
+        """Tie the work inside to Stop as it is now
+        (:mod:`almond_axol.jog.stops`): each tool call runs in one."""
+        return self._stop.bind()
 
     def _check(self) -> None:
         if self._stop.is_set():

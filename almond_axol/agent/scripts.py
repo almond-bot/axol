@@ -31,14 +31,19 @@ unless the script catches it. ``robot.say`` adds a line to the chat,
   page. Approval keeps the file's SHA-256, so an edit needs approving again.
 - **Static check** (:func:`check_code`) before saving and running:
   - plain Python only;
-  - imports only from :data:`ALLOWED_IMPORTS`;
+  - imports only from :data:`ALLOWED_IMPORTS`, as copies with no module and
+    no file function in them (:func:`_facade`);
   - no names in :data:`BANNED_NAMES` (no files, no ``eval``);
   - no attribute starting with ``_``, nor any in :data:`BANNED_ATTRS` (no
     file access through numpy, no ``str.format`` reaching attributes).
 - **Restricted run:** the script runs with a reduced set of builtins.
 - **Cancel and time limit:** a trace function stops it at its next line once
   Stop is pressed or the time limit passes, so a loop without robot calls ends
-  too.
+  too. A script can't catch that: ``except`` has to name an error, and there
+  is no ``finally``.
+
+These keep a script to moving the robot through the tools. They are not a wall
+against someone out to break in: the approval is.
 """
 
 from __future__ import annotations
@@ -46,13 +51,16 @@ from __future__ import annotations
 import ast
 import builtins
 import dataclasses
+import functools
 import hashlib
+import importlib
 import json
 import math
 import re
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable
 
@@ -60,6 +68,8 @@ from typing import Any, Callable
 ALLOWED_IMPORTS = frozenset(
     {"math", "numpy", "dataclasses", "itertools", "functools", "statistics"}
 )
+# Parts of them that are modules too and hold only maths.
+ALLOWED_SUBMODULES = frozenset({"numpy.linalg", "numpy.fft", "numpy.random"})
 # Names a script may not use: files, the interpreter, introspection.
 BANNED_NAMES = frozenset(
     {
@@ -118,6 +128,9 @@ BANNED_ATTRS = frozenset(
         "format_map",
         "fromregex",
         "frombuffer",
+        "dump",
+        "test",
+        "make_dataclass",
     }
 )
 # Builtins a script gets.
@@ -216,11 +229,23 @@ def check_code(code: str) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.split(".")[0] not in ALLOWED_IMPORTS:
+                if _facade(alias.name) is None:
                     bad(node, f"import {alias.name} isn't allowed.")
         elif isinstance(node, ast.ImportFrom):
-            if node.level or (node.module or "").split(".")[0] not in ALLOWED_IMPORTS:
+            module = None if node.level else _facade(node.module or "")
+            if module is None:
                 bad(node, f"from {node.module} import isn't allowed.")
+            else:
+                for alias in node.names:
+                    if alias.name == "*" or not hasattr(module, alias.name):
+                        bad(
+                            node,
+                            f"from {node.module} import {alias.name} isn't allowed.",
+                        )
+        elif isinstance(node, ast.ExceptHandler) and _catches_stop(node):
+            bad(node, "except needs an error's name, such as except Exception.")
+        elif isinstance(node, ast.Try | ast.TryStar) and node.finalbody:
+            bad(node, "finally isn't allowed: Stop ends a script where it is.")
         elif isinstance(node, ast.Name):
             if node.id in BANNED_NAMES or node.id.startswith("__"):
                 bad(node, f"{node.id} isn't allowed.")
@@ -245,6 +270,38 @@ def check_code(code: str) -> list[str]:
     return problems
 
 
+@functools.cache
+def _facade(path: str) -> types.ModuleType | None:
+    """What a script gets for the module ``path``: a copy without the names a
+    script may not use. Most modules hold the ones they import, so a copy
+    holds no module but those in :data:`ALLOWED_SUBMODULES`. None when a
+    script may not have it."""
+    if path not in ALLOWED_IMPORTS and path not in ALLOWED_SUBMODULES:
+        return None
+    module = importlib.import_module(path)
+    out = types.ModuleType(path)
+    for name in dir(module):
+        if name.startswith("_") or name in BANNED_ATTRS:
+            continue
+        value = getattr(module, name, None)
+        if isinstance(value, types.ModuleType):
+            value = _facade(f"{path}.{name}")
+            if value is None:
+                continue
+        setattr(out, name, value)
+    return out
+
+
+def _catches_stop(node: ast.ExceptHandler) -> bool:
+    """Whether an ``except`` could catch :class:`ScriptStopped`. A trace
+    function that raised is off from then on, so the script would run past
+    Stop."""
+    if node.type is None:
+        return True
+    named = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+    return any(not isinstance(n, ast.Name) or n.id not in SAFE_BUILTINS for n in named)
+
+
 def _safe_import(
     name: str,
     globals: Any = None,  # noqa: A002 - __import__'s own signature
@@ -252,9 +309,11 @@ def _safe_import(
     fromlist: Any = (),
     level: int = 0,
 ) -> Any:
-    if level or name.split(".")[0] not in ALLOWED_IMPORTS:
+    module = None if level else _facade(name)
+    if module is None:
         raise ImportError(f"import {name} isn't allowed in a script")
-    return builtins.__import__(name, globals, locals, fromlist, level)
+    # As __import__: "import a.b" binds a, "from a.b import c" reads a.b.
+    return module if fromlist else _facade(name.split(".")[0])
 
 
 def _builtins() -> dict[str, Any]:
@@ -965,7 +1024,8 @@ async def start(
 
     async def turn() -> None:
         try:
-            summary = await run_with_chat(chat, name, inputs, steps, tool_label)
+            with chat.tools.bound():
+                summary = await run_with_chat(chat, name, inputs, steps, tool_label)
             if summary.get("finished"):
                 chat._add("assistant", text=f"The script {name} finished.")  # noqa: SLF001
             else:
@@ -995,7 +1055,8 @@ async def start(
                 chat._add("note", text="Stopped.")  # noqa: SLF001
             chat.transcript.end(stopped=stopping)
             chat._stopping = False  # noqa: SLF001
-            chat.tools.resume()
+            if not stopping:
+                chat.tools.resume()
             chat._set_busy(False)  # noqa: SLF001
 
     chat._run.task = asyncio.create_task(turn())  # noqa: SLF001
