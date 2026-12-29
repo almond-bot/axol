@@ -1531,6 +1531,7 @@ def test_axol_jog_runs_teleop_with_the_page_flags(caplog) -> None:
         jog.main(["--sim", "true", "--arm_speed", "0.4", "--rate_hz", "100"])
     teleop_main.assert_called_once_with(["--sim", "true", "--page.arm_speed", "0.4"])
     assert jog.JOG_RUNS_TELEOP in caplog.text
+    assert "Teleop doesn't use --rate_hz." in caplog.text
 
 
 def test_starting_jog_starts_teleop() -> None:

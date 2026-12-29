@@ -166,7 +166,8 @@ _SIDES = ("left", "right")
 # poses reach across the chest: checked against the URDF's collision shapes,
 # both arms on shoulder_3 overlap by 8.8 cm, and shoulder_3 on one arm with
 # shoulder_1 on the other by 5 cm. Every other pair of sweeps (both arms in
-# any phase of any other joints) keeps 16.8 cm or more between the arms.
+# any phase of any other joints) keeps 16.5 cm or more between the arms with
+# the parallel gripper, and 11.5 cm or more with the parcel gripper.
 _SOLO_JOINTS = frozenset({Joint.SHOULDER_3})
 # shoulder_3's posture reaches across the chest, where it can meet the
 # other arm (see _SOLO_JOINTS); the held poses leave it out so both arms

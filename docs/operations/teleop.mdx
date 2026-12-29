@@ -317,7 +317,7 @@ Re-entering VR doesn't move the arms. Press both grips to re-engage, and trackin
 
 When you press **Stop** in the control panel, turn off **Motors**, or press `Ctrl+C` on the CLI, the arms return to the rest pose. With **Park to zero on stop** on (`--teleop.park_to_zero`, the default), they then move to zero and hang straight down, holding their grasp. Only then do the motors turn off, so the arms don't drop.
 
-- Each move is guarded like a return to rest. The move to rest can take up to 6 s and the move to zero up to 10 s.
+- Each move is guarded like a return to rest, and can take up to 15 s. Most take 2 to 4 s.
 - If a move times out or hits something, the arms stop and hold where they are. The motors stay on, so the arms don't drop. Start [Gravity compensation](/operations/gravity-comp) to guide them down by hand.
 - Press `Ctrl+C` again to stop the park. The arms hold where they are in the same way.
 - Axol skips the park in `--sim`, while the arms are limp in a contact hold, and when the IK planner or the CAN feedback has failed.

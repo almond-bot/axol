@@ -90,19 +90,20 @@ RT_TARGET_FIELDS = 10
 
 # Cap on the return-to-rest a flow plays while shutting down, before it torques
 # the arms off. It has to cover the IK plan plus a full return from a raised
-# pose: rest moves play at ``reset_speed`` (0.63 rad/s on the worst joint,
-# 1.5 s minimum), so a shoulder 2 rad up is ~3.2 s of motion alone. A park
-# that overruns is abandoned and the arms are torqued off where they are — the
-# pre-existing behaviour — so the cap can never make shutdown worse.
-PARK_TIMEOUT_S: float = 6.0
+# pose at ``reset_speed`` (0.63 rad/s on average for the worst joint, slower
+# where the way bends): 2-4 s from most poses, about 7 s for the longest way
+# around a lowered Jelly. A park that overruns stops where it is and holds the
+# arms up with the motors on, so the cap needs room to spare. A dead IK worker
+# or a contact ends the park at once, whatever the cap.
+PARK_TIMEOUT_S: float = 15.0
 
-# Cap on the second leg of that shutdown park — rest to the all-zero joint
+# Cap on the second leg of that shutdown park: rest to the all-zero joint
 # pose (``VRTeleopConfig.park_to_zero``, see ``almond_axol.teleop.shutdown``).
 # From rest the shoulders and elbows have ~1.4 rad to travel at
 # ``reset_speed``, plus a second IK plan. The serve runner's stop grace for
 # the teleop and collect-data ops (``_PARK_STOP_GRACE_S``) covers both legs
 # so the IK worker survives until the second plan is made.
-PARK_ZERO_TIMEOUT_S: float = 10.0
+PARK_ZERO_TIMEOUT_S: float = 15.0
 
 
 class AxolModel(str, Enum):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import timedelta
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -443,6 +444,28 @@ def test_an_offset_over_the_limit_leaves_that_arm_out(home: Path) -> None:
         "In use by Teleop, except the left arm, which has a joint offset over 5 degrees."
     )
     assert any("Zero this arm" in line for line in status["problems"])
+
+
+@pytest.mark.parametrize(("days", "used"), [(-1, True), (1, False)])
+def test_without_a_zero_id_the_times_say_whether_an_arm_was_zeroed_since(
+    home: Path, days: int, used: bool
+) -> None:
+    """A calibration names no zero for an arm whose zeroing was only partly
+    recorded. A zeroing after it still leaves the arm's offsets out."""
+    doc = _doc(UrdfTree.load(NANO), joint_zero={"left": "", "right": ""})
+    write(doc, home / "calibration.json")
+    calibrated_at = calibrated.parse_time(doc["calibrated_at"])
+    joint_zero.record(
+        "right",
+        {"elbow": {"motor_id": 4}},
+        joint_zero.METHOD_SINGLE,
+        robot_serial=SERIAL,
+        path=home / "joint_zero.json",
+        now=calibrated_at + timedelta(days=days),
+    )
+    model = _resolve(home)
+    assert "left_joint_offsets" in model.applied
+    assert ("right_joint_offsets" in model.applied) is used
 
 
 def test_an_arm_zeroed_after_the_calibration_is_left_out(home: Path) -> None:

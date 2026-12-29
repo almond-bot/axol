@@ -886,7 +886,9 @@ class Jelly:
                     if self._proc.poll() is not None:
                         returncode = self._proc.returncode
                         raise RuntimeError(
-                            f"axol-rt Jelly core exited with {returncode}"
+                            f"axol-rt Jelly core exited with {returncode}. If the "
+                            "robot software was updated, run `axol rt.install` so "
+                            "the core matches it."
                         ) from None
                     if asyncio.get_running_loop().time() >= deadline:
                         raise RuntimeError("timed out connecting to axol-rt Jelly core")

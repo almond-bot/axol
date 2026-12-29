@@ -731,6 +731,15 @@ def _side_of(name: str) -> str | None:
     return next((s for s in SIDES if name.startswith(f"{s}_")), None)
 
 
+def _zeroed_since(latest: Mapping[str, Any] | None, calibrated_at: str) -> bool:
+    """Whether an arm's latest zeroing is later than the calibration. For a
+    calibration that names no zero for the arm (not every joint's zeroing was
+    recorded then), so there is no ID to compare."""
+    zeroed = parse_time(str(latest.get("zeroed_at", ""))) if latest else None
+    calibrated = parse_time(calibrated_at)
+    return zeroed is not None and calibrated is not None and zeroed > calibrated
+
+
 def _arm_problems(
     calibration: CameraCalibration,
     zero: Any,
@@ -743,7 +752,9 @@ def _arm_problems(
         then = str(calibration.joint_zero.get(side) or "")
         latest = zero.arm(side) if zero is not None else None
         now = str(latest.get("zero_id", "")) if latest else ""
-        if then and now and then != now:
+        if (then and now and then != now) or (
+            not then and _zeroed_since(latest, calibration.calibrated_at)
+        ):
             when = str(latest.get("zeroed_at", "")) if latest else ""
             day = when[:10] if parse_time(when) is not None else ""
             out[side] = (

@@ -17,7 +17,10 @@ import logging
 
 _logger = logging.getLogger(__name__)
 
-JOG_RUNS_TELEOP = "`axol jog` runs Teleop. Use `axol teleop`."
+JOG_RUNS_TELEOP = (
+    "`axol jog` runs Teleop, so the arms move to rest when it starts. Keep clear "
+    "of them. Use `axol teleop`."
+)
 
 # Jog's flags that are Teleop's page.* now, and the ones Teleop drops.
 PAGE_FLAGS = (
@@ -53,6 +56,12 @@ def teleop_argv(argv: list[str]) -> list[str]:
     return out
 
 
+def dropped_flags(argv: list[str]) -> list[str]:
+    """The flags in ``argv`` that Teleop has no use for, as typed."""
+    names = (a[2:].partition("=")[0] for a in argv if a.startswith("--"))
+    return [f"--{name}" for name in names if name in DROPPED_FLAGS]
+
+
 def teleop_args(args: dict[str, object]) -> dict[str, object]:
     """Saved ``jog`` operation args as the ``teleop`` args that do the same."""
     out: dict[str, object] = {}
@@ -68,4 +77,6 @@ def main(argv: list[str]) -> None:
 
     logging.basicConfig(level=logging.INFO)
     _logger.warning(JOG_RUNS_TELEOP)
+    if ignored := dropped_flags(argv):
+        _logger.warning("Teleop doesn't use %s.", " or ".join(ignored))
     teleop.main(teleop_argv(argv))
