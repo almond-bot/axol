@@ -1271,7 +1271,9 @@ class AxolArm:
     # Joint-offset resolution                                              #
     # ------------------------------------------------------------------ #
 
-    async def resolve_joint_offsets(self, joints: set[Joint] | None = None) -> None:
+    async def resolve_joint_offsets(
+        self, joints: set[Joint] | None = None, *, fresh: bool = False
+    ) -> None:
         """Detect either-stop zeros and reject joints whose zero was never set.
 
         Two one-shot bring-up gates, both driven by a single encoder read per
@@ -1295,6 +1297,8 @@ class AxolArm:
         Args:
             joints: Restrict resolution to this subset (for flows where only
                 some motors are on the bus).  ``None`` resolves all.
+            fresh: Read fixed-stop joints from the motor, never from a
+                cached position.
 
         Raises:
             MotorError: If a joint cannot be read, is parked at an end stop
@@ -1332,7 +1336,7 @@ class AxolArm:
                     offset,
                 )
             for joint in pending_verify:
-                correction = await self._verify_fixed_stop_zero(joint, side)
+                correction = await self._verify_fixed_stop_zero(joint, side, fresh)
                 self._joint_offsets[joint_index[joint]] = (
                     closer_end_stop(joint, self._is_left)[0] + correction
                 )
@@ -1346,6 +1350,20 @@ class AxolArm:
                         joint.name,
                         math.degrees(correction),
                     )
+
+    async def recheck_joint_wraps(self, joints: Iterable[Joint]) -> None:
+        """Detect the ±360° wrap of freshly reset joints again.
+
+        A reset re-reads a MyActuator's position within ±180° of its zero, so
+        a wrap found before it (``connect()`` with the motors off) may be
+        gone, and the old correction would put every command a full turn away.
+        """
+        recheck = set(joints) & self._fixed_stop_joints()
+        if not recheck:
+            return
+        self._unverified_zeros |= recheck
+        # A position cached before the reset must not decide the new wrap.
+        await self.resolve_joint_offsets(recheck, fresh=True)
 
     async def _read_motor_position(self, joint: Joint, use_cache: bool) -> float:
         """Read one joint's motor-frame position, telemetry-aware.
@@ -1392,7 +1410,9 @@ class AxolArm:
                 last_exc = exc
         raise MotorError(f"{side} arm: {last_exc}") from last_exc
 
-    async def _verify_fixed_stop_zero(self, joint: Joint, side: str) -> float:
+    async def _verify_fixed_stop_zero(
+        self, joint: Joint, side: str, fresh: bool = False
+    ) -> float:
         """Verify one fixed-stop joint's zero; return its ±2π wrap correction.
 
         Rejects a joint whose reading implies an unset zero (see
@@ -1406,7 +1426,9 @@ class AxolArm:
             if attempt:
                 await asyncio.sleep(0.05)
             try:
-                pos = await self._read_motor_position(joint, use_cache=attempt == 0)
+                pos = await self._read_motor_position(
+                    joint, use_cache=attempt == 0 and not fresh
+                )
             except MotorError as exc:
                 raise MotorError(
                     f"Could not read {side} {joint.name} to verify its "
@@ -1778,10 +1800,7 @@ class AxolArm:
         # fixed-stop joints against the post-reset frame.  (Either-stop
         # joints are Damiao, whose mode switch is a register write — no
         # reboot, no re-detection needed.)
-        recheck = set(cold) & self._fixed_stop_joints()
-        if recheck:
-            self._unverified_zeros |= recheck
-            await self.resolve_joint_offsets(recheck)
+        await self.recheck_joint_wraps(cold)
 
         if self._has_gripper:
             if Joint.GRIPPER in held:
