@@ -19,6 +19,7 @@ export function OverlayPopover({
   onOpenChange,
   align = "left",
   title,
+  compact = false,
   buttonClassName,
   panelClassName,
   children,
@@ -29,6 +30,8 @@ export function OverlayPopover({
   onOpenChange: (open: boolean) => void
   align?: "left" | "right"
   title?: string
+  /** On a phone, show the icon only and open the panel under the toolbar. */
+  compact?: boolean
   buttonClassName?: string
   panelClassName?: string
   children: ReactNode
@@ -44,7 +47,7 @@ export function OverlayPopover({
     return () => document.removeEventListener("pointerdown", onDown)
   }, [open, onOpenChange])
   return (
-    <div ref={box} className="relative">
+    <div ref={box} className={cn("relative", compact && "max-sm:static")}>
       <button
         type="button"
         aria-expanded={open}
@@ -57,8 +60,10 @@ export function OverlayPopover({
         )}
       >
         {icon}
-        {label}
-        <ChevronDown className={cn("transition-transform", open && "rotate-180")} />
+        <span className={compact ? "max-sm:sr-only" : undefined}>{label}</span>
+        <ChevronDown
+          className={cn("transition-transform", compact && "max-sm:hidden", open && "rotate-180")}
+        />
       </button>
       {open && (
         <div

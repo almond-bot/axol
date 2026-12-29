@@ -289,6 +289,34 @@ describe("TeleopWorkspace", () => {
     expect(fake.cancelled).toBe(before + 1)
   })
 
+  it("plans one arm and shows no gripper slider on an older host", async () => {
+    fake.state = liveState()
+    await render({ headsetSupported: false })
+    expect(slider("Gripper opening")).toBeNull()
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<unknown>>(async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "busy" }),
+    }))
+    vi.stubGlobal("fetch", fetchMock)
+    await act(async () => button("Plan move")!.click())
+    const call = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({
+      arm: "left",
+      position: [0.3, 0.2, 0.1],
+      quaternion: [0, 0, 0, 1],
+    })
+  })
+
+  it("hides the layers and picking on a robot with no cameras", async () => {
+    fake.state = liveState()
+    fake.scene = { link: "open", status: null }
+    await render({ sim: false, sceneAvailable: true, cameraSlots: [] })
+    expect(button("Layers")).toBeUndefined()
+    expect(document.querySelector('[aria-label="Pick with"]')).toBeNull()
+    expect(fake.sceneEnabled.at(-1)).toBe(false)
+  })
+
   it("shows the scene with picking once the socket is live", async () => {
     fake.state = liveState({ owner: "page" })
     fake.scene = {

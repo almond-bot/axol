@@ -214,6 +214,12 @@ export interface ServerInfo {
   features?: string[]
 }
 
+/** Whether the host can start Teleop with the arm motors off. An older host
+ * ignores that request and turns them on. */
+export function startsWithoutMotors(info: ServerInfo | null | undefined): boolean {
+  return Array.isArray(info?.features) && info.features.includes("teleop-page")
+}
+
 /** Whether the host builds the 3D scene from its depth cameras. */
 export function hasScene(info: ServerInfo | null | undefined): boolean {
   return Array.isArray(info?.features) && info.features.includes("scene")
@@ -703,6 +709,8 @@ export type CanDiscoveryStatus =
   | "configured"
   | "partial"
   | "unidentified"
+  /** Each arm is on its own adapter: the operator must show which is which. */
+  | "identify_arms"
   | "error"
 
 /** Server-owned discovery of an attached, not-yet-trusted Axol/Mantis hub. */
@@ -712,6 +720,8 @@ export interface CanDiscoveryState {
   /** Opaque server-local epoch; changes when unresolved attached hardware changes. */
   generation: number
   message?: string
+  /** Ends of the serial numbers of leftover adapters nothing answers on. */
+  silentAdapters?: string[]
 }
 
 /** Presence of one Jelly device's pinned CAN interface in the host's inventory. */
@@ -781,6 +791,8 @@ export interface LiftBoardStatus {
   moving: boolean
   homing: boolean
   stallFault: boolean
+  /** The legs are at different heights; the lift refuses to move. */
+  legsUneven?: boolean
   atLower: boolean
   atUpper: boolean
   /** Firmware v0.4+ driver health; null on legacy frames. */
@@ -1145,12 +1157,13 @@ export function wheelFaults(status: JellyWheelsStatus | null | undefined): Wheel
   return status.motors.filter((m) => m.reachable != null && !wheelMotorHealthy(m))
 }
 
-/** Lift board problems worth a red dot: silent board, stall, or driver fault. */
+/** Lift board problems worth a red dot: silent board, uneven legs, stall, or driver fault. */
 export function liftFaultLabel(status: JellyLiftStatus | null | undefined): string | null {
   if (!status || status.state !== "connected") return null
   if (status.reachable === false) return "Lift board not answering"
   const board = status.status
   if (!board) return null
+  if (board.legsUneven) return "Lift legs uneven"
   if (board.stallFault) return "Lift stalled"
   if (board.driverFaultMask) return "Lift driver fault"
   if (board.vmPresent === false) return "No power to lift motors"

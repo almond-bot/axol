@@ -60,6 +60,8 @@ export function SoftwareChannel({
   loadBranches?: () => Promise<string[]>
 }) {
   const current = installedTarget(update)
+  // An older host reports no branch and can't install one.
+  const channels = CHANNELS.filter((c) => c !== "branch" || update.branch !== undefined)
   const [open, setOpen] = useState(false)
   const [channel, setChannel] = useState<UpdateChannel>("release")
   const [branch, setBranch] = useState("")
@@ -139,7 +141,7 @@ export function SoftwareChannel({
           >
             <h3 className="font-heading text-base font-semibold">Change channel</h3>
             <div role="radiogroup" aria-label="Channel" className="flex gap-1">
-              {CHANNELS.map((c) => (
+              {channels.map((c) => (
                 <Button
                   key={c}
                   role="radio"

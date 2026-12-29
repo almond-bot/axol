@@ -220,6 +220,7 @@ export function HeadsetPopover({
         <span data-testid="headset-chip">{running ? `Headset: ${summary.label}` : "Headset"}</span>
       }
       icon={<Glasses />}
+      compact
       open={open}
       onOpenChange={onOpenChange}
       title="Show the headset's status"

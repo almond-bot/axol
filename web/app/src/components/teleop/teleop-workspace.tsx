@@ -118,6 +118,7 @@ import {
   NO_TWIST,
   padCommand,
   planArms,
+  planJogMove,
   planJogMoves,
   scanLine,
   reachLine,
@@ -909,7 +910,10 @@ export default function TeleopWorkspace({
   const [frustaOn, setFrustaOn] = useState(() => loadFlag(FRUSTA_KEY, true))
   const [liveOn, setLiveOn] = useState(() => loadFlag(LIVE_KEY, true))
   const [earlierOn, setEarlierOn] = useState(() => loadFlag(EARLIER_KEY, true))
-  const sceneWanted = headsetSupported && sceneAvailable && sceneOn
+  // A robot with no camera set up has no scene to show.
+  const sceneUsable =
+    headsetSupported && sceneAvailable && (sim || cameraSlots === null || cameraSlots.length > 0)
+  const sceneWanted = sceneUsable && sceneOn
   const scene = useSceneStream(sceneWanted)
   const sceneFrame = scene.status?.frame ?? "base"
   // The cameras stream only while Teleop runs: before that the scene needs
@@ -1088,7 +1092,14 @@ export default function TeleopWorkspace({
   const planMove = () =>
     run("plan", async () => {
       if (!Object.keys(planTargets).length) return
-      setPlan(await planJogMoves(planTargets, { avoidScene, reach: true }))
+      if (headsetSupported) {
+        setPlan(await planJogMoves(planTargets, { avoidScene, reach: true }))
+        return
+      }
+      // An older host plans one arm at a time: the chosen arm, if it was moved.
+      const side = planTargets[arm] ? arm : arm === "left" ? "right" : "left"
+      const pose = planTargets[side]
+      if (pose) setPlan(await planJogMove(side, pose))
     })
   // Plan straight to a picked point, with any other target already moved,
   // opening the gripper on the way. Only the latest pick's plan is shown.
@@ -1271,9 +1282,13 @@ export default function TeleopWorkspace({
   const [picked, setPicked] = useState<{ epoch: string; arm: JogArm; hit: ScenePick } | null>(null)
   const [pick, setPick] = useState<PickSettings>(loadPick)
   const sceneShown = sceneWanted && scene.link === "open"
+  // With no depth camera and nothing seen, there is nothing to pick or avoid.
+  const pickable =
+    sceneShown &&
+    ((scene.status?.voxels ?? 0) > 0 || (scene.status?.cameras ?? []).some((c) => c.depth))
   // What to do when the scene is in the way (the switch shows with the scene).
-  const blockedHint = sceneShown ? "Move the target, or turn off Avoid scene." : "Move the target."
-  const scenePicking = sceneShown && shownTab === "arm" && canMoveArm
+  const blockedHint = pickable ? "Move the target, or turn off Avoid scene." : "Move the target."
+  const scenePicking = pickable && shownTab === "arm" && canMoveArm
   const shownPick = picked?.epoch === epoch && picked.arm === arm ? picked.hit : null
   const aimAtPick = (
     hit: ScenePick,
@@ -1539,8 +1554,11 @@ export default function TeleopWorkspace({
   }
   const [telemetryOpen, setTelemetryOpen] = useState(() => loadFlag(TELEMETRY_KEY, false))
   const showDock = !fullScreen || dockOpen
+  // In full screen on a phone the toolbar shows icons only, so it stays clear
+  // of the controls.
+  const compactLabel = fullScreen ? "max-sm:sr-only" : undefined
 
-  const layersAvailable = lidarAvailable || (headsetSupported && sceneAvailable)
+  const layersAvailable = lidarAvailable || sceneUsable
   const layerOptions = (
     <>
       <div role="group" aria-label="Layers" className="flex flex-wrap items-center gap-1.5">
@@ -1554,7 +1572,7 @@ export default function TeleopWorkspace({
             />
           </>
         )}
-        {headsetSupported && sceneAvailable && (
+        {sceneUsable && (
           <>
             <LayerChip
               label="Scene"
@@ -1601,7 +1619,7 @@ export default function TeleopWorkspace({
           </>
         )}
       </div>
-      {headsetSupported && sceneAvailable && sceneOn && (
+      {sceneUsable && sceneOn && (
         <section className="flex flex-col gap-2 border-t border-white/10 pt-3">
           <div className="flex items-center gap-2">
             <span className="text-white/55">Scene</span>
@@ -1833,7 +1851,7 @@ export default function TeleopWorkspace({
             ref={stage}
             data-testid="teleop-stage"
             className={cn(
-              "relative",
+              "relative isolate",
               fullScreen
                 ? "h-full"
                 : running
@@ -1906,7 +1924,7 @@ export default function TeleopWorkspace({
                     title="Look at the scene from one of the robot's cameras"
                   >
                     <Video />
-                    View from
+                    <span className={compactLabel}>View from</span>
                     <select
                       aria-label="View from"
                       value={shownView}
@@ -1927,6 +1945,7 @@ export default function TeleopWorkspace({
                 {layersAvailable && (
                   <OverlayPopover
                     label="Layers"
+                    compact={fullScreen}
                     icon={<LayersIcon />}
                     title="Choose what the 3D view shows"
                     {...popoverProps("layers")}
@@ -1944,7 +1963,9 @@ export default function TeleopWorkspace({
                       className={TOOLBAR_BUTTON}
                     >
                       {panelsShown ? <VideoOff /> : <Video />}
-                      {panelsShown ? "Hide cameras" : "Show cameras"}
+                      <span className={compactLabel}>
+                        {panelsShown ? "Hide cameras" : "Show cameras"}
+                      </span>
                     </button>
                   ) : feedState.certHint ? (
                     <button
@@ -1972,6 +1993,7 @@ export default function TeleopWorkspace({
                 {settingsWanted && (
                   <OverlayPopover
                     label="Session settings"
+                    compact={fullScreen}
                     icon={<SlidersHorizontal />}
                     align="right"
                     title="Box mode, grip force, reach and the other live settings"
@@ -2023,13 +2045,20 @@ export default function TeleopWorkspace({
                   className={TOOLBAR_BUTTON}
                 >
                   {fullScreen ? <Minimize2 /> : <Maximize2 />}
-                  {fullScreen ? "Exit full screen" : "Full screen"}
+                  <span className={compactLabel}>
+                    {fullScreen ? "Exit full screen" : "Full screen"}
+                  </span>
                 </button>
               </div>
             </div>
 
             {/* Status, centred under the toolbars and above the footer. */}
-            <div className="pointer-events-none absolute inset-x-3 top-14 z-10 flex flex-col items-center gap-2">
+            <div
+              className={cn(
+                "pointer-events-none absolute inset-x-3 top-14 z-10 flex flex-col items-center gap-2",
+                fullScreen && "max-sm:top-24"
+              )}
+            >
               {runProblem && fullScreen && (
                 <span
                   role="alert"
@@ -2090,7 +2119,7 @@ export default function TeleopWorkspace({
           className={cn(
             "flex min-w-0 flex-col gap-3",
             fullScreen &&
-              "pointer-events-none absolute top-14 right-3 bottom-[4.5rem] z-20 w-[min(360px,calc(100%-1.5rem))] overflow-y-auto"
+              "pointer-events-none absolute top-14 right-3 bottom-[4.5rem] z-20 w-[min(360px,calc(100%-1.5rem))] overflow-y-auto max-sm:top-1/2"
           )}
         >
           {!fullScreen && headsetSupported && (
@@ -2189,7 +2218,7 @@ export default function TeleopWorkspace({
                     <p className="text-xs text-white/50">
                       Plan a move of one gripper to the target, then execute it.
                     </p>
-                    {sceneShown && (
+                    {pickable && (
                       <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
                         <div className="flex flex-wrap items-center gap-2">
                           <label className="flex items-center gap-2 text-xs text-white/55">
@@ -2420,19 +2449,21 @@ export default function TeleopWorkspace({
                     </div>
                     <div className="flex flex-col gap-2 border-t border-white/10 pt-4">
                       <ArmSelect arm={arm} onSelect={selectArm} />
-                      <div className="flex items-center gap-3 text-xs text-white/55">
-                        <span className="shrink-0">Gripper</span>
-                        <Slider
-                          aria-label="Gripper opening"
-                          value={gripPct}
-                          min={0}
-                          max={100}
-                          step={5}
-                          disabled={!canMoveArm}
-                          format={(v) => (v === 0 ? "Closed" : `${v}%`)}
-                          onChange={moveGripper}
-                        />
-                      </div>
+                      {headsetSupported && (
+                        <div className="flex items-center gap-3 text-xs text-white/55">
+                          <span className="shrink-0">Gripper</span>
+                          <Slider
+                            aria-label="Gripper opening"
+                            value={gripPct}
+                            min={0}
+                            max={100}
+                            step={5}
+                            disabled={!canMoveArm}
+                            format={(v) => (v === 0 ? "Closed" : `${v}%`)}
+                            onChange={moveGripper}
+                          />
+                        </div>
+                      )}
                       <div className="flex items-center justify-between text-xs text-white/55">
                         <span>Move target</span>
                         <Select

@@ -49,6 +49,7 @@ import {
   shutdownHost,
   setTeleopMotors,
   startOperation,
+  startsWithoutMotors,
   startUpdate,
   stopOperation,
   stopOperationOrAsk,
@@ -263,7 +264,11 @@ export default function TeleopPage() {
         const value = again?.args?.[key]
         if (value != null) args[key] = value as FormValue
       }
-    else if (!motors) args["teleop.start_motors"] = false
+    else if (!motors) {
+      if (!startsWithoutMotors(info))
+        throw new Error("The robot's software is too old for this page. Update it, then try again.")
+      args["teleop.start_motors"] = false
+    }
     const started = await startOperation("teleop", args, undefined, !inSim)
     setOp((current) => (current ? { ...current, running: true, session: started } : current))
   }
@@ -295,17 +300,18 @@ export default function TeleopPage() {
   // computer runs nothing, so the cameras, the 3D scene and the map come up.
   // It looks once per robot computer: a run that ends later (an operator
   // stopped it) isn't started again. A robot computer that keeps Teleop
-  // ready by itself starts it, or the operator paused it there.
+  // ready by itself starts it, or the operator paused it there. A host that
+  // can't start with the motors off isn't started from here.
   const opened = useRef<number | null>(null)
   useEffect(() => {
-    if (!op || !online || opened.current === epoch.current) return
+    if (!op || !info || !online || opened.current === epoch.current) return
     opened.current = epoch.current
-    if (op.running || op.keepReady?.enabled) return
+    if (op.running || op.keepReady?.enabled || !startsWithoutMotors(info)) return
     void launch(null, false).catch(() => {
       // The status line says why the robot isn't ready, and Start Teleop
       // is there to try again.
     })
-  }, [op, online])
+  }, [op, info, online])
   // Stop the way the operator chose. Gravity comp leaves the motors holding,
   // waits for Teleop to end, then starts gravity compensation, so the arms
   // are never unpowered in between.

@@ -1014,7 +1014,8 @@ export default function Diagnostics() {
     [diagCommands]
   )
   const calibrationCommands = useMemo(
-    () => diagCommands.filter((c) => c.section === "calibration"),
+    // An older host files factory calibration under tuning.
+    () => diagCommands.filter((c) => c.section === "calibration" || c.id === "tune.factory"),
     [diagCommands]
   )
   // The safety board helper only makes sense on a Jelly that has one.

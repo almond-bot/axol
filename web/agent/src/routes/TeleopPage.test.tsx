@@ -14,6 +14,8 @@ const api = vi.hoisted(() => ({
   startArgs: [] as unknown[][],
   settings: null as SettingsSnapshot | null,
   infoFails: 0,
+  /** What the host can do. */
+  features: ["scene", "teleop-page"],
   /** A Stop asks what the arms do (they are away from rest). */
   needsChoice: true,
   /** The server base each status poll went to. */
@@ -54,7 +56,7 @@ vi.mock("@/lib/supervisor", async (importOriginal) => {
         vrPort: 8000,
         version: "0.2.55",
         commit: "abc",
-        features: ["scene"],
+        features: api.features,
       }
     },
     fetchRobotStatus: async () => ({
@@ -178,6 +180,7 @@ beforeEach(() => {
   api.op = { running: true, session: teleop(), policy: null }
   api.opFails = false
   api.infoFails = 0
+  api.features = ["scene", "teleop-page"]
   api.needsChoice = true
   api.served = true
   api.calls = []
@@ -382,6 +385,15 @@ describe("TeleopPage", () => {
     await render()
     await settle()
     expect(api.startArgs).toEqual([["teleop", { "teleop.start_motors": false }, undefined, true]])
+  })
+
+  it("never starts a host that can't keep the motors off", async () => {
+    // Older software ignores the request and would turn the motors on.
+    api.features = []
+    api.op = { running: false, session: null, policy: null }
+    await render()
+    await settle()
+    expect(api.startArgs).toEqual([])
   })
 
   it("starts nothing again after Teleop ends while the page is open", async () => {

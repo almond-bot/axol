@@ -27,6 +27,7 @@ const status: UpdateStatus = {
   channel: "release",
   version: "0.2.41",
   commit: null,
+  branch: null,
   remoteVersion: "0.2.41",
   remoteCommit: "abcdef0123",
   updateAvailable: false,
@@ -84,6 +85,13 @@ describe("SoftwareChannel", () => {
     render({ ...status, channel: "main", branch: "main" }, () => {})
     openDialog()
     expect(button("Switch to release")).toBeDefined()
+  })
+
+  it("offers no branches on a host that can't install one", () => {
+    render({ ...status, branch: undefined }, () => {})
+    openDialog()
+    expect(button("Main")).toBeDefined()
+    expect(button("Branch")).toBeUndefined()
   })
 
   it("shows what the switch installs, asks, then switches", () => {
