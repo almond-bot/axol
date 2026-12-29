@@ -21,9 +21,9 @@ No credentials needed — the calibration objects live in a public bucket
 
 ``calibration.push`` goes the other way: it uploads this machine's local
 calibration file (``~/.almond/calibration.json`` — everything ``tune.friction``,
-``tune.gravity``, ``tune.pid`` and ``motion``-side tools saved on this robot)
-to the cloud under the hub serial, merged per joint over what is already
-stored there, so a robot calibrated joint by joint needs no re-run of
+``tune.gravity``, ``tune.pid``, ``tune.motor`` and ``motion``-side tools saved on this robot)
+to the cloud under the hub serial, merged per joint and per field over what is
+already stored there, so a robot calibrated joint by joint needs no re-run of
 ``tune.factory`` to share its values. It needs the Supabase write key
 (``AXOL_SUPABASE_KEY``, as ``tune.factory`` does).
 
@@ -45,6 +45,7 @@ from ..robot.calibration import (
 )
 from ..robot.calibration_cloud import (
     fetch_calibration,
+    merge_cloud_document,
     push_calibration,
     supabase_credentials,
 )
@@ -89,23 +90,6 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
     u.set_defaults(func=run_push)
 
 
-def merge_documents(
-    cloud: dict[str, Any] | None, local: dict[str, dict[str, Any]], serial: str
-) -> dict[str, Any]:
-    """The cloud document with every joint the local file has replaced by the
-    local entry (a joint calibrated here wins as a whole; joints only the
-    cloud has are kept)."""
-    merged: dict[str, Any] = {"version": 1, "hub_serial": serial}
-    for side in ("left", "right"):
-        old = (cloud or {}).get(side)
-        side_doc = dict(old) if isinstance(old, dict) else {}
-        for joint, entry in (local.get(side) or {}).items():
-            side_doc[joint] = entry
-        if side_doc:
-            merged[side] = side_doc
-    return merged
-
-
 def run_push(args: argparse.Namespace) -> None:
     """Upload the local calibration file for this robot."""
     serial = args.hub_serial or hub_serial()
@@ -123,7 +107,7 @@ def run_push(args: argparse.Namespace) -> None:
         cloud = fetch_calibration(serial)
     except RuntimeError as exc:
         raise SystemExit(f"ERROR: could not read the stored calibration: {exc}")
-    merged = merge_documents(cloud, local, serial)
+    merged = merge_cloud_document(cloud or {}, local, serial)
     print(f"Calibration for hub {serial} ({CALIBRATION_PATH}):")
     _summarize(merged)
     if args.dry_run:
@@ -164,8 +148,9 @@ def _summarize(document: dict[str, Any]) -> None:
                     ("mass", "mass"),
                     ("com", "com"),
                     ("gains", "kp"),
+                    ("motor correction", "motor_correction"),
                 )
-                if k in entry
+                if entry.get(k) is not None
             ]
             parts.append(f"{j.value} ({'+'.join(tags)})" if tags else j.value)
         print(f"  {side}: {', '.join(parts) if parts else '(no data)'}")

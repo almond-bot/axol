@@ -105,9 +105,9 @@ axol tune.factory --profile standard  # the quicker sweep
 
 ## calibration.push
 
-Uploads this computer's calibration file (`~/.almond/calibration.json`) under the hub serial. It merges joint by joint with what is already stored.
+Uploads this computer's calibration file (`~/.almond/calibration.json`) under the hub serial. It merges with what is already stored: a value this computer has replaces the stored one, and every other value is kept.
 
-Use it after you calibrate joints one at a time with `tune.friction`, `tune.gravity` or `tune.pid`, so you don't have to run `tune.factory`. It needs the same write key. `--dry-run` shows what would be uploaded and needs no key.
+Use it after you calibrate joints one at a time with `tune.friction`, `tune.gravity`, `tune.pid` or [`tune.motor`](/cli/tune-motor), so you don't have to run `tune.factory`. It needs the same write key. `--dry-run` shows what would be uploaded and needs no key.
 
 ```bash
 axol calibration.push --dry-run

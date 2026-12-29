@@ -27,11 +27,23 @@ class PushTest(unittest.TestCase):
             },
         }
         local = {"left": {}, "right": {"shoulder_1": {"friction": {"fc": 0.4}}}}
-        merged = cli.merge_documents(cloud, local, "h")
+        merged = cli.merge_cloud_document(cloud, local, "h")
         self.assertEqual(merged["right"]["shoulder_1"], {"friction": {"fc": 0.4}})
         self.assertEqual(merged["right"]["wrist_1"], {"com": [1, 1, 1]})
         self.assertEqual(merged["left"]["elbow"], {"com": [0, 0, 0]})
-        self.assertEqual(cli.merge_documents(None, local, "h")["hub_serial"], "h")
+        self.assertEqual(cli.merge_cloud_document({}, local, "h")["hub_serial"], "h")
+
+    def test_a_lone_motor_correction_keeps_the_stored_friction_and_gravity(
+        self,
+    ) -> None:
+        stored = {"friction": {"fc": 0.4}, "com": [0, 0, 1], "mass": 1.2}
+        cloud = {"version": 1, "hub_serial": "h", "left": {"shoulder_1": stored}}
+        local = {"left": {"shoulder_1": {"motor_correction": {"push": []}}}}
+        merged = cli.merge_cloud_document(cloud, local, "h")
+        self.assertEqual(
+            merged["left"]["shoulder_1"], {**stored, "motor_correction": {"push": []}}
+        )
+        self.assertNotIn("motor_correction", stored)
 
     def test_push_uploads_the_sanitized_local_file(self) -> None:
         with tempfile.TemporaryDirectory() as d:

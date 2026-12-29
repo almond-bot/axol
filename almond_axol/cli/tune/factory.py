@@ -81,6 +81,7 @@ from ...robot.calibration import (
 )
 from ...robot.calibration_cloud import (
     fetch_calibration,
+    merge_cloud_document,
     push_calibration,
     supabase_credentials,
 )
@@ -207,39 +208,6 @@ def parse_link_overrides(
                 com[2],
             )
     return out
-
-
-def merge_cloud_document(
-    existing: dict[str, Any], document: dict[str, Any], hub_serial: str
-) -> dict[str, Any]:
-    """Merge this session's results over the stored cloud document.
-
-    Per joint and per field, like the local calibration file: a one-arm run
-    keeps the other arm, and a joint whose gravity fit was rejected this
-    time keeps its previously uploaded ``com`` / ``mass``.
-    """
-    merged: dict[str, Any] = {"version": 1, "hub_serial": hub_serial}
-    for s in _SIDES:
-        old = existing.get(s)
-        new = document.get(s)
-        side_doc = dict(old) if isinstance(old, dict) else {}
-        if isinstance(new, dict):
-            for joint, entry in new.items():
-                prev = side_doc.get(joint)
-                if (
-                    isinstance(prev, dict)
-                    and "stribeck_dfs" in entry
-                    and "stribeck_gain" not in entry
-                ):
-                    # A fit saved without a gain replaces the stored fit's
-                    # gain too (see update_joint_calibration).
-                    prev = {k: v for k, v in prev.items() if k != "stribeck_gain"}
-                side_doc[joint] = (
-                    {**prev, **entry} if isinstance(prev, dict) else dict(entry)
-                )
-        if side_doc:
-            merged[s] = side_doc
-    return merged
 
 
 def _keep_gravity(args: argparse.Namespace | None) -> bool:

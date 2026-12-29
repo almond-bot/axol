@@ -160,3 +160,37 @@ def fetch_calibration(hub_serial: str) -> dict[str, Any] | None:
             f"to {stored_hub_serial!r}, not {hub_serial!r}"
         )
     return doc
+
+
+def merge_cloud_document(
+    existing: dict[str, Any], document: dict[str, Any], hub_serial: str
+) -> dict[str, Any]:
+    """Merge calibration results over the stored cloud document.
+
+    Per joint and per field, as the robot overlays its local file on the
+    factory data: a one-arm run keeps the other arm, a joint whose gravity fit
+    was rejected keeps its uploaded ``com`` / ``mass``, and a joint that only
+    has a new ``motor_correction`` keeps its friction and gravity.
+    """
+    merged: dict[str, Any] = {"version": 1, "hub_serial": hub_serial}
+    for s in ("left", "right"):
+        old = existing.get(s)
+        new = document.get(s)
+        side_doc = dict(old) if isinstance(old, dict) else {}
+        if isinstance(new, dict):
+            for joint, entry in new.items():
+                prev = side_doc.get(joint)
+                if (
+                    isinstance(prev, dict)
+                    and "stribeck_dfs" in entry
+                    and "stribeck_gain" not in entry
+                ):
+                    # A fit saved without a gain replaces the stored fit's
+                    # gain too (see update_joint_calibration).
+                    prev = {k: v for k, v in prev.items() if k != "stribeck_gain"}
+                side_doc[joint] = (
+                    {**prev, **entry} if isinstance(prev, dict) else dict(entry)
+                )
+        if side_doc:
+            merged[s] = side_doc
+    return merged
