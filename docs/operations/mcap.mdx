@@ -101,11 +101,11 @@ These takes still leave no file:
 | `/base/lift` | `sensor_msgs/JointState` | On change, and once a second | Jelly's lift (`lift`): how far each of its two stages has lowered from fully raised, in metres. The arms lower twice this value. |
 | `/base/command` | `almond_msgs/BaseCommand` | Each command | The drive and lift command sent to Jelly. See [Commands](#commands). |
 | `/base/cmd_vel` | `geometry_msgs/TwistStamped` | On change | The speed Jelly's wheels are driven at, in m/s and rad/s. |
-| `/tf` | `tf2_msgs/TFMessage` | As measured | Every moving joint: the arms and grippers at 240 Hz, Jelly's base at 50 Hz, the lift when it moves. |
+| `/tf` | `tf2_msgs/TFMessage` | As measured | Every moving joint: the arms and grippers at 240 Hz, Jelly's base at 50 Hz, the motorized head at about 100 Hz, the lift when it moves. |
 | `/tf_static` | `tf2_msgs/TFMessage` | Once, at the start | Every fixed frame: the camera mounts, each gripper's tool centre and the head camera's IMU. See [Frames](#frames). |
 | `/robot_description` | `std_msgs/String` | Once, at the start | The robot's URDF, with the same camera mounts as `/tf_static`. |
 
-The `/base` topics appear on Axol on Jelly only. `/head/joint_states` and `/head/joint_command` appear only with the motorized head. `/tf` doesn't include the head's motion, so the head camera's frame is correct only while the head looks straight ahead. Time stamps are Unix time. Each message's log time is its header stamp.
+The `/base` topics appear on Axol on Jelly only. `/head/joint_states` and `/head/joint_command` appear only with the motorized head. `/tf` turns the head camera's frame with the motorized head. Time stamps are Unix time. Each message's log time is its header stamp.
 
 ### Joint names
 

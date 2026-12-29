@@ -735,7 +735,7 @@ PAN_TILT_HEAD_NOTE = (
     "keeps the arms clear of everywhere the head can reach (head's "
     "ik_collision). Head camera frames (head_camera_*_optical, ZED X Mini): "
     "an ESTIMATE, since the head's CAD is its outer shell and shows no "
-    "camera; axol calibration.cameras measures the real one."
+    "camera."
 )
 NANO_MOUNT_NOTE = (
     "Wrist camera frames (*_wrist_camera_optical, ZED X Nano on its 35 "

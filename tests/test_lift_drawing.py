@@ -64,8 +64,11 @@ def _pose(urdf: yourdfpy.URDF, lift: float) -> None:
 def test_every_jelly_v2_model_is_checked() -> None:
     assert [p.stem for p in MODELS] == [
         "axol_jelly_v2",
+        "axol_jelly_v2_head",
         "axol_jelly_v2_nano",
+        "axol_jelly_v2_nano_head",
         "axol_jelly_v2_parcel",
+        "axol_jelly_v2_parcel_head",
     ]
 
 

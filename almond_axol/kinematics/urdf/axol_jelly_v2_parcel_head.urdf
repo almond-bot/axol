@@ -63,11 +63,10 @@
      almond_axol.robot.head reports them. IK freezes both and keeps the arms
      clear of everywhere the head can reach (head's ik_collision). Head
      camera frames (head_camera_*_optical, ZED X Mini): an ESTIMATE, since
-     the head's CAD is its outer shell and shows no camera; axol
-     calibration.cameras measures the real one. Lidar frame (lidar, Livox
-     Mid-360): its optical origin, where its point cloud is measured from,
-     turned 90 degrees right (+x right, +y forward, +z up), tilted 8 degrees
-     front down.
+     the head's CAD is its outer shell and shows no camera. Lidar frame
+     (lidar, Livox Mid-360): its optical origin, where its point cloud is
+     measured from, turned 90 degrees right (+x right, +y forward, +z up),
+     tilted 8 degrees front down.
 -->
 <robot name="assembly">
     <link name="base">

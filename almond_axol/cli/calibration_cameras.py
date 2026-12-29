@@ -389,11 +389,24 @@ def _run_sim(cfg: CameraCalibrationCmdConfig) -> None:
         print(line)
 
 
+def _refuse_motorized_head() -> None:
+    """The full procedure measures the board on a table 40 cm away, which the
+    head camera can't see with the head straight ahead, and the file has no
+    place for another angle. Say so before anything moves."""
+    from ..robot.head_presence import attached
+
+    if attached():
+        raise SystemExit(
+            "Camera calibration doesn't support the motorized head yet. Looking "
+            "straight ahead, its camera can't see the board on the table. The "
+            "calibration already on this robot stays in use."
+        )
+
+
 @contextlib.contextmanager
 def _head_held_straight() -> Iterator[None]:
-    """Hold the motorized head straight ahead while the cameras are measured:
-    the file says where the head camera is with the head there. Does nothing on
-    a robot without one.
+    """Hold the motorized head straight ahead for the quick check by hand, so
+    its camera is where the model has it. Does nothing on a robot without one.
     """
     from ..robot.head import HeadConfig, hold_straight_ahead, release
     from ..robot.head_presence import attached
@@ -403,7 +416,7 @@ def _head_held_straight() -> Iterator[None]:
         head = hold_straight_ahead(HeadConfig())
         if head is None:
             raise SystemExit(
-                "The head can't be held still, so its camera can't be calibrated. "
+                "The head can't be held still, so its camera can't be checked. "
                 "Check the message above, then try again."
             )
     try:
@@ -442,10 +455,11 @@ def main(argv: list[str]) -> None:
             "by hand."
         )
     try:
-        with _head_held_straight():
-            if cfg.hand_guided:
+        if cfg.hand_guided:
+            with _head_held_straight():
                 _run(cfg)
-            else:
-                _run_procedure(cfg)
+        else:
+            _refuse_motorized_head()
+            _run_procedure(cfg)
     except KeyboardInterrupt:
         print("\nStopped. Nothing was saved.")

@@ -56,11 +56,17 @@ def _swept_gap(
 def test_every_jelly_model_is_checked() -> None:
     assert [p.stem for p in MODELS] == [
         "axol_jelly",
+        "axol_jelly_head",
         "axol_jelly_nano",
+        "axol_jelly_nano_head",
         "axol_jelly_parcel",
+        "axol_jelly_parcel_head",
         "axol_jelly_v2",
+        "axol_jelly_v2_head",
         "axol_jelly_v2_nano",
+        "axol_jelly_v2_nano_head",
         "axol_jelly_v2_parcel",
+        "axol_jelly_v2_parcel_head",
     ]
 
 

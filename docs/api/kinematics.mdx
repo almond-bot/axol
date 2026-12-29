@@ -95,7 +95,7 @@ The parcel gripper model exists for Jelly only. The other versions keep the para
 
 **Motorized head.** There is no setting for the head. When both head motors answer on `can_alm_axol_h`, `urdf_path` picks the model with the head. Pass `head=True` or `head=False` to choose it yourself. `head_pan_0` is 0 straight ahead and positive to the left. `head_tilt_0` is 0 level and positive up. The 3D scene, the control panel's viewer and the headset overlay turn the head with its motors, and the head camera's frames turn with it. IK does not move the head. It keeps the arms clear of everywhere the head can turn.
 
-The position of the camera inside the head is an estimate until you run `axol calibration.cameras`.
+The position of the camera inside the head is an estimate. `axol calibration.cameras` doesn't support the motorized head yet.
 
 **Wrist camera.** With `axol.wrist_camera` set to `zed_x_nano` (**Wrist camera** in the control panel), every version but `axol.urdf` uses its `*_nano.urdf` model with the parallel gripper. The solver reads it from `KinematicsConfig.wrist_camera`. Each gripper carries a ZED X Nano on its 35° mount instead of the ZED X One S. IK keeps the arms clear of the Nano's mount. The Nano's left lens is the `*_wrist_camera_optical` frame, and `*_wrist_nano_left_optical` is the same frame. The 3D scene fuses the Nanos' depth.
 
