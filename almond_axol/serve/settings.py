@@ -785,6 +785,19 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 },
             ),
             SettingDef(
+                key="robot.share_camera_video",
+                label="Share camera video",
+                type="boolean",
+                help=(
+                    "Lets another program on the Host Computer read live camera "
+                    "video during teleop and data collection."
+                ),
+                targets={
+                    "teleop": ("share_camera_video",),
+                    "collect-data": ("share_camera_video",),
+                },
+            ),
+            SettingDef(
                 key="teleop.box_mode",
                 ui=_parcel_only(),
                 label="Box mode at startup",

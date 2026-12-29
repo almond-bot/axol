@@ -68,6 +68,7 @@ The table below lists the common flags. Every field of the nested `axol`, `teleo
 | `--cameras DICT` | Map camera slots (`overhead`, `left_arm`, `right_arm`) to ZED serial numbers to stream them to the headset. Default: `{}` (no video). See [Camera streaming](#camera-streaming-to-the-headset). |
 | `--camera_eyes DICT` | Which eyes of a stereo camera to stream, by slot: `both`, `left` or `right`. Default: `{}`. |
 | `--resolution {SVGA,HD1080,HD1200}` | Capture resolution for all cameras. Default `null`: each camera's SDK default (HD1200 on GMSL). |
+| `--share_camera_video BOOL` | Let another program on the Host Computer read live camera video (default: `false`). See [Shared Camera Video](/advanced/shared-camera-video). |
 | `--kinematics.<field> VALUE` | Override an IK weight or solver setting, e.g. `--kinematics.pos_weight 100`. See [`almond_axol.kinematics`](/api/kinematics) for every field. |
 | `--vr_server.port INT` | Port for the VR WebSocket server (default: 8000). `--vr_server.certfile` and `--vr_server.keyfile` set a TLS cert; the default `null` uses a generated cert. |
 | `--log_level {DEBUG,INFO,WARNING,ERROR}` | Default: `INFO` |

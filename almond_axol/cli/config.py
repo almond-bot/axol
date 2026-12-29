@@ -678,6 +678,8 @@ class TeleopCmdConfig:
     cameras: dict[str, int] = field(default_factory=dict)
     camera_eyes: dict[str, str] = field(default_factory=dict)
     resolution: str | None = None
+    share_camera_video: bool = False
+    """Share live camera video with other programs on this computer."""
     log_level: LogLevel = "INFO"
 
 

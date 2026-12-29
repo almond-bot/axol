@@ -34,6 +34,10 @@ import multiprocessing.connection
 import os
 import threading
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .shared_video import SharedVideo
 
 _logger = logging.getLogger(__name__)
 
@@ -302,6 +306,23 @@ def _raw_plan(name: str, spec: dict) -> list[tuple[str, str]]:
     return _plan(name, eyes, suffix)
 
 
+def _shared_video(name: str, spec: dict) -> SharedVideo | None:
+    """The camera's output for another program, when the session shares video."""
+    if not spec.get("share_video"):
+        return None
+    from .gst_zed import _element_available
+    from .shared_video import shared_video_for
+
+    if not _element_available("shmsink"):
+        _logger.warning(
+            "The %s camera's video isn't shared: GStreamer's shmsink is missing. "
+            "Run `axol gst.install`, then start again.",
+            name,
+        )
+        return None
+    return shared_video_for(name, stereo=bool(spec.get("stereo")))
+
+
 def _open_gst_camera_raw(
     name: str, spec: dict, cond: object, socket_dir: str | None
 ) -> tuple[object, dict[str, object], list, dict[str, dict], dict[str, dict]] | None:
@@ -424,6 +445,7 @@ def _open_gst_camera_raw(
     # camera records (see _relay_main), so the raw branch is always built; the
     # encoded branch is gated on ``stream``.
     wants_stream = bool(spec.get("stream", True))
+    shared_video = _shared_video(name, spec)
 
     for fps in (int(spec.get("fps", 60)), 30):
         writers: list = []
@@ -474,6 +496,7 @@ def _open_gst_camera_raw(
                     encoded_eyes=enc_sides,
                     raw_eyes=raw_sides,
                     encoded_sbs=sbs,
+                    shared_video=shared_video,
                     **eye_kwargs,
                 )
                 cam.connect()
@@ -535,6 +558,7 @@ def _open_gst_camera_raw(
                     encoded_eyes=enc_sides,
                     raw_eyes=raw_sides,
                     encoded_sbs=sbs,
+                    shared_video=shared_video,
                     **eye_kwargs,
                 )
                 cam.connect()
@@ -571,6 +595,7 @@ def _open_gst_camera_raw(
                     policy_fps=policy_fps,
                     dataset_codec=dataset_codec,
                     dataset_keyframe_interval=dataset_keyframe_interval,
+                    shared_video=shared_video,
                 )
                 cam.connect()
                 meta = {
@@ -612,6 +637,7 @@ def _open_gst_camera_raw(
                 raw_sink=writer.publish,
                 raw_dims=raw_dims,
                 stream_dims=stream_dims,
+                shared_video=shared_video,
             )
             cam.connect()
             return (
@@ -651,6 +677,7 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
         return None
     if not stereo and not zed_gst_available():
         return None
+    shared_video = _shared_video(name, spec)
 
     for fps in (int(spec.get("fps", 60)), 30):
         try:
@@ -664,6 +691,7 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
                     want_raw=False,
                     encoded_eyes=[],
                     encoded_sbs=True,
+                    shared_video=shared_video,
                 )
                 cam.connect()
                 return cam, {f"{name}_sbs": cam.sbs_view}
@@ -677,6 +705,7 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
                     want_encoded=True,
                     want_raw=False,
                     eyes=gst_eyes,
+                    shared_video=shared_video,
                 )
                 cam.connect()
                 sources = {
@@ -690,6 +719,7 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
                 fps,
                 want_encoded=True,
                 want_raw=False,
+                shared_video=shared_video,
             )
             cam.connect()
             return cam, {name: cam}
@@ -807,6 +837,12 @@ def _relay_main(
         cam = _open_sdk_camera(name, spec)
         if cam is None:
             continue
+        if spec.get("share_video"):
+            _logger.warning(
+                "The %s camera's video isn't shared: sharing needs the GStreamer "
+                "camera pipeline. Run `axol gst.install`, then start again.",
+                name,
+            )
         owned.append(cam)
         if spec.get("stereo"):
             # One grab, per-eye views. The head camera maps both eyes
@@ -1016,7 +1052,8 @@ class VideoRelayProcess:
                 independently at 30 fps. Optional ``dataset_fps`` decimates
                 the recorder branch and ``policy_fps`` the control-process
                 ring of the ``gstshm+pyshm`` transport (see
-                :func:`_open_gst_camera_raw`).
+                :func:`_open_gst_camera_raw`). ``share_video`` adds an output
+                for another program (see :mod:`.shared_video`).
             want_raw: Also publish each camera's dataset feed to shared memory
                 (encoded GDP/H.264 when available, raw RGB as fallback).
                 Successfully exported sources appear in :attr:`raw_cameras` as

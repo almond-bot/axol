@@ -31,6 +31,10 @@ buffer to two consumers:
   exposure by the camera delivery latency; the sensor-timestamp patch
   ``axol gst.build-zed`` applies is what enables ``TIME_REFERENCE::IMAGE``.)
 
+A session that shares its camera video adds a third, independent branch:
+uncompressed frames for another program on this computer
+(``_shared_video_branch``, :mod:`almond_axol.video.shared_video`).
+
 :class:`ZedGstCamera` (mono ``zedxonesrc``) and :class:`ZedGstStereoCamera`
 (stereo ``zedsrc``, per-eye crop) are drop-in replacements for
 ``ZedCamera`` / ``ZedStereoCamera``: they expose ``connect`` / ``disconnect``,
@@ -63,6 +67,14 @@ from .hw_video import (
     hw_h264_available,
     nvenc_maxperf_prop,
     recording_vbr_bitrate,
+)
+from .shared_video import (
+    SHARED_VIDEO_FPS,
+    SharedVideo,
+    open_to_operator,
+    prepare_socket,
+    remove_socket,
+    shared_memory_files,
 )
 
 if TYPE_CHECKING:
@@ -470,18 +482,20 @@ def _raw_appsink(name: str) -> str:
     return f"appsink name={name} emit-signals=false max-buffers=2 drop=true sync=false"
 
 
-def _raw_shmsink(socket_path: str) -> str:
+def _raw_shmsink(socket_path: str, name: str | None = None) -> str:
     """Write raw NV12 frames to shared memory via gst's native (C) ``shmsink``.
 
-    Legacy raw transport (kept for reference / the NV12
-    :class:`~almond_axol.video.shm_frames.GstShmFrameReader`). The encoded
-    dataset path (:func:`_dataset_enc_shmsink`) supersedes it: shipping H.264
+    Carries the video a session shares with other programs
+    (:func:`_shared_video_branch`). It was also the first dataset transport
+    (the NV12 :class:`~almond_axol.video.shm_frames.GstShmFrameReader`), which
+    the encoded path (:func:`_dataset_enc_shmsink`) supersedes: shipping H.264
     instead of raw NV12 cuts the boundary bandwidth ~50x and removes the
     recorder's re-encode. ``wait-for-connection=false`` so the relay never
-    blocks when the recorder isn't attached yet.
+    blocks when no reader is attached.
     """
+    named = f"name={name} " if name else ""
     return (
-        f"shmsink socket-path={socket_path} wait-for-connection=false "
+        f"shmsink {named}socket-path={socket_path} wait-for-connection=false "
         "sync=false async=false"
     )
 
@@ -903,10 +917,39 @@ def _stream_rate_limit(capture_fps: int, stream_fps: int) -> str:
     )
 
 
+_SHARED_VIDEO_SINK = "sharedvideo"
+
+
+def _shared_video_branch(shared: SharedVideo, capture_fps: int, crop: str = "") -> str:
+    """Uncompressed frames for another program on this computer.
+
+    Tees off the camera ahead of the dataset valves, so it runs for the whole
+    session and starting or stopping a recording doesn't touch it. ``crop``
+    is ``nvvidconv`` properties that pick one eye of a stereo frame.
+
+    A reader that is slow, stuck or gone must never hold up the cameras. The
+    first queue keeps only the newest frame, so this branch holds as few of the
+    camera's own surfaces as it can. The second sits after the VIC has copied
+    the frame to system memory: once a stuck reader has filled the shared
+    memory, shmsink blocks there, on copies, while the camera's surfaces keep
+    going back.
+    """
+    newest = "queue leaky=downstream max-size-buffers=1"
+    return (
+        f"{newest} ! {_stream_rate_limit(capture_fps, SHARED_VIDEO_FPS)}"
+        f"nvvidconv {crop}! video/x-raw,format=NV12,"
+        f"width={shared.width},height={shared.height} ! {newest} ! "
+        f"{_raw_shmsink(str(shared.socket_path), _SHARED_VIDEO_SINK)}"
+    )
+
+
 class _GstPipelineBase:
     """Common pipeline lifecycle: build, pull threads, ready-wait, teardown."""
 
-    def __init__(self) -> None:
+    def __init__(self, shared_video: SharedVideo | None = None) -> None:
+        # The extra output for another program, or None (see
+        # _shared_video_branch). Cleared when it can't start.
+        self._shared_video = shared_video
         self._gst: Any = None
         self._pipeline: Any = None
         self._clock: Any = None
@@ -1504,7 +1547,51 @@ class _GstPipelineBase:
         self._gst = Gst
         _logger.info("gst zed pipeline: %s", pipeline_str)
         self._pipeline = Gst.parse_launch(pipeline_str)
+        if self._shared_video is not None:
+            try:
+                self._start_shared_video(self._shared_video)
+            except Exception as exc:  # noqa: BLE001 - never costs the camera
+                _logger.warning(
+                    "The %s camera's video isn't shared: %s",
+                    self._shared_video.camera,
+                    exc,
+                )
+                self._pipeline.set_state(Gst.State.NULL)
+                self._shared_video = None
+                self._pipeline = Gst.parse_launch(self._pipeline_str())
         self._attach_source_gap_diagnostic()
+
+    def _pipeline_str(self) -> str:
+        raise NotImplementedError
+
+    def _start_shared_video(self, shared: SharedVideo) -> None:
+        """Create the shared output's socket and memory, and who may read them.
+
+        Runs before the camera opens. READY is the state in which shmsink
+        creates both, so they are open to the right account before the first
+        frame, and a failure can still be left out of the pipeline.
+        """
+        Gst = self._gst
+        prepare_socket(shared)
+        # The recording's shmsinks have the same name pattern, and must stay
+        # closed. The relay opens its cameras one at a time, so what appears
+        # here belongs to this sink alone.
+        before = shared_memory_files()
+        sink = self._pipeline.get_by_name(_SHARED_VIDEO_SINK)
+        if sink.set_state(Gst.State.READY) != Gst.StateChangeReturn.SUCCESS:
+            raise RuntimeError(f"couldn't create {shared.socket_path}")
+        if sink.get_property("socket-path") != str(shared.socket_path):
+            raise RuntimeError(f"{shared.socket_path} is in use")
+        (memory,) = shared_memory_files() - before
+        open_to_operator(shared, memory)
+        _logger.info(
+            "Sharing the %s camera's video at %s (NV12, %dx%d, %d fps)",
+            shared.camera,
+            shared.socket_path,
+            shared.width,
+            shared.height,
+            SHARED_VIDEO_FPS,
+        )
 
     def _attach_source_gap_diagnostic(self) -> None:
         """Log every exposure the camera source itself fails to deliver.
@@ -1595,6 +1682,8 @@ class _GstPipelineBase:
         self._threads.clear()
         if self._pipeline is not None and self._gst is not None:
             self._pipeline.set_state(self._gst.State.NULL)
+            if self._shared_video is not None:
+                remove_socket(self._shared_video)
         self._pipeline = None
 
     # ZedCamera-compatible alias.
@@ -1632,8 +1721,9 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
         dataset_codec: str = "h264",
         stream_dims: tuple[int, int] | None = None,
         dataset_keyframe_interval: int = _DATASET_GOP_FRAMES,
+        shared_video: SharedVideo | None = None,
     ) -> None:
-        _GstPipelineBase.__init__(self)
+        _GstPipelineBase.__init__(self, shared_video)
         if resolution not in _RESOLUTION_ENUM:
             raise ValueError(
                 f"unsupported ZED X One resolution {resolution!r} "
@@ -1753,6 +1843,8 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
             )
         if self._want_encoded:
             branches.insert(0, enc)
+        if self._shared_video is not None:
+            branches.append(_shared_video_branch(self._shared_video, self.fps))
         if len(branches) == 1:
             return f"{src} ! {branches[0]}"
         return f"{src} ! tee name=t  " + "  ".join(f"t. ! {b}" for b in branches)
@@ -1950,8 +2042,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
         imu_socket: str | None = None,
         stream_dims: tuple[int, int] | None = None,
         dataset_keyframe_interval: int = _DATASET_GOP_FRAMES,
+        shared_video: SharedVideo | None = None,
     ) -> None:
-        _GstPipelineBase.__init__(self)
+        _GstPipelineBase.__init__(self, shared_video)
         if resolution not in _STEREO_RESOLUTION_ENUM:
             raise ValueError(
                 f"unsupported stereo ZED X resolution {resolution!r} "
@@ -2268,6 +2361,17 @@ class ZedGstStereoCamera(_GstPipelineBase):
         parts = [f"split. ! {self._eye_branch(side, side[0])}" for side in self._sides]
         if self._encoded_sbs:
             parts.append(f"split. ! {self._sbs_branch()}")
+        if self._shared_video is not None:
+            # The frame already holds both eyes side by side. A camera that
+            # shares one view sends its left eye.
+            crop = (
+                ""
+                if self._shared_video.both_eyes
+                else f"left=0 right={self.width} top=0 bottom={self.height} "
+            )
+            parts.append(
+                "split. ! " + _shared_video_branch(self._shared_video, self.fps, crop)
+            )
         branches = "  ".join(parts)
         return f"{src}  {branches}"
 

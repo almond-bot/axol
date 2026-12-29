@@ -27,6 +27,7 @@ This command is configured through draccus. The robot and teleop settings live i
 | `--fps INT` | Dataset frame rate (default: 30). It can't be higher than the camera capture rate. The headset stream is separate. |
 | `--dataset_resolution {SVGA,HD1080,HD1200}` | Resolution of the dataset video (default: `SVGA`, 960×600). A resumed dataset keeps its original resolution. |
 | `--stream_resolution {SVGA,HD1080,HD1200}` | Resolution of the headset stream, when smaller than the cameras' capture resolution (default: the capture resolution). |
+| `--share_camera_video BOOL` | Let another program on the Host Computer read live camera video (default: `false`). See [Shared Camera Video](/advanced/shared-camera-video). |
 | `--vcodec STR` | Dataset video codec (default: `h264` on Jetson, `auto` elsewhere). Accepts any LeRobot codec, e.g. `auto`, `h264` or `libsvtav1`. |
 | `--teleop_hz INT` | Motor command rate in Hz, separate from `--fps` for smooth control (default: 120) |
 | `--mantis true` | Record with Mantis instead of Axol. See [Recording with Mantis](#recording-with-mantis). |
