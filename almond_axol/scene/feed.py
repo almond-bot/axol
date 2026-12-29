@@ -84,6 +84,8 @@ class JointSample:
     """Lift height as a fraction of its travel (0 = lowest, 1 = fully raised),
     as :meth:`almond_axol.robot.jelly.Jelly.lift_raised` reports it. None
     without a lift or before it is homed."""
+    head: tuple[float, float] | None = None
+    """The motorized head's measured pan and tilt (rad), or None without one."""
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -143,9 +145,14 @@ def _trim(ring: deque, newest_t: float) -> None:
 
 
 def publish_joints(
-    t: float, q_left: ArrayLike, q_right: ArrayLike, lift_raised: float | None
+    t: float,
+    q_left: ArrayLike,
+    q_right: ArrayLike,
+    lift_raised: float | None,
+    head: tuple[float, float] | None = None,
 ) -> None:
-    """Record both arms' joints (and the lift fraction) measured at ``t``.
+    """Record both arms' joints (with the lift fraction and the motorized
+    head's pan and tilt) measured at ``t``.
 
     Called from the control loop, in time order. Raises :class:`ValueError`
     if an arm does not have 8 values.
@@ -154,9 +161,10 @@ def publish_joints(
     ql = _vec(q_left, "q_left")
     qr = _vec(q_right, "q_right")
     lift = None if lift_raised is None else float(lift_raised)
+    look = None if head is None else (float(head[0]), float(head[1]))
     with _lock:
         _seq += 1
-        _joints.append(JointSample(_seq, float(t), ql, qr, lift))
+        _joints.append(JointSample(_seq, float(t), ql, qr, lift, look))
         _trim(_joints, float(t))
 
 

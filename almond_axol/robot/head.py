@@ -1027,6 +1027,15 @@ class SimHead(Head):
         await self._drive(STRAIGHT_AHEAD, exchange)
 
 
+def measured_angles(head: Any) -> tuple[float, float] | None:
+    """Where ``head`` looks as its motors read it: ``(pan, tilt)`` in radians,
+    or None without a head or a reading. The motors may be off."""
+    if head is None or not (head.running or getattr(head, "watching", False)):
+        return None
+    position = head.position
+    return position.pan, position.tilt
+
+
 def head_for_session(cfg: HeadConfig, *, sim: bool = False) -> Head | None:
     """The head a session should run, not yet started, or ``None``."""
     if sim:

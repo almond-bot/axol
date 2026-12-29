@@ -36,7 +36,9 @@ run without the robot (it writes nothing unless ``--save_from_report true``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -387,6 +389,29 @@ def _run_sim(cfg: CameraCalibrationCmdConfig) -> None:
         print(line)
 
 
+@contextlib.contextmanager
+def _head_held_straight() -> Iterator[None]:
+    """Hold the motorized head straight ahead while the cameras are measured:
+    the file says where the head camera is with the head there. Does nothing on
+    a robot without one.
+    """
+    from ..robot.head import HeadConfig, hold_straight_ahead, release
+    from ..robot.head_presence import attached
+
+    head = None
+    if attached():
+        head = hold_straight_ahead(HeadConfig())
+        if head is None:
+            raise SystemExit(
+                "The head can't be held still, so its camera can't be calibrated. "
+                "Check the message above, then try again."
+            )
+    try:
+        yield
+    finally:
+        release(head)
+
+
 def main(argv: list[str]) -> None:
     cfg = parse(CameraCalibrationCmdConfig, argv, fallback_overlay=_settings_overlay())
     logging.basicConfig(level=getattr(logging, cfg.log_level), force=True)
@@ -417,9 +442,10 @@ def main(argv: list[str]) -> None:
             "by hand."
         )
     try:
-        if cfg.hand_guided:
-            _run(cfg)
-        else:
-            _run_procedure(cfg)
+        with _head_held_straight():
+            if cfg.hand_guided:
+                _run(cfg)
+            else:
+                _run_procedure(cfg)
     except KeyboardInterrupt:
         print("\nStopped. Nothing was saved.")

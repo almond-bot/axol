@@ -148,7 +148,11 @@ class World:
         self.lock = threading.RLock()
         rng = self.rng = np.random.default_rng([self.config.seed, 7])
         self.urdf = urdf_path(
-            "mobile", gripper="parallel", jelly="v2", wrist_camera="zed_x_nano"
+            "mobile",
+            gripper="parallel",
+            jelly="v2",
+            wrist_camera="zed_x_nano",
+            head=False,
         )
         robot = AxolConfig()
         arms = {"left": robot.left, "right": robot.right}

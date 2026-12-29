@@ -314,6 +314,13 @@ describe("jointValuesFor", () => {
     expect([values.base_x, values.base_y, values.base_yaw]).toEqual([1, 2, 0.3])
   })
 
+  it("turns the motorized head only when there is one", () => {
+    const head = { pan: 0.4, tilt: -0.2 } as JogState["head"]
+    const values = jointValuesFor({ ...state, head }, 0.34)
+    expect([values.head_pan_0, values.head_tilt_0]).toEqual([0.4, -0.2])
+    expect(jointValuesFor(state, 0.34)).not.toHaveProperty("head_pan_0")
+  })
+
   it("overlays a plan on its arm only", () => {
     const values = jointValuesFor(state, 0.34, { right: { joints: [9, 9, 9, 9, 9, 9, 9] } })
     expect(values.right_s1_0).toBe(9)

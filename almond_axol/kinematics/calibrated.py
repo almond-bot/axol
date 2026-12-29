@@ -113,6 +113,14 @@ MAX_JOINT_OFFSET_RAD = math.radians(5.0)
 MAX_ARM_MOUNT_RAD = math.radians(8.0)
 MAX_CAMERA_MM = 25.0
 MAX_CAMERA_DEG = 6.0
+# The same for the camera in the motorized head, whose lens the CAD does not
+# show (the model's is an estimate). The fixed head camera looks 30 degrees
+# down, so a calibration made with that head stays outside.
+MAX_HEAD_CAMERA_MM = 60.0
+MAX_HEAD_CAMERA_DEG = 15.0
+# The motorized head's joints. A camera calibration is made with the head
+# straight ahead, where these are zero.
+HEAD_JOINTS = ("head_pan_0", "head_tilt_0")
 MAX_ARM_MM = 10.0
 MAX_ARM_DEG = 5.0
 # A joint axis tilted further than this from the drawing's is a bent arm or a
@@ -198,12 +206,13 @@ def read_calibration(
 
 
 def _rigid_chain(tree: UrdfTree, frame: str) -> list[str]:
-    """``frame`` and the links above it reached through fixed joints only."""
+    """``frame`` and the links above it reached through fixed joints, or the
+    motorized head's (at zero, as a calibration measures it)."""
     out = [frame]
     link = frame
     while True:
         joint = tree.parent_joint.get(link)
-        if joint is None or joint.moving:
+        if joint is None or (joint.moving and joint.name not in HEAD_JOINTS):
             return out
         link = joint.parent
         out.append(link)
@@ -212,7 +221,8 @@ def _rigid_chain(tree: UrdfTree, frame: str) -> list[str]:
 def _pose_in(
     tree: UrdfTree, edges: Mapping[str, np.ndarray], frame: str, ancestor: str
 ) -> np.ndarray:
-    """``frame``'s pose in ``ancestor`` through fixed joints (``edges`` first)."""
+    """``frame``'s pose in ``ancestor`` along :func:`_rigid_chain` (``edges``
+    first)."""
     chain = []
     link = frame
     while link != ancestor:
@@ -223,6 +233,19 @@ def _pose_in(
     for joint in reversed(chain):
         out = out @ edges.get(joint.child, joint.origin)
     return out
+
+
+def _head_between(tree: UrdfTree, parent: str, child: str) -> bool:
+    """Whether the motorized head turns ``child`` against ``parent``."""
+
+    def above(link: str) -> set[str]:
+        out = set()
+        while (joint := tree.parent_joint.get(link)) is not None:
+            out.add(joint.name)
+            link = joint.parent
+        return out
+
+    return bool((above(parent) ^ above(child)) & set(HEAD_JOINTS))
 
 
 def measured_edge(
@@ -258,6 +281,20 @@ def measured_edge(
     depends = set(parent_chain[: parent_chain.index(common)]) | set(
         child_chain[: child_chain.index(common)]
     )
+    if _head_between(tree, parent, child):
+        mm, deg = _difference(
+            np.linalg.inv(_pose_in(tree, {}, parent, common))
+            @ _pose_in(tree, {}, child, common),
+            entry.matrix(),
+        )
+        if mm > MAX_HEAD_CAMERA_MM or deg > MAX_HEAD_CAMERA_DEG:
+            return (
+                None,
+                f"{child}: it is {mm:.0f} mm and {deg:.0f} degrees from where the "
+                "motorized head has the camera, so it was measured with another "
+                "head. Calibrate the cameras again",
+                set(),
+            )
     to_parent = _pose_in(tree, edges, parent, common)
     to_mount = _pose_in(tree, edges, joint.parent, common)
     return np.linalg.inv(to_mount) @ to_parent @ entry.matrix(), "", depends
@@ -542,7 +579,12 @@ class CalibratedModel:
             ],
             "problems": self.problems(),
             "model": self.nominal.name,
-            "model_id": self.sha256[:16] if self.in_use else "",
+            # A page loads the model again when this changes.
+            "model_id": self.sha256[:16]
+            if self.in_use
+            else "head"
+            if self.nominal.stem.endswith("_head")
+            else "",
         }
 
     def log_line(self) -> str:
@@ -909,7 +951,8 @@ def select(
             nominal = tree.fk(entry.parent, entry.child, {})
         except KeyError:
             nominal = None
-        if nominal is not None:
+        # measured_edge judges the motorized head's camera.
+        if nominal is not None and not _head_between(tree, entry.parent, entry.child):
             mm, deg = _difference(nominal, entry.matrix())
             if mm > MAX_CAMERA_MM or deg > MAX_CAMERA_DEG:
                 skipped.append(

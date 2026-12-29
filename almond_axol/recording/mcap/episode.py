@@ -787,6 +787,15 @@ class EpisodeRecording:
                     ),
                     stamp,
                 )
+                if self.scene.head:
+                    joints = [self.scene.tree.joints[n] for n in names]
+                    values = dict(zip(names, position, strict=True))
+                    self.file.write(
+                        "/tf",
+                        "tf2_msgs/TFMessage",
+                        messages.tf_message(self._transforms(stamp, joints, values)),
+                        stamp,
+                    )
         command_id = self._col(row, "head.cmd_id")
         if math.isfinite(command_id) and command_id != self._head_command_id:
             self._head_command_id = command_id

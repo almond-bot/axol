@@ -19,6 +19,8 @@ export interface LiveRobotSample {
    *  fingers, or the parcel gripper's plate. Empty from an older server. */
   grip_joints?: Record<string, number>
   lift: number | null
+  /** The motorized head's angles in radians, null without one. */
+  head?: { pan: number; tilt: number } | null
 }
 
 /** The finite numbers in a pushed name-to-value map (empty if it isn't one). */
@@ -74,6 +76,11 @@ export function liveRobotTargets(
   if (lift && travel > 0) {
     const raised = sample.lift == null ? 1 : Math.max(0, Math.min(1, sample.lift))
     out.lift = (1 - raised) * travel
+  }
+  if (sample.head) {
+    const { pan, tilt } = sample.head
+    if (robot.joints.head_pan_0 && Number.isFinite(pan)) out.head_pan_0 = pan
+    if (robot.joints.head_tilt_0 && Number.isFinite(tilt)) out.head_tilt_0 = tilt
   }
   return out
 }

@@ -927,7 +927,12 @@ class SceneEngine:
         if self.poser.is_static(cam.link) or joints is None:
             return self.poser.base_from(cam.link, raw=raw)
         return self.poser.base_from(
-            cam.link, joints.q_left, joints.q_right, joints.lift_raised, raw=raw
+            cam.link,
+            joints.q_left,
+            joints.q_right,
+            joints.lift_raised,
+            head=joints.head,
+            raw=raw,
         )
 
     def _place(
@@ -1800,6 +1805,7 @@ def pack_batch(batch: FeedBatch) -> tuple[Any, ...]:
             np.stack([s.q_left for s in j]),
             np.stack([s.q_right for s in j]),
             np.array([np.nan if s.lift_raised is None else s.lift_raised for s in j]),
+            np.array([(np.nan, np.nan) if s.head is None else s.head for s in j]),
         )
     else:
         joints = None
@@ -1813,10 +1819,12 @@ def unpack_batch(packed: tuple[Any, ...]) -> FeedBatch:
     joints, base = packed
     js: list[JointSample] = []
     if joints is not None:
-        seq, t, ql, qr, lift = joints
+        seq, t, ql, qr, lift, head = joints
         for i in range(len(t)):
             lf = None if math.isnan(lift[i]) else float(lift[i])
-            js.append(JointSample(int(seq[i]), float(t[i]), ql[i], qr[i], lf))
+            pan, tilt = (float(v) for v in head[i])
+            look = None if math.isnan(pan) else (pan, tilt)
+            js.append(JointSample(int(seq[i]), float(t[i]), ql[i], qr[i], lf, look))
     bs = tuple(BaseSample(int(a), float(b), c, d, int(e)) for a, b, c, d, e in base)
     return FeedBatch(tuple(js), bs)
 

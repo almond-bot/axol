@@ -49,6 +49,7 @@ from ..constants import (
     urdf_arm_joint_names,
     urdf_path,
 )
+from ..robot.head_presence import attached
 from ..settings import (
     resolve_gripper,
     resolve_jelly_design,
@@ -99,11 +100,12 @@ _RAMP_WIDTH_MIN = 0.008
 _MARGIN_REST_BUFFER = 0.002
 
 _lock = threading.RLock()
-# Keyed by (version, gripper, Jelly design, wrist camera, model URDF): the
+# Keyed by (version, gripper, Jelly design, wrist camera, model URDF, motorized
+# head): the
 # parcel gripper and the parcel Jelly have their own URDFs, and a session's
 # calibrated model (KinematicsConfig.model_urdf, "" for the bundled one) is
 # its own file.
-_Key = tuple[AxolModel, str, str, str, str]
+_Key = tuple[AxolModel, str, str, str, str, bool]
 _urdf: dict[_Key, yourdfpy.URDF] = {}
 _robot: dict[_Key, pk.Robot] = {}
 _robot_coll: dict[_Key, ArmBodyCollision] = {}
@@ -127,7 +129,9 @@ def _key(
     # Only the mobile Axol has a URDF per gripper and Jelly design, and the
     # classic one has no wrist camera: skip those settings lookups.
     if resolved is AxolModel.CLASSIC:
-        return resolved, "parallel", "v1", "zed_x_one_s", override
+        return resolved, "parallel", "v1", "zed_x_one_s", override, False
+    # A model URDF says itself whether it has the head.
+    head = False if override else attached()
     camera = resolve_wrist_camera(wrist_camera)
     if resolved is AxolModel.MOBILE:
         return (
@@ -136,14 +140,17 @@ def _key(
             resolve_jelly_design(jelly),
             camera,
             override,
+            head,
         )
-    return resolved, "parallel", "v1", camera, override
+    return resolved, "parallel", "v1", camera, override, head
 
 
 def _path(key: _Key) -> Path:
     if key[4]:
         return Path(key[4])
-    return urdf_path(key[0], gripper=key[1], jelly=key[2], wrist_camera=key[3])
+    return urdf_path(
+        key[0], gripper=key[1], jelly=key[2], wrist_camera=key[3], head=key[5]
+    )
 
 
 def model_path(

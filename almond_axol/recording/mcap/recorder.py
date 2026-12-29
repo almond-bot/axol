@@ -247,6 +247,7 @@ class McapSession:
                 calibration_dir=Path(config["calibration_dir"]),
                 gripper=config.get("gripper"),
                 software_version=str(config.get("software_version") or ""),
+                head=bool(config.get("motorized_head", False)),
             )
         except BaseException:
             for reader in readers.values():

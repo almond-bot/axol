@@ -4418,10 +4418,17 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             return JSONResponse({"error": "not found"}, status_code=404)
         media = "model/stl" if target.suffix == ".stl" else "application/xml"
         if target.suffix == ".urdf":
-            # The robot as Teleop models it: with its camera calibration.
+            # The robot as Teleop models it: with its camera calibration, and
+            # with the motorized head when this robot has one (the page asks
+            # by the robot's settings, which don't say).
+            from ..constants import with_head
             from ..kinematics.calibrated import live_urdf
+            from ..robot.head_presence import attached
 
-            target = await asyncio.to_thread(live_urdf, target)
+            def as_modeled(path: Path) -> Path:
+                return live_urdf(with_head(path) if attached() else path)
+
+            target = await asyncio.to_thread(as_modeled, target)
             return FileResponse(
                 target, media_type=media, headers={"Cache-Control": "no-cache"}
             )

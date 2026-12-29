@@ -676,6 +676,10 @@ export function jointValuesFor(
   const lift = liftJointValue(state?.lift?.raised, liftTravel)
   values.lift = lift
   values.lift_2 = lift
+  if (state?.head) {
+    values.head_pan_0 = state.head.pan
+    values.head_tilt_0 = state.head.tilt
+  }
   if (state?.base) {
     values.base_x = state.base.x
     values.base_y = state.base.y

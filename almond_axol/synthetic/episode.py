@@ -346,7 +346,7 @@ class Rig:
         }
         self.raw_meta = meta
         cameras = {src: CameraSource.from_meta(src, m) for src, m in meta.items()}
-        self.urdf = urdf_path(AxolModel.MOBILE, gripper="parallel")
+        self.urdf = urdf_path(AxolModel.MOBILE, gripper="parallel", head=False)
         self.scene = Scene.build(
             self.urdf,
             has_gripper=True,

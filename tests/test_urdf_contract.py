@@ -136,6 +136,7 @@ class MobileUrdfContractTest(unittest.TestCase):
     gripper = "parallel"
     jelly = "v1"
     wrist_camera = "zed_x_one_s"
+    head = False
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -144,6 +145,7 @@ class MobileUrdfContractTest(unittest.TestCase):
             gripper=cls.gripper,
             jelly=cls.jelly,
             wrist_camera=cls.wrist_camera,
+            head=cls.head,
         )
         cls.root = ElementTree.parse(cls.path).getroot()
         cls.classic = ElementTree.parse(URDF_PATH).getroot()
@@ -301,6 +303,19 @@ class ParcelJellyUrdfContractTest(ParcelUrdfContractTest):
     jelly = "v2"
 
 
+class HeadUrdfContractTest(ParcelJellyUrdfContractTest):
+    """The same robot with the motorized pan/tilt head."""
+
+    head = True
+
+
+class OwlHeadUrdfContractTest(MobileUrdfContractTest):
+    """Axol on the Owl mount with the motorized pan/tilt head."""
+
+    model = AxolModel.OWL
+    head = True
+
+
 class JellyV2UrdfContractTest(MobileUrdfContractTest):
     """Axol on Jelly v2 with the parallel gripper."""
 
@@ -357,6 +372,7 @@ _GENERATED_DIRS = tuple(
         "standalone",
         "owl",
         "ox_cart",
+        "head",
     )
 )
 
@@ -364,18 +380,22 @@ _GENERATED_DIRS = tuple(
 class GeneratedMeshesTest(unittest.TestCase):
     def test_one_urdf_per_version(self) -> None:
         # Every version with each wrist camera, both Jellys with the parcel
-        # gripper — and nothing else.
+        # gripper, each with and without the motorized head — and nothing else.
         self.assertEqual(
             {p.name for p in URDF_PATH.parent.glob("*.urdf")},
             {
-                urdf_path(m, jelly=jelly, wrist_camera=camera).name
+                urdf_path(m, jelly=jelly, wrist_camera=camera, head=head).name
                 for m in AxolModel
                 for jelly in JELLY_DESIGNS
                 for camera in WRIST_CAMERAS
+                for head in (False, True)
             }
             | {
-                urdf_path(AxolModel.MOBILE, gripper="parcel", jelly=jelly).name
+                urdf_path(
+                    AxolModel.MOBILE, gripper="parcel", jelly=jelly, head=head
+                ).name
                 for jelly in JELLY_DESIGNS
+                for head in (False, True)
             },
         )
 

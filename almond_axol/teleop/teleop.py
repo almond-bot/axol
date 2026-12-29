@@ -51,7 +51,7 @@ from ..robot.base import (
     mark_hardware_cleanup_uncertain,
 )
 from ..robot.control import ContactWatchdog
-from ..robot.head import Head, enable_or_warn
+from ..robot.head import Head, enable_or_warn, measured_angles
 from ..robot.jelly import Jelly
 from ..robot.start_pose import StartPoseError, check_start_pose
 from ..teleop_activity import TeleopActivityMarker
@@ -1790,7 +1790,9 @@ class VRTeleop:
                 ):
                     measured = command
                 q.append(measured)
-            feed.publish_joints(feed.now(), q[0], q[1], lift)
+            look = measured_angles(self._head)
+            turned = {} if look is None else {"head": look}
+            feed.publish_joints(feed.now(), q[0], q[1], lift, **turned)
         except Exception:  # noqa: BLE001 - the scene must never stop the arms
             if not self._scene_warned:
                 self._scene_warned = True

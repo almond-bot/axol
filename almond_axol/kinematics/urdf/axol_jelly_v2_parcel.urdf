@@ -187,9 +187,9 @@
     </link>
     <link name="left_wrist_camera">
         <inertial>
-            <origin xyz="-0.0109087 -0.0471823 -0.0391903" rpy="0 0 0" />
+            <origin xyz="-0.00601546 -0.047229 -0.0393122" rpy="0 0 0" />
             <mass value="0.06" />
-            <inertia ixx="1.76768e-05" ixy="-3.93503e-07" ixz="-2.69857e-07" iyy="2.14892e-05" iyz="-1.69218e-06" izz="1.69049e-05" />
+            <inertia ixx="1.76206e-05" ixy="-3.68156e-07" ixz="-2.74199e-07" iyy="2.14875e-05" iyz="-1.67685e-06" izz="1.69537e-05" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -216,9 +216,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="-0.0105603 -0.0439134 -0.0362108" rpy="-2.65429 -0.489142 -2.65429" />
+            <origin xyz="-0.00526989 -0.0449912 -0.0353572" rpy="-2.71286 -0.373496 -2.71286" />
             <geometry>
-                <cylinder radius="0.03197" length="0.01946" />
+                <cylinder radius="0.03081" length="0.02465" />
             </geometry>
         </ik_collision>
     </link>
@@ -336,9 +336,9 @@
     </link>
     <link name="left_w2">
         <inertial>
-            <origin xyz="-0.0316927 0.00736625 -0.106036" rpy="0 0 0" />
+            <origin xyz="-0.0326398 0.00737528 -0.106013" rpy="0 0 0" />
             <mass value="0.31" />
-            <inertia ixx="0.0025373" ixy="-1.95529e-05" ixz="0.000265223" iyy="0.00256773" iyz="0.000200855" izz="0.000192714" />
+            <inertia ixx="0.00253605" ixy="-1.74141e-05" ixz="0.000239306" iyy="0.00256168" iyz="0.000201047" izz="0.000187994" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -448,9 +448,9 @@
     </link>
     <link name="right_wrist_camera">
         <inertial>
-            <origin xyz="0.0109503 -0.0471832 -0.0392499" rpy="0 0 0" />
+            <origin xyz="0.00574449 -0.0472535 -0.0393075" rpy="0 0 0" />
             <mass value="0.06" />
-            <inertia ixx="1.76876e-05" ixy="3.63306e-07" ixz="2.93388e-07" iyy="2.15913e-05" iyz="-1.69341e-06" izz="1.69685e-05" />
+            <inertia ixx="1.76938e-05" ixy="3.55573e-07" ixz="2.19479e-07" iyy="2.13288e-05" iyz="-1.70352e-06" izz="1.678e-05" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -477,9 +477,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0.0105605 -0.0439133 -0.0362108" rpy="-2.65429 0.489144 2.65429" />
+            <origin xyz="0.00527012 -0.0449911 -0.0353572" rpy="-2.71286 0.373498 2.71286" />
             <geometry>
-                <cylinder radius="0.03197" length="0.01946" />
+                <cylinder radius="0.03081" length="0.02465" />
             </geometry>
         </ik_collision>
     </link>
@@ -597,9 +597,9 @@
     </link>
     <link name="right_w2">
         <inertial>
-            <origin xyz="0.0316846 0.00736747 -0.106025" rpy="0 0 0" />
+            <origin xyz="0.0326922 0.00738109 -0.106014" rpy="0 0 0" />
             <mass value="0.31" />
-            <inertia ixx="0.00253669" ixy="1.95847e-05" ixz="-0.000265384" iyy="0.00256715" iyz="0.000200897" izz="0.000192751" />
+            <inertia ixx="0.00253615" ixy="1.73178e-05" ixz="-0.000237848" iyy="0.00256149" iyz="0.000201244" izz="0.000187762" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1303,12 +1303,12 @@
         <child link="head_camera_right_optical" />
     </joint>
     <joint name="left_wrist_nano_left_optical_0" type="fixed">
-        <origin xyz="-0.005389 -0.045923 -0.05926" rpy="2.74889 -0.174533 3.14159" />
+        <origin xyz="-0.000389 -0.045923 -0.05926" rpy="2.74889 -0.174533 3.14159" />
         <parent link="left_gripper" />
         <child link="left_wrist_nano_left_optical" />
     </joint>
     <joint name="right_wrist_nano_left_optical_0" type="fixed">
-        <origin xyz="0.023116 -0.045923 -0.056135" rpy="2.74889 0.174533 3.14159" />
+        <origin xyz="0.018116 -0.045923 -0.056135" rpy="2.74889 0.174533 3.14159" />
         <parent link="right_gripper" />
         <child link="right_wrist_nano_left_optical" />
     </joint>

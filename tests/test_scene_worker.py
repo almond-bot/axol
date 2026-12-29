@@ -1095,13 +1095,14 @@ def test_batches_survive_the_pipe_format() -> None:
     batch = FeedBatch(
         (
             JointSample(1, 1.0, np.arange(8.0), -np.arange(8.0), None),
-            JointSample(3, 1.01, np.ones(8), np.zeros(8), 0.25),
+            JointSample(3, 1.01, np.ones(8), np.zeros(8), 0.25, (0.5, -0.25)),
         ),
         (BaseSample(2, 0.9, np.eye(4), "lidar", 4),),
     )
     out = unpack_batch(pack_batch(batch))
     assert [s.seq for s in out.joints] == [1, 3]
     assert out.joints[0].lift_raised is None and out.joints[1].lift_raised == 0.25
+    assert [s.head for s in out.joints] == [None, (0.5, -0.25)]
     np.testing.assert_array_equal(out.joints[0].q_right, -np.arange(8.0))
     assert out.base[0].source == "lidar" and out.base[0].epoch == 4
     empty = unpack_batch(pack_batch(FeedBatch((), ())))

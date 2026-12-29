@@ -25,6 +25,12 @@ def _isolated_joint_zero_record(tmp_path, monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_motorized_head(monkeypatch) -> None:
+    """The robot's model without the motorized head, whatever this host has."""
+    monkeypatch.setenv("AXOL_HEAD", "0")
+
+
+@pytest.fixture(autouse=True)
 def _isolated_agent_moves(tmp_path, monkeypatch) -> None:
     """Keep the robot agent's moves out of ~/.almond/agent."""
     from almond_axol.agent import robot as agent_robot

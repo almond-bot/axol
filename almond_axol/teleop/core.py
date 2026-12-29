@@ -3480,9 +3480,9 @@ class VRTeleopCore:
         ``positions``), falling back to the command in sim. ``lift`` is
         Jelly's lift height as a fraction of its travel (1 = fully raised,
         :attr:`~almond_axol.robot.jelly.Jelly.lift_raised`), ``None`` without
-        one. ``head`` is the running motorized head
+        one. ``head`` is the motorized head
         (:class:`~almond_axol.robot.head.Head`) or ``None``; its measured pan
-        and tilt go out so the headset can keep the head camera's picture
+        and tilt go out (with its motors off too) so the headset can keep the head camera's picture
         where the camera points. The message also names this Axol's URDF (under the VR server's
         ``/urdf`` mount), so the headset can draw the robot as it stands.
         Both teleop adapters (``axol teleop`` and collect-data) send it, so
@@ -3496,6 +3496,7 @@ class VRTeleopCore:
         self._last_joint_broadcast = now
 
         from ..constants import urdf_arm_joint_names
+        from ..robot.head import measured_angles
 
         left = out[:8]
         right = out[8:]
@@ -3509,6 +3510,7 @@ class VRTeleopCore:
                     left = np.asarray(meas)
                 else:
                     right = np.asarray(meas)
+        look = measured_angles(head)
         q = {
             name: round(float(v), 4)
             for name, v in zip(urdf_arm_joint_names(is_left=True), left[:7])
@@ -3544,11 +3546,8 @@ class VRTeleopCore:
                         else None
                     ),
                     "head": (
-                        {
-                            "pan": round(head.position.pan, 4),
-                            "tilt": round(head.position.tilt, 4),
-                        }
-                        if head is not None and head.running
+                        {"pan": round(look[0], 4), "tilt": round(look[1], 4)}
+                        if look is not None
                         else None
                     ),
                     # Gripper-pair geometry from the IK worker: the headset

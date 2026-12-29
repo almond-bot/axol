@@ -28,6 +28,7 @@ export function useJointPush(socket: WebSocket | null): RefObject<LiveRobotSampl
           r_grip: typeof v.r_grip === "number" ? v.r_grip : 1,
           grip_joints: gripJointValues(v.grip_joints),
           lift: typeof v.lift === "number" ? v.lift : null,
+          head: v.head && typeof v.head === "object" ? v.head : null,
         }
       } catch {
         // not ours

@@ -66,6 +66,10 @@ SIM_WRIST_LINKS: dict[str, str] = {
     "right_arm": "right_wrist_camera_optical",
 }
 TORSO_LINK = "root"
+# The motorized head's pan and tilt (almond_axol.robot.head.JOINT_NAMES), on
+# the models that have one. Its collision shape covers everywhere it turns, so
+# only the head camera's pose needs them.
+HEAD_JOINTS = ("head_pan_0", "head_tilt_0")
 # "The poser's body_fix as it stands", for calls that can also take a copy
 # of it read earlier (so a pose and the mask made for it use the same one).
 CURRENT_FIX: Any = object()
@@ -247,6 +251,7 @@ class RobotPoser:
         q_left: np.ndarray | None,
         q_right: np.ndarray | None,
         lift_raised: float | None,
+        head: tuple[float, float] | None = None,
     ) -> dict[str, float]:
         """URDF joint values: arm joints (rad), the grippers and the lift
         (fraction to metres).
@@ -254,7 +259,8 @@ class RobotPoser:
         An arm given as ``(8,)`` carries its gripper opening last (0 closed,
         1 open), which poses its fingers or the parcel gripper's plate. An
         unknown lift height (None) is taken as fully raised, as the 3D view
-        draws it.
+        draws it. ``head`` is the motorized head's pan and tilt (None:
+        straight ahead).
         """
         out: dict[str, float] = {}
         if q_left is not None:
@@ -265,6 +271,8 @@ class RobotPoser:
             out.update(self.grippers.values(_grip(q_left), _grip(q_right)))
         r = 1.0 if lift_raised is None else min(max(float(lift_raised), 0.0), 1.0)
         out[LIFT_JOINT] = (1.0 - r) * self.travel
+        if head is not None:
+            out.update(zip(HEAD_JOINTS, (float(v) for v in head), strict=True))
         return out
 
     def base_from(
@@ -274,11 +282,13 @@ class RobotPoser:
         q_right: np.ndarray | None = None,
         lift_raised: float | None = None,
         *,
+        head: tuple[float, float] | None = None,
         raw: bool = False,
     ) -> np.ndarray:
         """4x4 pose of ``link`` in the base frame, with :attr:`body_fix`
         applied to a link on the torso (``raw``: without it)."""
-        T = self.chain.relative(link, self.base, self.q(q_left, q_right, lift_raised))
+        q = self.q(q_left, q_right, lift_raised, head)
+        T = self.chain.relative(link, self.base, q)
         return T if raw else self.fixed(link, T)
 
     def on_body(self, link: str) -> bool:
@@ -577,7 +587,12 @@ def pose_at(
         if joints is None:
             return status, None, history.base_source
         T_base_link = poser.base_from(
-            link, joints.q_left, joints.q_right, joints.lift_raised, raw=raw
+            link,
+            joints.q_left,
+            joints.q_right,
+            joints.lift_raised,
+            head=joints.head,
+            raw=raw,
         )
     status, base = history.base_at(t)
     if base is None:

@@ -948,13 +948,27 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         # The arms clip commands to the same version's joint limits the IK
         # solves against.
         cfg.axol.robot_model = cfg.kinematics.robot_model
-    # This robot's camera calibration: resolved once, here, and loaded by
-    # every part of the session (IK, the page's planner, the 3D scene).
-    calibrated_model = _resolve_calibrated_model(cfg)
+    # Whether this robot has the motorized head, which its model follows. A
+    # head that is there but can't run now (switched off, no power) is still
+    # part of the model.
+    from ..robot import head_presence
+    from ..robot.head import head_for_session
+
+    head = await asyncio.to_thread(head_for_session, cfg.head, sim=cfg.sim)
+    has_head = head is not None or (
+        not cfg.sim and await asyncio.to_thread(head_presence.attached)
+    )
+    held = head_presence.hold(has_head)
     try:
-        await _run_arms(cfg, jelly_cfg)
+        # This robot's camera calibration: resolved once, here, and loaded by
+        # every part of the session (IK, the page's planner, the 3D scene).
+        calibrated_model = _resolve_calibrated_model(cfg)
+        try:
+            await _run_arms(cfg, jelly_cfg, head)
+        finally:
+            _release_calibrated_model(cfg, calibrated_model)
     finally:
-        _release_calibrated_model(cfg, calibrated_model)
+        head_presence.release(held)
 
 
 def _resolve_calibrated_model(cfg: TeleopCmdConfig) -> Any | None:
@@ -987,8 +1001,11 @@ def _release_calibrated_model(cfg: TeleopCmdConfig, model: Any | None) -> None:
     cfg.kinematics.model_urdf = None
 
 
-async def _run_arms(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig | None") -> None:
-    """Run a session that drives the arms (and Jelly, when attached)."""
+async def _run_arms(
+    cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig | None", head: Any | None = None
+) -> None:
+    """Run a session that drives the arms (with Jelly and the motorized
+    ``head``, when attached)."""
     from ..robot import Axol, Sim
     from ..teleop import VRTeleop
 
@@ -1017,9 +1034,6 @@ async def _run_arms(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig | None") -> No
     snap = 0.0
     if jelly_cfg is not None:
         jelly, snap = _open_jelly(cfg, jelly_cfg)
-    from ..robot.head import head_for_session
-
-    head = await asyncio.to_thread(head_for_session, cfg.head, sim=cfg.sim)
     arbiter = _make_arbiter(cfg, jelly, snap, has_arms=True)
     teleop = VRTeleop(
         robot,

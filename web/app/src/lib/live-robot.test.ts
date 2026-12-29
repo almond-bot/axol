@@ -37,6 +37,17 @@ describe("liveRobotTargets", () => {
     expect(liveRobotTargets({ ...sample, lift: null }, jelly).lift).toBe(0)
   })
 
+  it("turns the motorized head on a model that has one", () => {
+    const head = { pan: 0.4, tilt: -0.2 }
+    const robot = { joints: { head_pan_0: {}, head_tilt_0: {} } }
+    expect(liveRobotTargets({ ...sample, head }, robot)).toEqual({
+      head_pan_0: 0.4,
+      head_tilt_0: -0.2,
+    })
+    expect(liveRobotTargets({ ...sample, head }, jelly)).not.toHaveProperty("head_pan_0")
+    expect(liveRobotTargets({ ...sample, head: null }, robot)).toEqual({})
+  })
+
   it("skips the fingers and lift on a model without them", () => {
     const out = liveRobotTargets({ ...sample, lift: 0.5 }, { joints: { left_s1_0: {} } })
     expect(out).toEqual({})

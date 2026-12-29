@@ -289,6 +289,7 @@ def urdf_path(
     gripper: str = "parallel",
     jelly: str = "v1",
     wrist_camera: str = "zed_x_one_s",
+    head: bool | None = None,
 ) -> Path:
     """The bundled URDF for ``model`` (meshes resolve relative to :data:`URDF_DIR`).
 
@@ -297,6 +298,11 @@ def urdf_path(
     same for both parcel grippers. With the parallel gripper, on every
     version but ``CLASSIC``, ``wrist_camera`` (``AxolConfig.wrist_camera``)
     picks the ZED X One S model or the ZED X Nano one (``*_nano.urdf``).
+
+    ``head`` picks the model with the motorized pan/tilt head
+    (``*_head.urdf``), which every version but ``CLASSIC`` has. ``None`` asks
+    whether this robot's head motors answer
+    (:func:`almond_axol.robot.head_presence.attached`).
 
     Every version but ``CLASSIC`` is one full model — IK, the viewers and
     physics simulators all load it: every moving part (the Jelly base and
@@ -311,11 +317,25 @@ def urdf_path(
         return URDF_DIR / _URDF_FILES[model]
     v2 = model is AxolModel.MOBILE and normalize_jelly_design(jelly) == "v2"
     if model is AxolModel.MOBILE and is_parcel_gripper(gripper):
-        return URDF_DIR / (_JELLY_V2_PARCEL_URDF if v2 else _PARCEL_URDF)
-    name = _JELLY_V2_URDF if v2 else _URDF_FILES[model]
-    if normalize_wrist_camera(wrist_camera) == "zed_x_nano":
-        name = name.removesuffix(".urdf") + "_nano.urdf"
-    return URDF_DIR / name
+        name = _JELLY_V2_PARCEL_URDF if v2 else _PARCEL_URDF
+    else:
+        name = _JELLY_V2_URDF if v2 else _URDF_FILES[model]
+        if normalize_wrist_camera(wrist_camera) == "zed_x_nano":
+            name = name.removesuffix(".urdf") + "_nano.urdf"
+    if head is None:
+        from .robot.head_presence import attached
+
+        head = attached()
+    return with_head(URDF_DIR / name) if head else URDF_DIR / name
+
+
+def with_head(path: Path) -> Path:
+    """The model at ``path`` with the motorized head, or ``path`` itself when
+    it has one already or there is none (the classic model)."""
+    if path.stem.endswith("_head"):
+        return path
+    head = path.with_name(f"{path.stem}_head.urdf")
+    return head if head.is_file() else path
 
 
 def has_wrist_depth(
@@ -341,6 +361,7 @@ def camera_urdf_path(
     gripper: str = "parallel",
     jelly: str = "v1",
     wrist_camera: str = "zed_x_one_s",
+    head: bool | None = None,
 ) -> Path:
     """The URDF the camera tools (MCAP recording, camera calibration) use
     for ``model``: its own (``jelly`` picks the Jelly it rides on, as in
@@ -355,6 +376,7 @@ def camera_urdf_path(
         gripper=gripper if model is AxolModel.MOBILE else "parallel",
         jelly=jelly,
         wrist_camera=wrist_camera,
+        head=head,
     )
 
 

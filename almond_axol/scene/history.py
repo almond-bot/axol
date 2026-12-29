@@ -66,6 +66,7 @@ class JointState:
     q_left: np.ndarray
     q_right: np.ndarray
     lift_raised: float | None
+    head: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +102,7 @@ class RobotHistory:
         self.keep_s = keep_s
         self.max_gap = max_gap
         self._jt: list[float] = []
-        self._jq: list[tuple[np.ndarray, np.ndarray, float | None]] = []
+        self._jq: list[JointState] = []
         self._bt: list[float] = []
         self._bs: list[BaseSample] = []
         self.epoch: int | None = None
@@ -120,10 +121,11 @@ class RobotHistory:
     @_locked
     def add_joint(self, s: JointSample) -> None:
         t = float(s.t)
-        item = (
+        item = JointState(
             np.asarray(s.q_left, float),
             np.asarray(s.q_right, float),
             s.lift_raised,
+            s.head,
         )
         if not self._jt or t >= self._jt[-1]:
             self._jt.append(t)
@@ -212,10 +214,7 @@ class RobotHistory:
 
     @_locked
     def latest_joints(self) -> JointState | None:
-        if not self._jq:
-            return None
-        ql, qr, lift = self._jq[-1]
-        return JointState(ql, qr, lift)
+        return self._jq[-1] if self._jq else None
 
     @_locked
     def joints_at(self, t: float) -> tuple[Status, JointState | None]:
@@ -233,16 +232,23 @@ class RobotHistory:
             return "old", None
         i = bisect.bisect_left(self._jt, t)
         if self._jt[i] == t or i == 0:
-            ql, qr, lift = self._jq[i]
-            return "ok", JointState(ql, qr, lift)
+            return "ok", self._jq[i]
         t0, t1 = self._jt[i - 1], self._jt[i]
         if t1 - t0 > self.max_gap:
             return "gap", None
         f = (t - t0) / (t1 - t0)
         a, b = self._jq[i - 1], self._jq[i]
-        lift = _lerp_opt(a[2], b[2], f)
+        head = b.head if f >= 0.5 else a.head
+        if a.head is not None and b.head is not None:
+            head = (
+                a.head[0] + (b.head[0] - a.head[0]) * f,
+                a.head[1] + (b.head[1] - a.head[1]) * f,
+            )
         return "ok", JointState(
-            a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, lift
+            a.q_left + (b.q_left - a.q_left) * f,
+            a.q_right + (b.q_right - a.q_right) * f,
+            _lerp_opt(a.lift_raised, b.lift_raised, f),
+            head,
         )
 
     @_locked

@@ -65,6 +65,7 @@ The bundled URDFs are in `almond_axol/kinematics/urdf/`, one per version. All bu
 | `axol_jelly_v2.urdf` | Axol on Jelly v2, when `jelly.design` is `v2` | as above |
 | `axol_jelly_v2_parcel.urdf` | Axol on Jelly v2 with the parcel gripper | as above, with a hinged plate per gripper |
 | `*_nano.urdf` | Any of the parallel-gripper models above (not `axol.urdf`) with a ZED X Nano on each gripper, when `axol.wrist_camera` is `zed_x_nano` | as the model it replaces |
+| `*_head.urdf` | Any of the models above (not `axol.urdf`) with the motorized head, when both head motors answer on `can_alm_axol_h` | as the model it replaces, with the head's pan and tilt (`head_pan_0`, `head_tilt_0`) |
 
 **One model for everything.** Each generated file describes the full robot. IK, the sim viewer, the headset overlay, the control panel's viewer and physics simulators all load it. With every body joint at zero, the torso root (`root`) is the world origin, so poses match `axol.urdf`. IK loads the file through `almond_axol.kinematics.model.ik_urdf`, which:
 
@@ -91,6 +92,10 @@ On Jelly v2, each parcel gripper carries a ZED X Nano on a mount. `axol_jelly_v2
 The parcel gripper model exists for Jelly only. The other versions keep the parallel gripper whichever gripper is fitted.
 
 **Jelly v2.** With `jelly.design` set to `v2` (**Jelly type** in the control panel), Axol on Jelly uses Jelly v2's models: `axol_jelly_v2.urdf`, or `axol_jelly_v2_parcel.urdf` with a parcel gripper. The solver reads the setting from `KinematicsConfig.jelly_design`, and teleop fills it in from `JellyConfig.design`. IK keeps the arms clear of Jelly v2's deck, lift column, rear housing and lidar dome.
+
+**Motorized head.** There is no setting for the head. When both head motors answer on `can_alm_axol_h`, `urdf_path` picks the model with the head. Pass `head=True` or `head=False` to choose it yourself. `head_pan_0` is 0 straight ahead and positive to the left. `head_tilt_0` is 0 level and positive up. The 3D scene, the control panel's viewer and the headset overlay turn the head with its motors, and the head camera's frames turn with it. IK does not move the head. It keeps the arms clear of everywhere the head can turn.
+
+The position of the camera inside the head is an estimate until you run `axol calibration.cameras`.
 
 **Wrist camera.** With `axol.wrist_camera` set to `zed_x_nano` (**Wrist camera** in the control panel), every version but `axol.urdf` uses its `*_nano.urdf` model with the parallel gripper. The solver reads it from `KinematicsConfig.wrist_camera`. Each gripper carries a ZED X Nano on its 35° mount instead of the ZED X One S. IK keeps the arms clear of the Nano's mount. The Nano's left lens is the `*_wrist_camera_optical` frame, and `*_wrist_nano_left_optical` is the same frame. The 3D scene fuses the Nanos' depth.
 

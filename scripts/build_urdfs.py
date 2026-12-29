@@ -80,6 +80,14 @@ gripper's STEP file first::
 
     uv run --with fast-simplification --with 'cadquery-ocp<7.9' \\
         python scripts/build_urdfs.py --parcel-nano --parcel-cad gripper.step
+
+``--head`` makes the models with the motorized pan/tilt head
+(``axol_*_head.urdf``) from all the others, so run it after any of the above
+(see :func:`derive_head`). ``--head-export`` first makes the head's meshes from
+the Onshape export of the robot that has one::
+
+    uv run --with fast-simplification python scripts/build_urdfs.py \\
+        --head --head-export head/almond_urdf
 """
 
 from __future__ import annotations
@@ -621,10 +629,10 @@ HEAD_PROJECTION_BEHIND_COVER = 0.007205
 # before on one robot (each Nano's depth on Jelly v2's deck, both arms at joint
 # zero) were tilted 3.5 degrees (left) and 2.9 degrees (right) from these. That
 # fit ties the tilt and z down well, but not x and y: it put the right lens
-# 2.5 mm from here and the left one 22 mm, inside the gripper's body.
+# 7.5 mm from here and the left one 17 mm, inside the gripper's body.
 NANO_WRIST_FRAMES: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {
-    "left": ((-0.005389, -0.045923, -0.059260), (2.748894, -0.174533, np.pi)),
-    "right": ((0.023116, -0.045923, -0.056135), (2.748894, 0.174533, np.pi)),
+    "left": ((-0.000389, -0.045923, -0.059260), (2.748894, -0.174533, np.pi)),
+    "right": ((0.018116, -0.045923, -0.056135), (2.748894, 0.174533, np.pi)),
 }
 
 # What the viewers draw at each wrist Nano's frame, so an operator can check
@@ -720,6 +728,15 @@ HEAD_CAMERA_NOTE = (
     "Head camera frames (head_camera_*_optical, ZED X Mini Wide): each lens's "
     "projection centre from Stereolabs' model, 7.2 mm behind its front cover."
 )
+PAN_TILT_HEAD_NOTE = (
+    "Motorized head: head_pan_0 (0 = straight ahead, positive left) turns the "
+    "neck (head), head_tilt_0 (0 = level, positive up) the shell on it "
+    "(head_tilt), as almond_axol.robot.head reports them. IK freezes both and "
+    "keeps the arms clear of everywhere the head can reach (head's "
+    "ik_collision). Head camera frames (head_camera_*_optical, ZED X Mini): "
+    "an ESTIMATE, since the head's CAD is its outer shell and shows no "
+    "camera; axol calibration.cameras measures the real one."
+)
 NANO_MOUNT_NOTE = (
     "Wrist camera frames (*_wrist_camera_optical, ZED X Nano on its 35 "
     "degree wrist mount): the left lens, placed from the mount's CAD (the "
@@ -743,7 +760,7 @@ WRIST_CAMERA_NOTE = (
     "(its FOV solid's rays meet on the lens axis 2.2 mm behind the front "
     "glass); fitting real wrist images through each camera's factory "
     "calibration agrees within the fit's ~3 mm resolution. Roll puts the "
-    "gripper at the bottom of the image, as in real frames. " + HEAD_CAMERA_NOTE
+    "gripper at the bottom of the image, as in real frames. "
 )
 
 # Joint effort (N·m or N) / velocity (rad/s or m/s) in the sim model for the
@@ -799,8 +816,12 @@ class Variant:
     # the ZED X One S of the export, or the ZED X Nano on its own mount
     # (derive_nano).
     wrist_camera: str = "zed_x_one_s"
-    # A model made by --derive from this generated URDF, not from an export.
+    # A model made by --derive or --head from this generated URDF, not from an
+    # export.
     derived_from: Path | None = None
+    # The motorized pan/tilt head in place of the fixed head camera
+    # (derive_head).
+    head: bool = False
 
     @property
     def all_anchors(self) -> dict[str, str]:
@@ -984,6 +1005,21 @@ NANO_VARIANTS = tuple(
     _with_nano(v) for v in (PARALLEL, PARALLEL_ON_JELLY_V2, *MOUNT_VARIANTS)
 )
 DERIVED = (PARALLEL_ON_JELLY_V2, *NANO_VARIANTS)
+
+
+def _with_head(variant: Variant) -> Variant:
+    return replace(
+        variant,
+        output=variant.output.with_name(f"{variant.output.stem}_head.urdf"),
+        head=True,
+        derived_from=variant.output,
+    )
+
+
+# Every model with the motorized head, made by --head (rerun it after a build
+# or --derive). Any Axol can carry the head: which model a robot uses follows
+# from whether its head motors answer (almond_axol.robot.head).
+HEAD_VARIANTS = tuple(_with_head(v) for v in (*VARIANTS, *DERIVED))
 
 
 # How far each finger slides from closed to fully open (m): half the
@@ -2262,6 +2298,7 @@ def _lidar_note(body: Body) -> str:
 def _header(variant: Variant) -> str:
     """The generated file's header comment."""
     body = variant.body
+    head_note = PAN_TILT_HEAD_NOTE if variant.head else HEAD_CAMERA_NOTE
     gripper = (
         "With the parcel gripper (AxolConfig.gripper = parcel): a fixed jaw "
         "and a plate hinged on it, "
@@ -2282,7 +2319,8 @@ def _header(variant: Variant) -> str:
                 else ""
             )
         ),
-        gripper_joints=variant.gripper_joints,
+        gripper_joints=variant.gripper_joints
+        + (", and the head's pan and tilt" if variant.head else ""),
         ik=" ".join(
             (
                 body.note,
@@ -2294,7 +2332,8 @@ def _header(variant: Variant) -> str:
         sim=SIM_BODY_NOTE.get(body.key, ""),
     )
     derived = (
-        f"Derived (scripts/build_urdfs.py, derive) from {variant.derived_from.name}. "
+        f"Derived (scripts/build_urdfs.py, {'derive_head' if variant.head else 'derive'}) "
+        f"from {variant.derived_from.name}. "
         if variant.derived_from is not None
         else ""
     )
@@ -2319,11 +2358,16 @@ def _header(variant: Variant) -> str:
         + model_note
         + " "
         + (
-            NANO_MOUNT_NOTE + HEAD_CAMERA_NOTE
-            if variant.wrist_camera == "zed_x_nano"
-            else WRIST_CAMERA_NOTE
-            if variant.wrist_cameras
-            else (NANO_CAMERA_NOTE if variant.nano_wrists else "") + HEAD_CAMERA_NOTE
+            (
+                NANO_MOUNT_NOTE
+                if variant.wrist_camera == "zed_x_nano"
+                else WRIST_CAMERA_NOTE
+                if variant.wrist_cameras
+                else NANO_CAMERA_NOTE
+                if variant.nano_wrists
+                else ""
+            )
+            + head_note
         )
         + (" " + _lidar_note(body) if body.lidar is not None else "")
     )
@@ -2878,10 +2922,18 @@ def refit_ik(path: Path, only: frozenset[str] | None = None) -> None:
         refit_classic_ik()
         return
     variant = next(
-        (v for v in (*VARIANTS, *DERIVED) if v.output == path.resolve()), None
+        (
+            v
+            for v in (*VARIANTS, *DERIVED, *HEAD_VARIANTS)
+            if v.output == path.resolve()
+        ),
+        None,
     )
     if variant is None:
         raise SystemExit(f"{path}: not a generated URDF")
+    if variant.head:
+        # Its shapes are the fixed-head model's, but the head's (head_sweep).
+        raise SystemExit(f"{path}: refit {variant.derived_from.name}, then run --head")
     text = path.read_text()
     root = ET.fromstring(text[text.index("-->") + 4 :])
 
@@ -3318,6 +3370,11 @@ PARCEL_HINGE_X = -0.011092
 # How far (degrees) the CAD's plate stands open from the joint's zero, where
 # its blade is parallel to the gripper's z.
 PARCEL_CAD_PLATE_DEG = 44.475
+# How far (m, in the left gripper's +x) the Nano's mount and camera sit from
+# where the STEP file has them: the complete robot's export (the pan/tilt head's,
+# HEAD_EXPORT_PARTS) has the same mount with the same camera pitch, 5 mm
+# further across the gripper on both sides.
+PARCEL_MOUNT_SHIFT_X = 0.005
 # The solids used, each by its volume (cm3) and centroid (mm), since the
 # file's parts have no names. Fasteners and the wrist's own parts are left out.
 PARCEL_CAD_SOLIDS: dict[str, tuple[tuple[float, tuple[float, float, float]], ...]] = {
@@ -3455,6 +3512,8 @@ def parcel_nano_meshes(step: Path) -> None:
             mesh = found[0](0.05 if role.endswith("view") else 0.2).apply_transform(
                 PARCEL_CAD_TO_GRIPPER
             )
+            if role not in ("jaw", "motor", "plate"):
+                mesh.apply_translation((PARCEL_MOUNT_SHIFT_X, 0.0, 0.0))
             parts.setdefault(role, []).append(mesh)
     lens = _frame_pose(*NANO_WRIST_FRAMES["left"])
     for role, along_x in (("left_view", 0.0), ("right_view", 2 * NANO_HALF_BASELINE_M)):
@@ -3605,6 +3664,199 @@ def fit_parcel_nano(variant: Variant) -> None:
     )
 
 
+# -- the motorized head -------------------------------------------------------------
+#
+# The export of Axol on Jelly v2 with the pan/tilt head has the neck (part_5,
+# turned by the pan motor in the shoulder bar) and the head's shell (surface_1,
+# tilted by the motor in the neck). The shoulder bar and the arms are the same
+# as every other export's.
+
+HEAD_SUBDIR = "meshes/head"
+# The export's part and joint for each of the head's links.
+HEAD_EXPORT_PARTS = {
+    "neck": ("part_5", "revolute_7"),
+    "shell": ("surface_1", "revolute_8"),
+}
+# The pan axis where it leaves the shoulder bar, and the tilt axis, in the
+# torso's frame (m, +x forward, +z up) with the head straight ahead.
+HEAD_PAN_AT = np.array([-0.00745, 0.0, 0.9211])
+HEAD_TILT_AT = np.array([0.00255, 0.0, 0.9931])
+# The CAD draws the shell with its face leaning this far down (degrees), where
+# its tilt runs from -53 to +47. The head driver's zero is the face level, so
+# the same stops read -60 and +40 (almond_axol.robot.head.STOPS_DEG).
+HEAD_CAD_TILT_DEG = -7.0
+# ESTIMATE: the head camera's left lens and half its baseline, in the tilt
+# link's frame. The CAD has no camera in the shell: this puts a ZED X Mini
+# behind the middle of its face.
+HEAD_LENS = np.array([0.077, 0.025, 0.038])
+# Masses (kg), ESTIMATES: the neck with the tilt motor, the shell with the
+# camera.
+HEAD_MASSES = {"neck": 0.4, "shell": 0.6}
+HEAD_COLORS = {"neck": (0.302, 0.302, 0.302, 1.0), "shell": (0.82, 0.82, 0.8, 1.0)}
+HEAD_EFFORT_VELOCITY = (7.0, 3.0)
+
+
+def _tilted(degrees: float) -> np.ndarray:
+    """The head's tilt as a transform about the tilt axis: positive is up."""
+    return trimesh.transformations.rotation_matrix(
+        np.radians(degrees), (0.0, -1.0, 0.0)
+    )
+
+
+def head_meshes(export_dir: Path) -> None:
+    """Write :data:`HEAD_SUBDIR` from the head's export: the neck and the shell
+    in their links' frames, and the hulls they collide as."""
+    export = _load(next((export_dir / "urdf").glob("*.urdf")))
+    tf, _ = align(_load(CLASSIC_URDF), export)
+    _zero(export)
+    at = {"neck": HEAD_PAN_AT, "shell": HEAD_TILT_AT}
+    out_dir = URDF_DIR / HEAD_SUBDIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name, (part, joint_name) in HEAD_EXPORT_PARTS.items():
+        here = (tf @ export.get_transform(part, export.base_link))[:3, 3]
+        # Where along the tilt axis the CAD puts its joint says nothing.
+        apart = (here - at[name]) * (1.0, 0.0 if name == "shell" else 1.0, 1.0)
+        off = float(np.linalg.norm(apart))
+        if off > 5e-4:
+            raise SystemExit(
+                f"the head's {joint_name} is at {np.round(here, 5)}, "
+                f"{off * 1e3:.2f} mm from where the generator has it"
+            )
+        limit = export.joint_map[joint_name].limit
+        print(f"head {name}: {np.degrees([limit.lower, limit.upper]).round(1)} degrees")
+        pose = np.linalg.inv(_translation(at[name]))
+        if name == "shell":
+            pose = _tilted(-HEAD_CAD_TILT_DEG) @ pose
+        meshes = []
+        for visual in export.link_map[part].visuals:
+            mesh = _mesh(export_dir, visual.geometry.mesh.filename)
+            to_root = tf @ export.get_transform(part, export.base_link)
+            if visual.origin is not None:
+                to_root = to_root @ visual.origin
+            meshes.append(mesh.copy().apply_transform(pose @ to_root))
+        mesh, error = _decimate(trimesh.util.concatenate(meshes), 2000, 1e-3)
+        print(f"head {name}: {len(mesh.faces)} faces, {error * 1e3:.2f} mm off")
+        mesh.export(out_dir / f"{name}.stl")
+        snapped = np.unique(np.round(mesh.vertices / 2e-3) * 2e-3, axis=0)
+        hull = trimesh.PointCloud(snapped).convex_hull
+        hull.export(out_dir / f"{name}_collision.stl")
+
+
+def head_sweep(neck: np.ndarray, shell: np.ndarray) -> Spec:
+    """The smallest upright capsule on the pan axis, in the neck's frame, over
+    the neck and the shell (their points, each in its link's frame) at every
+    tilt. Panning turns it about its axis, so it covers every pan too."""
+    from almond_axol.robot.head import STOPS_DEG
+
+    to_neck = HEAD_TILT_AT - HEAD_PAN_AT
+    points = [neck]
+    for tilt in np.arange(STOPS_DEG["tilt"][0], STOPS_DEG["tilt"][1] + 1, 5.0):
+        points.append(trimesh.transform_points(shell, _tilted(tilt)) + to_neck)
+    pts = np.vstack(points)
+    radial, z = np.hypot(pts[:, 0], pts[:, 1]), pts[:, 2]
+    best = None
+    for radius in np.arange(radial.max(), radial.max() + 0.05, 5e-4):
+        # How far past an end of the straight section a point may be.
+        past = np.sqrt(np.maximum(radius**2 - radial**2, 0.0))
+        top, bottom = float((z - past).max()), float((z + past).min())
+        length = max(top - bottom, 0.0)
+        if length == 0.0:
+            top = bottom = (top + bottom) / 2.0
+        volume = np.pi * radius**2 * (length + 4.0 / 3.0 * radius)
+        if best is None or volume < best[0]:
+            best = (volume, radius, length, (top + bottom) / 2.0)
+    _, radius, length, middle = best
+    # An almost round sweep still needs a straight section to be a cylinder.
+    return (
+        "cylinder",
+        _ceil(radius + _IK_PAD),
+        max(_ceil(length), 1e-3),
+        np.array([0.0, 0.0, middle]),
+        "0 0 0",
+    )
+
+
+def derive_head(variant: Variant) -> None:
+    """A generated model with the motorized head: the fixed camera and its
+    bracket (the ``head`` link's parts) give way to the neck, which pans, and
+    the shell on it (``head_tilt``) carries the head camera's frames."""
+    from almond_axol.robot.head import JOINT_NAMES, STOPS_DEG
+
+    root = _parse_generated(variant.derived_from)
+    links = {ln.get("name"): ln for ln in root.findall("link")}
+    joints = {j.find("child").get("link"): j for j in root.findall("joint")}
+    full = yourdfpy.URDF.load(
+        io.StringIO(ET.tostring(root, encoding="unicode")),
+        build_collision_scene_graph=False,
+        load_meshes=False,
+        mesh_dir=str(URDF_DIR),
+    )
+    _zero(full)
+    head = links["head"]
+    for el in list(head):
+        head.remove(el)
+    tilt_link = ET.Element("link", name="head_tilt")
+    root.insert(list(root).index(head) + 1, tilt_link)
+    points = {}
+    for name, link in (("neck", head), ("shell", tilt_link)):
+        mesh = f"{HEAD_SUBDIR}/{name}.stl"
+        link.append(_mesh_element("visual", mesh, HEAD_COLORS[name]))
+        ref = f"{HEAD_SUBDIR}/{name}_collision.stl"
+        link.append(_mesh_element("collision", ref, None))
+        hull = trimesh.load(URDF_DIR / ref, force="mesh").convex_hull
+        points[name] = hull.vertices
+        mass, com = HEAD_MASSES[name], hull.center_mass
+        _inertial(link, mass, com, _hull_inertia(hull, mass, com))
+    _collision(head, "ik_collision", head_sweep(points["neck"], points["shell"]))
+    # After the links, in place of the fixed joint.
+    at = list(root).index(joints["head"])
+    parent = joints["head"].find("parent").get("link")
+    root.remove(joints["head"])
+    tail = list(root)[at:]
+    for el in tail:
+        root.remove(el)
+    s1 = full.get_transform(parent, "root")
+    for axis, name_parent, child, pose, turn in (
+        (
+            "pan",
+            parent,
+            "head",
+            np.linalg.inv(s1) @ _translation(HEAD_PAN_AT),
+            (0.0, 0.0, 1.0),
+        ),
+        (
+            "tilt",
+            "head",
+            "head_tilt",
+            _translation(HEAD_TILT_AT - HEAD_PAN_AT),
+            (0.0, -1.0, 0.0),
+        ),
+    ):
+        _joint(
+            root,
+            JOINT_NAMES[axis],
+            "revolute",
+            name_parent,
+            child,
+            pose,
+            np.array(turn),
+            tuple(np.radians(STOPS_DEG[axis])),
+            effort_velocity=HEAD_EFFORT_VELOCITY,
+        )
+    for el in tail:
+        root.append(el)
+    for lens, side in (("left", 1.0), ("right", -1.0)):
+        joint = joints[f"head_camera_{lens}_optical"]
+        pose = _translation(HEAD_LENS * np.array([1.0, side, 1.0]))
+        # Looking forward: +z ahead, +x right, +y down.
+        pose[:3, :3] = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+        joint.find("parent").set("link", "head_tilt")
+        origin = joint.find("origin")
+        origin.set("xyz", _fmt(pose[:3, 3]))
+        origin.set("rpy", _fmt(_rpy(pose[:3, :3])))
+    _write_generated(variant, root)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument(
@@ -3683,6 +3935,19 @@ def main() -> None:
         help="with --derive: the Nano wrist mount's folder (with out/ and "
         f"refs/), to refresh {NANO_SUBDIR} from",
     )
+    ap.add_argument(
+        "--head",
+        action="store_true",
+        help="make the models with the motorized pan/tilt head from the "
+        "generated ones (see derive_head)",
+    )
+    ap.add_argument(
+        "--head-export",
+        type=Path,
+        metavar="DIR",
+        help="with --head: the Onshape export of the robot with that head, to "
+        f"refresh {HEAD_SUBDIR} from",
+    )
     args = ap.parse_args()
     if not (
         args.export_dirs
@@ -3691,10 +3956,11 @@ def main() -> None:
         or args.wheel_wells
         or args.parcel_nano
         or args.derive
+        or args.head
     ):
         ap.error(
             "give Onshape exports, --refit-ik, --hidden-lift or --wheel-wells "
-            "URDFs, --parcel-nano or --derive"
+            "URDFs, --parcel-nano, --derive or --head"
         )
     for export_dir in args.export_dirs:
         build(args, export_dir)
@@ -3710,6 +3976,11 @@ def main() -> None:
         fit_parcel_nano(PARCEL_ON_JELLY_V2)
     if args.derive:
         derive(args.nano_mount)
+    if args.head:
+        if args.head_export is not None:
+            head_meshes(args.head_export)
+        for variant in HEAD_VARIANTS:
+            derive_head(variant)
     if args.export_dirs or args.wheel_wells or args.derive:
         drop_whole_decks()
 
