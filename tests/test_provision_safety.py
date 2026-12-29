@@ -357,6 +357,15 @@ class ProvisionSafetyTest(unittest.TestCase):
         )
         self.assertEqual(attempted[-2:], ["share", "tuning"])
 
+    def test_an_older_updater_leaves_the_long_steps_to_the_next_start(self) -> None:
+        attempted, exc, stderr = self._run_with_failures(set(), under_serve=True)
+
+        self.assertIsNone(exc)
+        self.assertIn("pyzed", attempted)
+        for label in ("sdk", "depth-model", "servo-gpu"):
+            self.assertNotIn(label, attempted)
+        self.assertIn("ZED SDK (zed.sdk) (not started, out of time)", stderr)
+
     def test_an_operator_run_has_no_budget(self) -> None:
         ticks = iter(range(0, 100_000, 3600))
         attempted, exc, _stderr = self._run_with_failures(

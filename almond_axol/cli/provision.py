@@ -511,13 +511,20 @@ def _run_locked() -> None:
 
     failed: list[str] = []
     deferred: list[str] = []
+    # An older release's updater ends the whole run after a fixed time and
+    # then reports a failed update. What can take that long waits for the
+    # first start of the new release, which repairs the host with no limit.
+    hurried = spawned_by_serve() and not os.environ.get(OPTIONAL_BUDGET_ENV)
     deadline: float | None = None
 
     def step(label: str, fn: Callable[[], object]) -> None:
         if not _step(label, fn):
             failed.append(label)
 
-    def optional(label: str, fn: Callable[[], object]) -> None:
+    def optional(label: str, fn: Callable[[], object], *, long: bool = False) -> None:
+        if long and hurried:
+            deferred.append(label)
+            return
         if deadline is not None and time.monotonic() > deadline:
             _logger.warning("provision: %s not started: out of time", label)
             deferred.append(label)
@@ -579,7 +586,7 @@ def _run_locked() -> None:
     optional("ZED Box camera driver (zed.driver)", zed_driver.ensure_driver)
     # The ZED SDK release paired with that driver, only once the driver is
     # current. Before the pyzed and plugin steps, which rebuild for it.
-    optional("ZED SDK (zed.sdk)", zed_sdk.ensure)
+    optional("ZED SDK (zed.sdk)", zed_sdk.ensure, long=True)
     have_sdk = _ZED_SDK.exists()
     if have_sdk:
         optional("pyzed (zed.install)", zed_install.run)
@@ -598,12 +605,16 @@ def _run_locked() -> None:
         # The 3D scene's neural depth model, optimized for this GPU. Minutes
         # the first time, then a file check; without it the scene reports the
         # model isn't prepared.
-        optional("ZED neural depth model (zed.depth-model)", zed_depth_model.ensure)
+        optional(
+            "ZED neural depth model (zed.depth-model)",
+            zed_depth_model.ensure,
+            long=True,
+        )
     # The visual servo's GPU environment on a Jetson Thor: PyTorch's CUDA
     # build and SAM 3, apart from the tool env (serve keeps its CPU torch
     # next to the ZED pipelines). Self-gates on the Thor; a quick check
     # after the first build.
-    optional("visual servo GPU environment (servo.gpu)", servo_gpu.run)
+    optional("visual servo GPU environment (servo.gpu)", servo_gpu.run, long=True)
     # After every step that writes into the tool env (pyzed, PyGObject) and
     # after the reinstall a self-update just ran under serve's 027 umask:
     # without it the operator's own `axol` fails with "command not found".

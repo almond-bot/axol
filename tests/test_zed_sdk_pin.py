@@ -7,7 +7,6 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from almond_axol.cli.zed import driver, sdk
@@ -69,6 +68,7 @@ class EnsureTests(unittest.TestCase):
         self.run_root = Mock()
         for target, name, value in (
             (sdk, "_VERSION_HEADER", header),
+            (sdk, "_ROOT_CACHE_DIR", directory / "cache"),
             (driver, "_L4T_RELEASE_FILE", release_file),
             (driver, "_installed_driver_packages", Mock(return_value=drivers)),
             (driver, "drivers_current", Mock(return_value=current)),
@@ -91,6 +91,13 @@ class EnsureTests(unittest.TestCase):
             with self.subTest(version), self._host(sdk_version=version, drivers={}):
                 self.assertFalse(sdk.ensure())
                 self.install.assert_not_called()
+
+    def test_an_install_cut_short_after_the_header_is_done_again(self) -> None:
+        with self._host(sdk_version=_THOR.version, drivers={}):
+            sdk._ROOT_CACHE_DIR.mkdir()  # noqa: SLF001
+            (sdk._ROOT_CACHE_DIR / _THOR.installer_name).touch()  # noqa: SLF001
+            self.assertTrue(sdk.ensure())
+        self.install.assert_called_once_with(_THOR)
 
     def test_older_sdk_is_upgraded_to_the_pin(self) -> None:
         drivers = {"stereolabs-advantech-mic742": "1.5.0-L4T39.2.0"}
@@ -137,7 +144,11 @@ class InstallerTests(unittest.TestCase):
                 sdk._check_installer(installer, _THOR)  # noqa: SLF001
 
     def test_install_runs_the_verified_installer_and_restores_the_owner(self) -> None:
-        payload = b"installer"
+        payload = b"""\
+[ "$*" = "--nox11 --accept -- silent skip_python" ] || exit 9
+[ ! -e "$ROOT/fail" ] || { echo broken; exit 3; }
+cp "$ROOT/new.hpp" "$ROOT/Camera.hpp"
+"""
         release = sdk._Release(  # noqa: SLF001
             l4t=("39", "2"),
             version="5.6.1",
@@ -151,38 +162,41 @@ class InstallerTests(unittest.TestCase):
             zed = root / "zed"
             zed.mkdir()
             header = root / "Camera.hpp"
-            calls: list[list[str]] = []
+            (root / "new.hpp").write_text(_header("5.6.1"))
+            during: list[bool] = []
 
             def fetch(url: str, destination: Path, **_: object) -> None:
                 destination.write_bytes(payload)
-
-            def run(cmd: list[str], **_: object) -> SimpleNamespace:
-                calls.append(cmd)
-                if cmd[0] == "sh":
-                    header.write_text(_header("5.6.1"))
-                return SimpleNamespace(returncode=0, stdout="", stderr="")
+                during.append(sdk.installing())
 
             with (
                 patch.object(sdk, "_ROOT_CACHE_DIR", cache),
                 patch.object(sdk, "_ZED_DIR", zed),
                 patch.object(sdk, "_VERSION_HEADER", header),
+                patch.object(sdk, "_LOCK", root / "lock"),
                 patch.object(sdk.os, "geteuid", return_value=0),
-                patch.object(sdk, "secure_ensure_directory", lambda p, mode: p.mkdir()),
+                patch.object(sdk, "package_manager_command", lambda cmd: cmd),
+                patch.dict(sdk.os.environ, {"ROOT": directory}),
+                patch.object(
+                    sdk,
+                    "secure_ensure_directory",
+                    lambda p, mode: p.mkdir(exist_ok=True),
+                ),
                 patch.object(sdk, "atomic_https_download", side_effect=fetch),
-                patch.object(sdk.subprocess, "run", side_effect=run),
                 patch.object(sdk.sys, "stdout"),
             ):
+                self.assertFalse(sdk.installing())
+                (root / "fail").touch()
+                with self.assertRaisesRegex(RuntimeError, "broken"):
+                    sdk._install_as_root(release)  # noqa: SLF001
+                # Kept for the next try, and the sign that one is needed.
+                self.assertTrue(sdk._unfinished(release))  # noqa: SLF001
+                (root / "fail").unlink()
                 sdk._install_as_root(release)  # noqa: SLF001
-
-            self.assertEqual(calls[0][:2], ["sh", str(cache / release.installer_name)])
-            self.assertEqual(
-                calls[0][2:], ["--nox11", "--accept", "--", "silent", "skip_python"]
-            )
-            owner = zed.stat()
-            self.assertEqual(
-                calls[1], ["chown", "-R", f"{owner.st_uid}:{owner.st_gid}", str(zed)]
-            )
-            self.assertFalse((cache / release.installer_name).exists())
+                self.assertFalse(sdk._unfinished(release))  # noqa: SLF001
+                self.assertEqual(sdk.installed_version(), "5.6.1")
+                self.assertFalse(sdk.installing())
+            self.assertEqual(during, [True])  # one download for both tries
 
     def test_install_refuses_without_root(self) -> None:
         with (

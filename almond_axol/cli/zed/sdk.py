@@ -18,15 +18,19 @@ interactive run escalates the whole download-and-install through ``sudo``.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from ...utils.packages import package_manager_command
 from ...utils.state_files import secure_ensure_directory
 from ...utils.sudo import run_root
 from . import driver
@@ -92,8 +96,18 @@ _VERSION_RE = {
     for part in ("MAJOR", "MINOR", "PATCH")
 }
 _INSTALLER_MAX_BYTES = 512 * 1024 * 1024
-_INSTALL_TIMEOUT_S = 30 * 60
 _ROOT_CACHE_DIR = Path("/var/cache/almond-axol/zed-sdk")
+# Held while an install runs (gone after a reboot, as the install is).
+_LOCK = Path("/run/almond-axol-zed-sdk.lock")
+# Runs the installer ($1), gives the SDK's folder ($2) back to its owner ($3),
+# and only then removes the installer: one left in the cache means the install
+# didn't finish (_unfinished), and is there for the next try.
+# skip_python: axol installs pyzed into its own environment.
+_INSTALL_SCRIPT = """\
+sh "$1" --nox11 --accept -- silent skip_python || exit
+[ -z "$3" ] || chown -R "$3" "$2" || exit
+rm -f "$1"
+"""
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:
@@ -166,32 +180,41 @@ def _install_as_root(release: _Release) -> None:
     if os.geteuid() != 0:
         raise PermissionError("the ZED SDK installer must run as root")
     secure_ensure_directory(_ROOT_CACHE_DIR, mode=0o700)
-    installer = _ROOT_CACHE_DIR / release.installer_name
-    _fetch_installer(release, installer)
-    # A normal install leaves /usr/local/zed owned by the operator; the silent
-    # root install would hand everything it writes to root. Restore the owner.
-    try:
-        owner = _ZED_DIR.stat()
-    except OSError:
-        owner = None
-    print(f"Installing ZED SDK {release.version} (takes several minutes)...")
-    with tempfile.TemporaryDirectory(dir=_ROOT_CACHE_DIR) as workdir:
-        # skip_python: axol installs pyzed into its own environment.
-        proc = subprocess.run(
-            [
-                "sh",
-                str(installer),
-                "--nox11",
-                "--accept",
-                "--",
-                "silent",
-                "skip_python",
-            ],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=_INSTALL_TIMEOUT_S,
-        )
+    with _install_lock() as lock:
+        installer = _ROOT_CACHE_DIR / release.installer_name
+        _fetch_installer(release, installer)
+        # A normal install leaves /usr/local/zed owned by the operator; the
+        # silent root install would hand everything it writes to root. Restore
+        # the owner.
+        try:
+            owner = _ZED_DIR.stat()
+        except OSError:
+            owner = None
+        keep = owner is not None and owner.st_uid != 0
+        print(f"Installing ZED SDK {release.version} (takes several minutes)...")
+        with tempfile.TemporaryDirectory(dir=_ROOT_CACHE_DIR) as workdir:
+            # Out of reach of a kill aimed at this process, as every package
+            # install (utils.packages): the installer writes the header that
+            # names its version long before it is done. It holds the lock too.
+            proc = subprocess.run(
+                package_manager_command(
+                    [
+                        "sh",
+                        "-c",
+                        _INSTALL_SCRIPT,
+                        "sh",
+                        str(installer),
+                        str(_ZED_DIR),
+                        f"{owner.st_uid}:{owner.st_gid}" if keep else "",
+                    ]
+                ),
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                pass_fds=(lock,),
+            )
     if proc.returncode != 0:
         tail = "\n".join((proc.stdout + proc.stderr).strip().splitlines()[-15:])
         raise RuntimeError(f"the ZED SDK installer failed:\n{tail}")
@@ -201,13 +224,39 @@ def _install_as_root(release: _Release) -> None:
             f"ZED SDK {release.version} is not in {_ZED_DIR} after installing "
             f"(found {found or 'none'})"
         )
-    if owner is not None and owner.st_uid != 0:
-        subprocess.run(
-            ["chown", "-R", f"{owner.st_uid}:{owner.st_gid}", str(_ZED_DIR)],
-            check=True,
-        )
-    # Only after success, so a failed run retries without downloading again.
-    installer.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _install_lock() -> Iterator[int]:
+    """Hold the lock :func:`installing` looks at, waiting for an install that
+    outlived the run that started it. Yields its file descriptor."""
+    fd = os.open(_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def installing() -> bool:
+    """Whether the ZED SDK is being replaced now: no camera may be opened."""
+    try:
+        fd = os.open(_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def _unfinished(release: _Release) -> bool:
+    """Whether an install of ``release`` began and didn't finish: the
+    installer stays in the cache until it has."""
+    return os.path.exists(_ROOT_CACHE_DIR / release.installer_name)
 
 
 def ensure() -> bool:
@@ -229,8 +278,11 @@ def ensure() -> bool:
                 "leaving it as is."
             )
         return False
-    if installed is not None and _version_tuple(installed) >= _version_tuple(
-        release.version
+    unfinished = _unfinished(release)
+    if (
+        installed is not None
+        and _version_tuple(installed) >= _version_tuple(release.version)
+        and not (unfinished and installed == release.version)
     ):
         print(f"ZED SDK {installed} already >= {release.version}.")
         return False
