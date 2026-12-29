@@ -75,6 +75,7 @@ from .commands import (
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .lidar_link import DEFAULT_POINTS, LidarHub, MapInUseError, lidar_configured
 from .manager import Session, SessionManager
+from .origins import OriginGuard
 from .ready import (
     MSG_UNEXPECTED,
     TELEOP_ARGS,
@@ -228,7 +229,7 @@ class AgentNoteRequest(BaseModel):
 
 class AgentScriptApproveRequest(BaseModel):
     # The contents the operator read (sha256); approval fails if it changed.
-    sha: str | None = None
+    sha: str
 
 
 class AgentScriptRunRequest(BaseModel):
@@ -406,6 +407,12 @@ _VR_PORT = ports.VR_PORT  # VR teleop WebSocket server (shared with the adb tunn
 # What this host supports, for a newer web bundle talking to an older host:
 # the merged Teleop page and the fused 3D scene (``/api/scene/ws``).
 FEATURES = ("teleop-page", "scene")
+
+
+def _zed_sdk_installing() -> bool:
+    from ..cli.zed.sdk import installing  # noqa: PLC0415 - loads the whole CLI
+
+    return installing()
 
 
 def _lan_ip() -> str:
@@ -1811,6 +1818,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             status_code=409,
         )
 
+    # Inside CORS, so a refused page can read why.
+    app.add_middleware(OriginGuard)
     # Allow the Vite dev server (different origin) to call the API directly.
     app.add_middleware(
         CORSMiddleware,
@@ -4140,12 +4149,11 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
 
     @app.post("/api/agent/scripts/{name}/approve", response_model=None)
     async def agent_approve_script(
-        name: str, req: AgentScriptApproveRequest | None = None
+        name: str, req: AgentScriptApproveRequest
     ) -> dict[str, Any] | JSONResponse:
-        sha = req.sha if req is not None else None
         try:
             script = await asyncio.to_thread(
-                store_for(agent_chat).approve, name, sha=sha
+                store_for(agent_chat).approve, name, sha=req.sha
             )
         except ScriptProblem as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
@@ -4827,6 +4835,18 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 return JSONResponse({"error": str(exc)}, status_code=400)
             # As asked, before the link survey binds the channels.
             requested_args = dict(launch_args)
+
+            sim_run = cmd.sim_flag is not None and flag_enabled(
+                launch_args.get(cmd.sim_flag)
+            )
+            if not sim_run and await asyncio.to_thread(_zed_sdk_installing):
+                return JSONResponse(
+                    {
+                        "error": "The robot is installing the ZED camera "
+                        "software. Wait a few minutes, then try again."
+                    },
+                    status_code=409,
+                )
 
             if requested_mantis and not cmd.supports_mantis:
                 return JSONResponse(
