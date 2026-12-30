@@ -109,7 +109,8 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_shipped_correction_leaves_other_motors_alone(self) -> None:
         plain = ArmConfig().shoulder_1
-        for motor in ({"firmware": 1}, {"zero": 5}, {"zero": MotorError("silent")}):
+        silent, broken = MotorError("silent"), RuntimeError("anything")
+        for motor in ({"firmware": 1}, {"zero": 5}, {"zero": silent}, {"zero": broken}):
             with self.subTest(motor), self.assertNoLogs(rt_robot._logger, "INFO"):
                 robot = await self.send_known({}, **motor)
                 robot._link.correct.assert_not_awaited()

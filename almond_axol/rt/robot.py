@@ -782,7 +782,7 @@ class Axol(RobotBase):
                     asyncio.to_thread(known_correction, name, joint.value, motor),
                     LOOKUP_TIMEOUT_S + 1.0,
                 )
-            except (MotorError, asyncio.TimeoutError) as exc:
+            except Exception as exc:  # noqa: BLE001 - never fails a bring-up
                 _logger.debug("%s %s: not looked up (%s)", name, joint.value, exc)
                 return None
 
