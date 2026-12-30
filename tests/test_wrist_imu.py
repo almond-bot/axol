@@ -37,12 +37,16 @@ def fake_worker(
     from almond_axol.zed.imu_worker import write_samples as _write_samples
 
     ts, acc, gyro = [], [], []
+    due = time.perf_counter()
     ready.set()
     while not stop.is_set():
-        now = time.perf_counter()
-        ts.append(now)
-        acc.append((0.0, 0.0, 9.81 - 0.5e-3 * _W * _W * math.sin(_W * now)))
-        gyro.append((0.0, 0.0, 0.0))
+        # A camera samples on its own clock: a busy computer delays the reads
+        # but leaves no gap in the record.
+        while due <= time.perf_counter():
+            ts.append(due)
+            acc.append((0.0, 0.0, 9.81 - 0.5e-3 * _W * _W * math.sin(_W * due)))
+            gyro.append((0.0, 0.0, 0.0))
+            due += 0.0025
         if dump.is_set():
             dump.clear()
             _write_samples(out_path, ts, acc, gyro)
