@@ -40,8 +40,8 @@ RMD-X8-P20 shoulder motor for uneven push and corrects it. With the
 upload key it also stores the correction by motor (firmware, build date, encoder calibration), and
 bring-up on any hub or computer finds it there; `axol calibration.push
 --motors-only` does it later. Re-zeroing the joint keeps it: it is moved with the
-zero. For a robot that
-starts offline: `scripts/bundle_motor_corrections.py calibration.json`.
+zero. A robot needs
+the internet once to get it.
 - Swings that joint through its range at 50, 37 and 25°/s: shoulder_1 −80
   to 170°, shoulder_2 10 to 170°, both arms held 20° out. Closest gap in the
   collision model: 37 mm (shoulder_1), 22 mm (shoulder_2).

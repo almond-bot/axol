@@ -30,9 +30,15 @@ def test_an_answer_is_kept_for_an_offline_start(monkeypatch) -> None:
     ask.assert_called_once()
 
 
-@pytest.mark.parametrize("answer", [None, RuntimeError("offline")])
-def test_a_motor_without_one_is_asked_for_again_later(monkeypatch, answer) -> None:
-    ask = mock.Mock(side_effect=[answer, answer, correction()])
+def test_an_offline_robot_asks_at_every_start(monkeypatch) -> None:
+    ask = mock.Mock(side_effect=[RuntimeError("offline"), correction()])
+    monkeypatch.setattr(known, "fetch_motor_correction", ask)
+    assert known.known_correction(*HERE) is None
+    assert known.known_correction(*HERE).motor == MOTOR
+
+
+def test_a_motor_without_one_is_asked_for_again_later(monkeypatch) -> None:
+    ask = mock.Mock(side_effect=[None, None, correction()])
     monkeypatch.setattr(known, "fetch_motor_correction", ask)
     assert known.known_correction(*HERE) is None
     assert known.known_correction(*HERE) is None
@@ -40,17 +46,6 @@ def test_a_motor_without_one_is_asked_for_again_later(monkeypatch, answer) -> No
     monkeypatch.setattr(known, "_ASK_AGAIN_S", 0.0)
     assert known.known_correction(*HERE) is None
     assert known.known_correction(*HERE).motor == MOTOR
-
-
-def test_the_shipped_one_serves_offline(monkeypatch) -> None:
-    monkeypatch.setattr(known, "_shipped", lambda: {HERE: correction()})
-    monkeypatch.setattr(
-        known, "fetch_motor_correction", mock.Mock(side_effect=RuntimeError("offline"))
-    )
-    assert known.known_correction(*HERE).motor == MOTOR
-    assert (
-        known.known_correction("right", "shoulder_1", replace(MOTOR, built=1)) is None
-    )
 
 
 def test_a_damaged_cache_is_asked_past(monkeypatch) -> None:

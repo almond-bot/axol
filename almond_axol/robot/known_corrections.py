@@ -8,9 +8,7 @@ joint, and bring-up looks up each shoulder motor that has no measurement here.
 
 An answer is kept in ``~/.almond/motor_corrections.json``, so a corrected robot
 needs the internet once. A motor without one is asked for again after
-:data:`_ASK_AGAIN_S`. ``known_motor_corrections.json`` next to this module holds
-corrections that ship with the software, for a robot that starts offline;
-``scripts/bundle_motor_corrections.py`` adds to it.
+:data:`_ASK_AGAIN_S`.
 """
 
 from __future__ import annotations
@@ -20,7 +18,6 @@ import logging
 import os
 import threading
 import time
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -29,25 +26,12 @@ from .motor_correction import MotorCorrection, MotorIdentity
 
 _logger = logging.getLogger(__name__)
 
-SHIPPED_PATH = Path(__file__).with_name("known_motor_corrections.json")
 CACHE_PATH = Path.home() / ".almond" / "motor_corrections.json"
 
 #: Longest one lookup may hold up a bring-up.
 LOOKUP_TIMEOUT_S = 3.0
 _ASK_AGAIN_S = 600.0
 _cache_lock = threading.Lock()
-
-
-@lru_cache(maxsize=1)
-def _shipped() -> dict[tuple[str, str, MotorIdentity], MotorCorrection]:
-    out: dict[tuple[str, str, MotorIdentity], MotorCorrection] = {}
-    try:
-        for entry in json.loads(SHIPPED_PATH.read_text()):
-            correction = MotorCorrection.from_json(entry["motor_correction"])
-            out[entry["side"], entry["joint"], correction.motor] = correction
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        _logger.warning("Could not read the shipped motor corrections: %s", exc)
-    return out
 
 
 def _read_cache() -> dict[str, Any]:
@@ -78,7 +62,6 @@ def known_correction(
     Never raises. Blocks for up to :data:`LOOKUP_TIMEOUT_S` when it has to ask.
     """
     name = f"{side}-{joint}-{motor.key}"
-    shipped = _shipped().get((side, joint, motor))
     kept = _read_cache().get(name)
     if isinstance(kept, dict):
         try:
@@ -87,7 +70,7 @@ def known_correction(
                 if correction.motor == motor:
                     return correction
             elif 0 <= time.time() - float(kept["asked_at"]) < _ASK_AGAIN_S:
-                return shipped
+                return None
         except (ValueError, KeyError, TypeError):
             pass  # a damaged entry: ask again
     try:
@@ -96,9 +79,9 @@ def known_correction(
         )
     except RuntimeError as exc:
         _logger.debug("%s: %s", name, exc)
-        correction = None
+        return None  # offline: ask again at the next start
     if correction is None:
         _remember(name, {"asked_at": time.time()})
-        return shipped
+        return None
     _remember(name, {"motor_correction": correction.to_json()})
     return correction

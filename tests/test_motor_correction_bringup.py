@@ -128,25 +128,29 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
 
     async def send_known(self, entry, gains=None, hub="new hub", by_hub=None, **motor):
         """Bring-up on a robot whose calibration file, if any, is ``entry``."""
-        shipped = {(*KEY, MOTOR): replace(correction(), gains=gains or GAINS)}
+        stored = replace(correction(), gains=gains or GAINS)
+
+        def fetch(side, joint, motor, *, timeout):
+            return stored if (side, joint, motor) == (*KEY, MOTOR) else None
+
         plain = SimpleNamespace(right=ArmConfig())
         with (
             patch.object(rt_robot, "hub_serial", lambda: hub),
             patch.object(rt_robot, "load_motor_corrections", lambda _: by_hub or {}),
             patch.object(rt_robot, "joint_calibration", lambda *_: entry),
             patch.object(rt_robot, "AxolConfig", lambda: plain),
-            patch.object(known_corrections, "_shipped", lambda: shipped),
+            patch.object(known_corrections, "fetch_motor_correction", fetch),
         ):
             return await self.send(None, **motor)
 
-    async def test_a_shipped_correction_finds_its_motor_on_any_hub(self) -> None:
+    async def test_a_stored_correction_finds_its_motor_on_any_hub(self) -> None:
         for hub in ("new hub", None):
             robot = await self.send_known({}, hub=hub)
             self.assertEqual(robot.corrected_motors, {KEY})
             robot._link.correct.assert_awaited_once()
             self.assertEqual((self.gains.kd, self.gains.kd_host), (5.0, 10.0))
 
-    async def test_a_shipped_correction_leaves_other_motors_alone(self) -> None:
+    async def test_a_stored_correction_leaves_other_motors_alone(self) -> None:
         plain = ArmConfig().shoulder_1
         silent, broken = MotorError("silent"), RuntimeError("anything")
         for motor in (
@@ -186,14 +190,6 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(rt_robot._logger, "WARNING"):
             robot = await self.send_known({"stribeck_dfs": 0.7})
         robot._link.correct.assert_not_awaited()
-
-    def test_the_shipped_file_is_valid(self) -> None:
-        with self.assertNoLogs(known_corrections._logger):
-            known_corrections._shipped.cache_clear()
-            shipped = known_corrections._shipped()
-        for side, joint, _motor in shipped:
-            self.assertIn(side, ("left", "right"))
-            self.assertIn(joint, ("shoulder_1", "shoulder_2"))
 
 
 class FactoryStepTest(unittest.TestCase):
