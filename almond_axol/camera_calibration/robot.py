@@ -884,13 +884,16 @@ class _HandGuided:
         due = time.perf_counter()
         held = False
         while not done.is_set():
-            if not self.hold:
+            # Read once: it can change while a command is on its way, and the
+            # first hold must take the arms' place, not the last move's target.
+            hold = self.hold
+            if not hold:
                 await self.robot.gravity_compensate(kd=self.plan.float_kd)
             elif not held:
                 await self.arms.hold_here()
             else:
                 await self.arms.hold_still()
-            held = self.hold
+            held = hold
             due += dt
             await asyncio.sleep(max(0.0, due - time.perf_counter()))
 

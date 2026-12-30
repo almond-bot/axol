@@ -241,6 +241,35 @@ class FloatTest(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_a_hold_asked_for_mid_float_holds_where_the_arms_are(self) -> None:
+        # Asked for while a float command is still on its way: the arms hold
+        # where they are now, not at the last move's target.
+        robot = _Robot()
+        session, _said = _session(robot)
+
+        async def go() -> None:
+            await session.arms.hold_here()  # an earlier target
+            robot.sent.clear()
+            robot.left.positions[0] += 0.3  # where the operator left it
+            done = asyncio.Event()
+            guided = robot_mod._HandGuided(robot, session.arms, session.plan)
+            float_once = robot.gravity_compensate
+
+            async def floating(**kw: Any) -> None:
+                await float_once(**kw)
+                guided.hold = True
+
+            robot.gravity_compensate = floating
+            run = asyncio.create_task(guided.run(done))
+            await asyncio.sleep(0.1)
+            done.set()
+            await run
+            self.assertGreater(len(robot.sent), 1)
+            for left, _right in robot.sent:
+                self.assertAlmostEqual(float(left[0]), READY["left"][0] + 0.3, places=5)
+
+        asyncio.run(go())
+
     def test_a_stop_while_floating_floats_a_while_longer_then_ends(self) -> None:
         robot = _Robot()
         session, said = _session(robot)
