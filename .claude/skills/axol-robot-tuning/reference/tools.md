@@ -36,10 +36,11 @@ have **no tracking guard** — stay at the e-stop; Ctrl-C **once**.
 `tune.motion`'s guards.
 
 **`axol tune.motor --l|--r --joint shoulder_1|shoulder_2`** — checks one
-RMD-X8-P20 shoulder motor for uneven push and corrects it. For a robot that
-ships with another hub or computer, add its corrections to the software with
-`scripts/bundle_motor_corrections.py calibration.json`: bring-up finds them by
-motor (firmware + encoder zero), so re-zeroing the joint drops them.
+RMD-X8-P20 shoulder motor for uneven push and corrects it. With the
+upload key it also stores the correction by motor (firmware + encoder zero), and
+bring-up on any hub or computer finds it there; `axol calibration.push
+--motors-only` does it later. Re-zeroing the joint drops it. For a robot that
+starts offline: `scripts/bundle_motor_corrections.py calibration.json`.
 - Swings that joint through its range at 50, 37 and 25°/s: shoulder_1 −80
   to 170°, shoulder_2 10 to 170°, both arms held 20° out. Closest gap in the
   collision model: 37 mm (shoulder_1), 22 mm (shoulder_2).

@@ -47,8 +47,10 @@ from ..robot.calibration_cloud import (
     fetch_calibration,
     merge_cloud_document,
     push_calibration,
+    push_motor_correction,
     supabase_credentials,
 )
+from ..robot.motor_correction import MotorCorrection
 from .can.setup import hub_serial
 
 
@@ -87,6 +89,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         action="store_true",
         help="Show what would be uploaded without uploading",
     )
+    u.add_argument(
+        "--motors-only",
+        action="store_true",
+        help="Upload only the motor corrections. They are stored by motor, so use "
+        "this for a robot that gets another hub",
+    )
     u.set_defaults(func=run_push)
 
 
@@ -103,6 +111,10 @@ def run_push(args: argparse.Namespace) -> None:
         raise SystemExit(
             f"No calibration for hub {serial} in {CALIBRATION_PATH} — nothing to push."
         )
+    corrections = _corrections_in(local)
+    if args.motors_only:
+        _push_motors(corrections, args.dry_run)
+        return
     try:
         cloud = fetch_calibration(serial)
     except RuntimeError as exc:
@@ -127,6 +139,39 @@ def run_push(args: argparse.Namespace) -> None:
         f"\nUploaded to the cloud as {serial}; any machine fetches it with "
         "axol calibration.pull."
     )
+    if corrections:
+        _push_motors(corrections, dry_run=False)
+
+
+def _corrections_in(
+    document: dict[str, Any],
+) -> dict[tuple[str, str], MotorCorrection]:
+    """Every motor correction in a calibration document."""
+    return {
+        (side, joint): MotorCorrection.from_json(entry["motor_correction"])
+        for side in ("left", "right")
+        for joint, entry in document.get(side, {}).items()
+        if entry.get("motor_correction") is not None
+    }
+
+
+def _push_motors(
+    corrections: dict[tuple[str, str], MotorCorrection], dry_run: bool
+) -> None:
+    """Upload corrections under their motors."""
+    if not corrections:
+        raise SystemExit("No motor corrections are saved here, so nothing to upload.")
+    creds = supabase_credentials()
+    if creds is None and not dry_run:
+        raise SystemExit("No Supabase write key (AXOL_SUPABASE_KEY), cannot upload.")
+    for (side, joint), correction in corrections.items():
+        if creds is not None and not dry_run:
+            try:
+                push_motor_correction(creds, side, joint, correction)
+            except RuntimeError as exc:
+                raise SystemExit(f"ERROR: {exc}")
+        verb = "Would upload" if dry_run else "Uploaded"
+        print(f"{verb} the motor correction of {side} {joint}")
 
 
 def _summarize(document: dict[str, Any]) -> None:

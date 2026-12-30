@@ -25,6 +25,17 @@ def _isolated_joint_zero_record(tmp_path, monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_motor_correction_lookup(tmp_path, monkeypatch) -> None:
+    """Keep bring-up in tests off the network and out of ~/.almond."""
+    from almond_axol.robot import known_corrections
+
+    monkeypatch.setattr(known_corrections, "CACHE_PATH", tmp_path / "motors.json")
+    monkeypatch.setattr(
+        known_corrections, "fetch_motor_correction", lambda *_, **__: None
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_live_safety_link(monkeypatch) -> None:
     """Keep apps built by tests off the real lift bus.
 

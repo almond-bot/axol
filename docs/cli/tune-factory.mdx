@@ -111,6 +111,8 @@ Uploads this computer's calibration file (`~/.almond/calibration.json`) under th
 
 Use it after you calibrate joints one at a time with `tune.friction`, `tune.gravity`, `tune.pid` or [`tune.motor`](/cli/tune-motor), so you don't have to run `tune.factory`. It needs the same write key. `--dry-run` shows what would be uploaded and needs no key.
 
+Motor corrections are also stored by motor, so Axol finds them again with another hub or computer. `--motors-only` uploads only those.
+
 ```bash
 axol calibration.push --dry-run
 axol calibration.push

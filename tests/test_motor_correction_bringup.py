@@ -96,7 +96,7 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
             patch.object(rt_robot, "load_motor_corrections", lambda _hub: {}),
             patch.object(rt_robot, "joint_calibration", lambda *_: entry),
             patch.object(rt_robot, "AxolConfig", lambda: plain),
-            patch.object(known_corrections, "_known", lambda: shipped),
+            patch.object(known_corrections, "_shipped", lambda: shipped),
         ):
             return await self.send(None, **motor)
 
@@ -126,8 +126,8 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
 
     def test_the_shipped_file_is_valid(self) -> None:
         with self.assertNoLogs(known_corrections._logger):
-            known_corrections._known.cache_clear()
-            shipped = known_corrections._known()
+            known_corrections._shipped.cache_clear()
+            shipped = known_corrections._shipped()
         for side, joint, _motor in shipped:
             self.assertIn(side, ("left", "right"))
             self.assertIn(joint, ("shoulder_1", "shoulder_2"))

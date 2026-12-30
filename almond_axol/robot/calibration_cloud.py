@@ -28,6 +28,10 @@ One-time Supabase setup: create a Storage bucket named
 ``axol-calibrations`` and mark it **public** (no table, no RLS policies
 needed — write access comes from the service key).
 
+Motor corrections (``axol tune.motor``) are also stored one object per motor,
+``motors/<side>-<joint>-<firmware>-<encoder zero>.json``, which bring-up looks up
+whatever hub is fitted (see :mod:`.known_corrections`).
+
 The document has the same shape as ``~/.almond/calibration.json`` (see
 :mod:`.calibration`): per-side, per-joint ``friction`` / ``mass`` / ``com``
 entries — ``mass`` is how a custom gripper's weight follows the robot.
@@ -45,6 +49,7 @@ import urllib.request
 from typing import Any
 
 from ..utils.dotenv import load_local_env
+from .motor_correction import MotorCorrection, MotorIdentity
 
 _BUCKET = "axol-calibrations"
 _ENV_URL = "AXOL_SUPABASE_URL"
@@ -93,9 +98,14 @@ def push_calibration(
             f"{stored_hub_serial!r}, not {hub_serial!r}"
         )
     calibration = {**calibration, "hub_serial": hub_serial}
+    _upload(url, key, _object_path(hub_serial), calibration)
+
+
+def _upload(url: str, key: str, path: str, document: dict[str, Any]) -> None:
+    """Upsert one JSON object. Raises ``RuntimeError`` when it fails."""
     req = urllib.request.Request(
-        f"{url}/storage/v1/object/{_object_path(hub_serial)}",
-        data=json.dumps(calibration, indent=2, sort_keys=True).encode(),
+        f"{url}/storage/v1/object/{path}",
+        data=json.dumps(document, indent=2, sort_keys=True).encode(),
         headers={
             "apikey": key,
             "Authorization": f"Bearer {key}",
@@ -194,3 +204,41 @@ def merge_cloud_document(
         if side_doc:
             merged[s] = side_doc
     return merged
+
+
+def _motor_path(side: str, joint: str, motor: MotorIdentity) -> str:
+    return f"{_BUCKET}/motors/{side}-{joint}-{motor.firmware}-{motor.encoder_zero}.json"
+
+
+def push_motor_correction(
+    creds: tuple[str, str], side: str, joint: str, correction: MotorCorrection
+) -> None:
+    """Upsert one motor's correction, stored by motor instead of by hub, so it
+    is found whatever hub and computer the robot ends up with."""
+    url, key = creds
+    _upload(url, key, _motor_path(side, joint, correction.motor), correction.to_json())
+
+
+def fetch_motor_correction(
+    side: str, joint: str, motor: MotorIdentity, *, timeout: float = _TIMEOUT_S
+) -> MotorCorrection | None:
+    """The correction stored for exactly this motor, or None when there is none.
+
+    Raises ``RuntimeError`` when Supabase can't be read or the document is bad.
+    """
+    url = supabase_url()
+    path = _motor_path(side, joint, motor)
+    try:
+        with urllib.request.urlopen(
+            f"{url}/storage/v1/object/public/{path}", timeout=timeout
+        ) as resp:
+            correction = MotorCorrection.from_json(json.loads(resp.read()))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 404):  # nothing stored, as in fetch_calibration
+            return None
+        raise RuntimeError(f"Supabase fetch failed ({exc.code})") from exc
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"Motor correction not read: {exc}") from exc
+    if correction.motor != motor:
+        raise RuntimeError(f"{path} holds the correction of another motor")
+    return correction
