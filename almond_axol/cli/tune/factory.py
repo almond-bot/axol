@@ -35,6 +35,10 @@ rest. Each arm closes its gripper first and holds it shut until the end.
 Each output line starts with its arm. ``--one-arm-at-a-time`` runs the
 left arm, then the right.
 
+When friction and gravity are done, the shoulder motors are checked one at a time
+for uneven push and corrected if they need it (``tune.motor``, which runs the
+finished calibration's gains). A motor that pushes evenly gets nothing.
+
 Custom end-effectors: the gravity fit only identifies each link's first
 moment (mass x CoM) and keeps the mass fixed, so a gripper heavier or
 longer than stock needs its link mass given up front. ``--mass`` sets a
@@ -63,8 +67,9 @@ how far each joint, and the gripper, would rest from a commanded pose at
 the running gains. ``--no-held-poses`` skips this step.
 
 About 1 h for both arms on the slow profile (about 6 min per joint, about
-5 min of held poses per arm), or about 1 h 45 min with
-``--one-arm-at-a-time``.
+5 min of held poses per arm, about 2 min per shoulder motor), or about 2 h
+with ``--one-arm-at-a-time``. Each shoulder motor that needs a correction adds
+about 25 min.
 
 Examples:
     axol tune.factory                       # both arms, slow profile
@@ -90,9 +95,15 @@ import numpy as np
 
 from ...constants import ARM_JOINTS, CAN_LEFT, CAN_RIGHT
 from ...motor import CanBus, ControlMode, Joint, Motor
-from ...robot.calibration import CALIBRATION_PATH, update_joint_calibration
+from ...robot.calibration import (
+    CALIBRATION_PATH,
+    load_calibration,
+    update_joint_calibration,
+)
 from ...robot.calibration_cloud import (
+    cloud_name,
     fetch_calibration,
+    merge_cloud_document,
     push_calibration,
     supabase_credentials,
 )
@@ -111,6 +122,7 @@ from ...tuning import (
     ramp_stages,
     sweep_safety,
 )
+from ...robot.robot_id import identify_attached
 from ..can.setup import hub_serial
 from .friction import (
     _SWEEP_MARGIN,
@@ -135,6 +147,9 @@ from .friction import (
     sweep_load,
 )
 from .gravity import fit_com
+from .motor import JOINTS as MOTOR_JOINTS
+from .motor import Outcome, Result, tune_joint
+from .motor import report as report_motor
 
 # Held poses (see _collect_held_poses): each sweep's posture, held at these
 # fractions of the joint's sweep range, reached from above and from below.
@@ -349,39 +364,6 @@ def parse_link_overrides(
                 com[2],
             )
     return out
-
-
-def merge_cloud_document(
-    existing: dict[str, Any], document: dict[str, Any], hub_serial: str
-) -> dict[str, Any]:
-    """Merge this session's results over the stored cloud document.
-
-    Per joint and per field, like the local calibration file: a one-arm run
-    keeps the other arm, and a joint whose gravity fit was rejected this
-    time keeps its previously uploaded ``com`` / ``mass``.
-    """
-    merged: dict[str, Any] = {"version": 1, "hub_serial": hub_serial}
-    for s in _SIDES:
-        old = existing.get(s)
-        new = document.get(s)
-        side_doc = dict(old) if isinstance(old, dict) else {}
-        if isinstance(new, dict):
-            for joint, entry in new.items():
-                prev = side_doc.get(joint)
-                if (
-                    isinstance(prev, dict)
-                    and "stribeck_dfs" in entry
-                    and "stribeck_gain" not in entry
-                ):
-                    # A fit saved without a gain replaces the stored fit's
-                    # gain too (see update_joint_calibration).
-                    prev = {k: v for k, v in prev.items() if k != "stribeck_gain"}
-                side_doc[joint] = (
-                    {**prev, **entry} if isinstance(prev, dict) else dict(entry)
-                )
-        if side_doc:
-            merged[s] = side_doc
-    return merged
 
 
 def _keep_gravity(args: argparse.Namespace | None) -> bool:
@@ -634,7 +616,51 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
 
 def run(args: argparse.Namespace) -> None:
     """Run the full factory-calibration session."""
-    asyncio.run(_run(args))
+    document, sides = asyncio.run(_run(args))
+    failed = _correct_motors(document, sides, _joint_order(args))
+    _upload(document)
+    if failed:
+        raise SystemExit(
+            f"Calibrated, but {' and '.join(failed)} could not be checked or "
+            "corrected. See the messages above."
+        )
+
+
+def _correct_motors(
+    document: dict[str, Any],
+    sides: list[tuple[str, str]],
+    order: tuple[Joint, ...] = _CAL_ORDER,
+) -> list[str]:
+    """Check the shoulder motors this run calibrated (``order``) and correct
+    those that need it.
+
+    Runs last, because a correction is measured on the gains the finished
+    calibration gives the joint. Adds each result to ``document`` and returns
+    the motors that failed.
+    """
+    failed: list[str] = []
+    for side, channel in sides:
+        for joint in MOTOR_JOINTS:
+            if joint not in order:
+                continue
+            try:
+                outcome = tune_joint(
+                    joint, side == "left", channel, hub=document["hub_serial"]
+                )
+            except Exception as exc:  # noqa: BLE001 - the calibration is still uploaded
+                outcome = Outcome(Result.FAILED, f"Stopped: {exc}")
+            report_motor(side, joint, outcome)
+            if outcome.result is Result.FAILED:
+                failed.append(f"{side} {joint.value}")
+            if outcome.interrupted:
+                return failed
+            saved = load_calibration(expected_hub_serial=document["hub_serial"])
+            entry = saved[side].get(joint.value, {})
+            if "motor_correction" in entry:
+                document[side].setdefault(joint.value, {})["motor_correction"] = entry[
+                    "motor_correction"
+                ]
+    return failed
 
 
 def _note_unused_sweep_fit(
@@ -1372,13 +1398,18 @@ async def _calibrate_both_arms(
         sys.stdout = stdout
 
 
-async def _run(args: argparse.Namespace) -> None:
+async def _run(
+    args: argparse.Namespace,
+) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+    """Fit friction and gravity. Returns the results and the arms that finished."""
     serial = args.hub_serial or hub_serial()
     if serial is None:
         raise SystemExit(
             "No Axol hub identity detected — attach the robot's hub or pass "
             "--hub-serial before starting factory calibration."
         )
+    if not args.hub_serial:
+        await identify_attached(serial, args.left_channel, args.right_channel)
 
     if args.velocities is None:
         args.velocities = (
@@ -1431,7 +1462,7 @@ async def _run(args: argparse.Namespace) -> None:
         f"  Profile: {args.profile} — velocities "
         f"{[round(v, 1) for v in args.velocities]} deg/s"
     )
-    print(f"  Robot id (hub serial): {serial or 'not detected'}")
+    print(f"  Robot ID: {cloud_name(serial)}")
     _warn_stock_gravity(side_names, overrides)
     if args.keep_gravity:
         print(
@@ -1471,6 +1502,7 @@ async def _run(args: argparse.Namespace) -> None:
             print(f"  Custom link: {side_str} {joint_name} {shown}")
 
     document: dict[str, Any] = {"version": 1, "hub_serial": serial}
+    finished: list[tuple[str, str]] = []
     try:
         # On Jelly, hold the wheels so the base can't roll under the sweeps
         # and skew the friction and gravity fits.
@@ -1479,6 +1511,7 @@ async def _run(args: argparse.Namespace) -> None:
                 await _calibrate_both_arms(
                     sides, velocities_rad, document, serial, args, overrides
                 )
+                finished = list(sides)
             else:
                 for side_str, channel in sides:
                     side_results: dict[str, dict[str, Any]] = {}
@@ -1492,6 +1525,7 @@ async def _run(args: argparse.Namespace) -> None:
                         args,
                         overrides.get(side_str, {}),
                     )
+                    finished.append((side_str, channel))
     except WheelsNotStarted as exc:
         raise SystemExit(
             f"Jelly's wheels didn't start ({exc}), so Jelly could roll during "
@@ -1500,7 +1534,14 @@ async def _run(args: argparse.Namespace) -> None:
         ) from exc
     except KeyboardInterrupt:
         print("\n  Interrupted — keeping what completed.")
+        finished = []
+    return document, finished
 
+
+def _upload(document: dict[str, Any]) -> None:
+    """Say what was calibrated and add it to the cloud, if this computer may."""
+    serial = document["hub_serial"]
+    creds = supabase_credentials()
     n = sum(len(document.get(s, {})) for s in ("left", "right"))
     print(f"\n{'=' * 60}")
     print(f"  Calibrated {n} joints; saved to {CALIBRATION_PATH}")
@@ -1517,7 +1558,7 @@ async def _run(args: argparse.Namespace) -> None:
         existing = fetch_calibration(serial) or {}
         merged = merge_cloud_document(existing, document, serial)
         push_calibration(creds, serial, merged)
-        print(f"  Uploaded to Supabase as {serial}.")
+        print(f"  Uploaded to Supabase as {cloud_name(serial)}.")
     except RuntimeError as exc:
         print(f"  ! Cloud upload failed: {exc}")
         print("    The local calibration is saved; re-run the upload later.")

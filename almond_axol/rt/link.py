@@ -68,7 +68,9 @@ _ARM_TIMEOUT_S = 15.0
 #: has started using and when its first CAN frame went out.
 #: 23 changes no layout: it requires a core that doesn't refuse a MyActuator
 #: over its current sample resistor, which ``diag.arm-cycle`` now measures.
-CONFIG_PROTO = 23
+#: 24 adds the ``M`` message: the measured correction of motors that push
+#: unevenly (:mod:`almond_axol.robot.motor_correction`).
+CONFIG_PROTO = 24
 
 
 def config_header() -> list[str]:
@@ -419,6 +421,11 @@ class RtLink:
     async def prep(self) -> None:
         self._send(b"P")
         await self._await_state("prepped", _PREP_TIMEOUT_S)
+
+    async def correct(self, text: str) -> None:
+        """Send the measured motor corrections (between prep and arm)."""
+        self._send(b"M" + text.encode())
+        await self._await_state("corrections-ok", 5.0)
 
     async def arm(self) -> None:
         self._send(b"A")

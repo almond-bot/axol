@@ -728,6 +728,35 @@ const TABS: WbTab[] = [
     drivesMotors: true,
   },
   {
+    key: "motor",
+    label: "Motor",
+    command: "tune.motor",
+    description:
+      "Check a shoulder motor that pushes unevenly and makes the arm vibrate. The " +
+      "joint swings through its range by itself, so clear the space around the arm and " +
+      "empty its gripper. If the motor needs a correction, it is measured, tested " +
+      "and saved to this robot's calibration. Takes 2 minutes if the motor is fine, " +
+      "about 25 if it isn't.",
+    presets: {},
+    fields: [
+      { key: "arm", label: "Arm", type: "select", options: ["left", "right"] },
+      {
+        key: "joint",
+        label: "Joint",
+        type: "select",
+        options: ["shoulder_1", "shoulder_2"],
+      },
+      {
+        key: "check",
+        label: "Check only",
+        type: "boolean",
+        hint: "Say if the motor needs a correction, without measuring one.",
+      },
+    ],
+    required: ["arm", "joint"],
+    drivesMotors: true,
+  },
+  {
     key: "build",
     label: "Build motion",
     command: "motion.build",

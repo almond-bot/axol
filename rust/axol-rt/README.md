@@ -229,6 +229,12 @@ and holds (`arm`). The socket protocols live in `src/serve.rs` / `src/proxy.rs`
 (Rust) and the Python link classes — length-prefixed messages with packed
 targets or CAN frames.
 
+Between `prep` and `arm` Python may send the measured correction of motors
+that push unevenly (the `M` message, `src/correction.rs`): the error of the
+output reading over the angle, and a feedforward torque at the motor's
+electrical angle by direction, speed and gravity load. A joint without one
+runs unchanged. `axol tune.motor` measures them.
+
 Guarded return stays on the same core: `torque_residuals` and
 `reset_command_state` are cache/state-only, and `gravity_compensate`
 streams its tuples through the same command sink — the contact watchdog,

@@ -36,6 +36,7 @@ axol diag.arm-cycle --target mantis                     # both Mantis grippers
 | `--web-prompts` | Show each hands-on gripper step as a **Continue** button in the dashboard instead of a terminal prompt. The dashboard sets this for you. |
 | `--no-capture` | Don't save the telemetry CSV |
 | `--no-camera-check` | Don't stream the cameras during the test. See below. |
+| `--ignore-push-check` | Keep going when a shoulder motor pushes unevenly. See [Push check](#push-check). |
 
 ## Camera check
 
@@ -77,7 +78,20 @@ The test changes a setting only when the rest of that arm reads correctly. Other
   Axol doesn't check this setting when it starts. After you replace a motor, run this test with empty grippers before you use the arms. Keep the E-Stop within reach.
 </Warning>
 
-A partial arm on the bench and Mantis skip this check.
+## Push check
+
+After the first cycle, the test also checks that each `shoulder_1` and `shoulder_2` motor pushes evenly. A motor that doesn't makes the whole arm vibrate. The test prints one line for each motor. A good motor reads about `0.05`, and `0.15` or more fails the test.
+
+When a motor fails, the test returns the arms home, asks you to take the item out of each gripper and turns the motors off. Then:
+
+1. Run the [`tune.motor`](/cli/tune-motor) command the test prints, for example `axol tune.motor --r --joint shoulder_1`. It measures the correction and saves it.
+2. Run the arm cycle again. The motor's line now ends with `(corrected)`.
+
+If a corrected motor still fails, contact Almond. Running `tune.motor` again is unlikely to help: the correction is measured with one arm moving, and some vibration can remain when both arms move.
+
+To run the whole test anyway, select **Ignore push check** in the control panel, or add `--ignore-push-check`. The test still prints the result, and repeats it at the end if a motor failed. The arm may vibrate during the run. Every other check stays on.
+
+A partial arm on the bench and Mantis skip the torque check and the push check.
 
 ## Testing part of an arm
 

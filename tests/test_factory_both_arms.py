@@ -313,6 +313,42 @@ class PositionReadRetryTest(unittest.TestCase):
             self._read([MotorError("no reply")] * 10)
 
 
+class ShoulderMotorCheckTest(unittest.TestCase):
+    """The last step checks only the shoulders the run calibrated."""
+
+    def _checked(self, **flags) -> list[tuple[str, str]]:
+        done: list[tuple[str, str]] = []
+
+        def tune_joint(joint, is_left, channel, *, hub):
+            done.append(("left" if is_left else "right", joint.value))
+            return factory.Outcome(factory.Result.HEALTHY)
+
+        order = factory._joint_order(argparse.Namespace(**flags))
+        document = {"hub_serial": "x", "left": {}, "right": {}}
+        with (
+            mock.patch.object(factory, "tune_joint", tune_joint),
+            mock.patch.object(factory, "report_motor"),
+            mock.patch.object(
+                factory, "load_calibration", return_value={"left": {}, "right": {}}
+            ),
+        ):
+            sides = [("left", "l"), ("right", "r")]
+            self.assertEqual(factory._correct_motors(document, sides, order), [])
+        return done
+
+    def test_a_full_run_checks_both_shoulder_motors_of_each_arm(self) -> None:
+        self.assertEqual(len(self._checked()), 4)
+
+    def test_a_partial_run_checks_only_the_shoulders_it_swept(self) -> None:
+        self.assertEqual(
+            self._checked(joints=["wrist_1", "shoulder_2"]),
+            [("left", "shoulder_2"), ("right", "shoulder_2")],
+        )
+
+    def test_held_poses_alone_check_no_motor(self) -> None:
+        self.assertEqual(self._checked(held_poses_only=True), [])
+
+
 class ArmTurnsTest(unittest.TestCase):
     def test_waits(self) -> None:
         turns = factory._ArmTurns()

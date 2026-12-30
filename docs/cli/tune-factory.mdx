@@ -7,14 +7,15 @@ Calibrates friction ([`tune.friction`](/cli/tune-friction)) and gravity ([`tune.
 
 Each joint sweeps back and forth at several speeds. From one sweep the tool fits both the joint's friction and the center of mass of the link it moves.
 
-- **Time:** about 6 minutes per joint, plus about 5 minutes of held poses at the end. Plan for about 1 hour for both arms.
+- **Time:** about 6 minutes per joint, plus about 5 minutes of held poses and 8 minutes to check the shoulder motors. Plan for about 1 hour for both arms.
 - **Order:** each arm runs from `wrist_3` to `shoulder_1`. Each joint's fit is saved before the next joint sweeps, so the shoulder fits use the corrected wrist and elbow values.
 - **Both arms:** the arms calibrate at the same time. Each arm calibrates `shoulder_3` on its own while the other arm waits at rest, because those two sweeps would collide. Each line of output starts with **Left** or **Right**.
-- **One arm at a time:** add `--one-arm-at-a-time` to calibrate the left arm, then the right arm. This takes about 1 hour 45 minutes.
-- **Finish a run that stopped:** name the joints that are left, for example `--joints shoulder_2 shoulder_1`. The other joints keep their saved calibration, and the held poses still run at the end.
+- **One arm at a time:** add `--one-arm-at-a-time` to calibrate the left arm, then the right arm. This takes about 2 hours.
+- **Finish a run that stopped:** name the joints that are left, for example `--joints shoulder_2 shoulder_1`. The other joints keep their saved calibration, and the held poses still run at the end. The motor check covers only the shoulder joints you name.
+- **Shoulder motors:** at the end, each shoulder motor is checked for uneven push, one at a time, as [`tune.motor`](/cli/tune-motor) does. This takes about 2 minutes per motor, or about 25 if the motor needs a correction.
 - **Poses:** the clearance and gravity-load poses are the same as in [`tune.friction`](/cli/tune-friction) and [`tune.gravity`](/cli/tune-gravity).
 - **Grippers:** each gripper closes before its arm moves and stays closed until the end. Empty the grippers and keep your fingers clear before you start.
-- **Jelly:** on Axol on Jelly, the run holds Jelly's wheels in place until it ends. If the wheels don't start, the run stops before the arms move.
+- **Jelly:** on Axol on Jelly, the run holds Jelly's wheels in place until the shoulder motor check. If the wheels don't start, the run stops before the arms move.
 
 ## Held poses and the accuracy check
 
@@ -40,7 +41,7 @@ The default `slow` profile calibrates friction for slow, smooth motion. On `shou
 
 ## Where the results go
 
-The results are saved to `~/.almond/calibration.json`, and this computer uses them right away. They are also uploaded under the serial number of Axol's hub, which stays with the arms when you swap the computer. The upload needs a write key in `.env`:
+The results are saved to `~/.almond/calibration.json`, and this computer uses them right away. They are also uploaded under the robot's ID. Axol makes the ID from its arm motors, so it stays the same when you swap the computer or the hub. The upload needs a write key in `.env`:
 
 ```bash
 # .env on the computer you calibrate from
@@ -111,13 +112,13 @@ The saved calibration holds `friction`, `mass` (kg) and `com` for each joint:
 | `--velocities DEG_S …` | Sweep speeds in deg/s (default: `1 2 3 5 8 15 30` for slow, `7.2 18 36 54 72` for standard) |
 | `--stribeck-gain G` | Share of the extra low-speed friction to cancel, saved for every joint (default: 0.8 on `shoulder_1`, `shoulder_2` and `elbow`, 0 on the other joints and on RMD-X8-P20-150 shoulders) |
 | `--raw-dir DIR` | Save each joint's raw sweep samples to `DIR/<side>-<joint>.csv`. Refit them later with `tune.friction --fit-csv`. |
-| `--hub-serial SERIAL` | Robot identity for the upload (default: the attached hub's USB serial) |
+| `--hub-serial SERIAL` | Hub serial to use instead of the attached hub's |
 | `--keep-gravity` | Keep the [hand-tuned gravity model](#keeping-a-hand-tuned-gravity-model) from the panel settings. Saves friction only. |
 | `--mass [SIDE.]JOINT=KG` | Link mass for a [custom end-effector or wrist camera](#custom-end-effectors). Overrides the mass in the panel settings. Repeatable. |
 | `--com SIDE.JOINT=X,Y,Z` | Starting link center of mass in metres, uploaded as given if the fit isn't used. Repeatable. |
 
 <Note>
-  The calibration tools (`tune.factory`, `tune.friction`, `tune.gravity`, `tune.breakaway`) move the arm under impedance control at fixed calibration gains, with gravity fed forward. They never use the motors' firmware position loops or the production gains. Every joint is held before anything moves.
+  The calibration tools (`tune.factory`, `tune.friction`, `tune.gravity`, `tune.breakaway`) move the arm under impedance control at fixed calibration gains, with gravity fed forward. They never use the motors' firmware position loops or the production gains. Every joint is held before anything moves. The shoulder motor check at the end is the exception: it runs on the gains teleop uses.
 </Note>
 
 ```bash
@@ -129,9 +130,9 @@ axol tune.factory --profile standard  # the quicker sweep
 
 ## calibration.push
 
-Uploads this computer's calibration file (`~/.almond/calibration.json`) under the hub serial. It merges joint by joint with what is already stored.
+Uploads this computer's calibration file (`~/.almond/calibration.json`) under the robot's ID. Turn on both arms first, so that Axol can read the ID from its motors. It merges with what is already stored: a value this computer has replaces the stored one, and every other value is kept.
 
-Use it after you calibrate joints one at a time with `tune.friction`, `tune.gravity` or `tune.pid`, so you don't have to run `tune.factory`. It needs the same write key. `--dry-run` shows what would be uploaded and needs no key.
+Use it after you calibrate joints one at a time with `tune.friction`, `tune.gravity`, `tune.pid` or [`tune.motor`](/cli/tune-motor), so you don't have to run `tune.factory`. It needs the same write key. `--dry-run` shows what would be uploaded and needs no key.
 
 ```bash
 axol calibration.push --dry-run
@@ -143,7 +144,7 @@ axol calibration.push
 Downloads a robot's uploaded calibration into `~/.almond/factory_calibration.json`. This includes friction, link masses and centers of mass, so a custom gripper's weight comes along. It needs no key. [`can.setup`](/cli/can-setup) runs it at the end, so a new computer gets its robot's calibration during setup. Run it by hand to refresh:
 
 ```bash
-axol calibration.pull                 # identity from the attached hub adapter
+axol calibration.pull                 # the robot that is connected
 axol calibration.pull --hub-serial 004800345542501420373234
 ```
 

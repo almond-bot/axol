@@ -342,7 +342,7 @@ class WireTest(unittest.TestCase):
 
         # Proto 17 brought the 10-float target slot with the tau_cap field
         # (18 to 23 keep the target layout).
-        self.assertEqual(CONFIG_PROTO, 23)
+        self.assertEqual(CONFIG_PROTO, 24)
         for cls, robot in (
             (
                 Axol,

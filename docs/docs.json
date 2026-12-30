@@ -283,6 +283,7 @@
                   "cli/tune-a4",
                   "cli/tune-gravity",
                   "cli/tune-factory",
+                  "cli/tune-motor",
                   "cli/tune-motion",
                   "cli/tune-tf",
                   "cli/tune-filter",

@@ -67,6 +67,7 @@ from .tune import filter as tune_filter
 from .tune import gravity as tune_gravity
 from .tune import gravity_refit as tune_gravity_refit
 from .tune import motion as tune_motion
+from .tune import motor as tune_motor
 from .tune import tf as tune_tf
 from .zed import depth_model as zed_depth_model
 from .zed import driver as zed_driver
@@ -250,6 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     tune_gravity.add_parser(subparsers)
     tune_factory.add_parser(subparsers)
     tune_gravity_refit.add_parser(subparsers)
+    tune_motor.add_parser(subparsers)
     calibration_cmd.add_parser(subparsers)
     realsim_cmd.add_parser(subparsers)
     agent_script_cmd.add_parser(subparsers)

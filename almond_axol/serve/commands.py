@@ -815,11 +815,11 @@ COMMANDS: dict[str, CommandDef] = {
         "Factory calibration",
         "Measure friction and gravity for all 14 joints, on both arms at the same "
         "time, starting at the wrists. Then each arm holds a few poses and the "
-        "run reports how accurately it holds a pose. Takes about 1 hour. Run it "
-        "before Joint Tracker calibration. On "
-        "Axol on Jelly, Jelly's wheels are held in place. The result is saved to "
-        "this robot's calibration, and uploaded to the cloud when an upload key is "
-        "set.",
+        "run reports how accurately it holds a pose. Last, it checks the shoulder "
+        "motors and corrects any that push unevenly. Takes about 1 hour. On "
+        "Axol on Jelly, Jelly's wheels are held in place until the motor check. The "
+        "result is saved to this robot's calibration, and uploaded to the cloud when "
+        "an upload key is set.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..cli.tune.factory"),
@@ -919,6 +919,21 @@ COMMANDS: dict[str, CommandDef] = {
         beside_teleop=True,
         form_fields={},
     ),
+    "tune.motor": CommandDef(
+        "tune.motor",
+        "tune.motor",
+        "Motor correction",
+        "Check a shoulder motor that pushes unevenly and makes the arm vibrate. If it "
+        "needs a correction, measure it, test it and save it to this robot's "
+        "calibration. Takes 2 minutes if the motor is fine, about 25 if it isn't.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.tune.motor"),
+        requires_hardware=True,
+        drives_motors=True,
+        hardware_profiles=("axol",),
+        section="tuning",
+    ),
     "calibration.pull": CommandDef(
         "calibration.pull",
         "calibration.pull",
@@ -937,8 +952,8 @@ COMMANDS: dict[str, CommandDef] = {
         "calibration.push",
         "Upload local calibration",
         "Upload this robot's local calibration file to the cloud under the hub's "
-        "serial number. Joints in the file replace their stored values, and other "
-        "joints are kept. Needs the upload key.",
+        "serial number. Values in the file replace the stored ones, and every other "
+        "stored value is kept. Needs the upload key.",
         "Calibrate",
         "argparse",
         _argparse_loader("..cli.calibration"),

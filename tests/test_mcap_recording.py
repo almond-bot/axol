@@ -1992,7 +1992,7 @@ class StateListenerTest(unittest.TestCase):
         right = SimpleNamespace(velocities=np.full(8, 3.0, dtype=np.float32))
         snapshot = (1.5, np.zeros(8), np.ones(8), np.full(8, 4.0), np.full(8, 5.0))
         with self.assertLogs("almond_axol.rt.robot", level="ERROR"):
-            Axol._notify_state_listeners(fake, snapshot, left, right)  # type: ignore[arg-type]
+            Axol._notify_state_listeners(fake, snapshot, (left, right))  # type: ignore[arg-type]
         self.assertEqual(fake._state_listeners, [good])
         ts, positions, velocities, torques, applied = seen[0]
         self.assertEqual(ts, 1.5)

@@ -87,6 +87,16 @@ def _isolated_agent_moves(tmp_path, monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_robot_record(tmp_path, monkeypatch) -> None:
+    """Keep the robot ID out of ~/.almond, and bring-up off the network."""
+    from almond_axol.robot import robot_id
+    from almond_axol.rt import robot as rt_robot
+
+    monkeypatch.setattr(robot_id, "ROBOT_PATH", tmp_path / "robot.json")
+    monkeypatch.setattr(rt_robot, "_download_calibration", lambda _hub: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_safety_link(monkeypatch) -> None:
     """Keep apps built by tests off the real lift bus.
 

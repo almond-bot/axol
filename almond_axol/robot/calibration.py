@@ -42,6 +42,11 @@ a custom end-effector's weight travels with the robot: ``wrist_3``'s mass
 includes the gripper, so ``axol tune.factory --mass wrist_3=<kg>`` writes
 it here and into the cloud copy every later machine pulls.
 
+``motor_correction`` is the measured correction of a motor that pushes
+unevenly, written by ``axol tune.motor`` (see :mod:`.motor_correction`). Only
+motors that need one carry it. ``null`` says the motor was measured and needs
+none, which also overrides a correction in the factory data.
+
 ``kp`` / ``kd`` are the tuned gains — the top of the stiffness blend
 (``s=1.0``, the production default) — exactly like the :class:`JointConfig`
 defaults they replace.
@@ -57,11 +62,15 @@ import logging
 import math
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import EllipsisType
 from typing import Any
 
 from .identity import hub_serial as current_hub_serial
+from .motor_correction import MotorCorrection
+from .robot_id import another_robot_on, known_robot_id
 
 _logger = logging.getLogger(__name__)
 
@@ -154,6 +163,33 @@ def _backup_displaced_calibration(path: Path, contents: bytes) -> Path:
         return backup
 
 
+def _belongs(document: dict[str, Any], hub_serial: str) -> bool:
+    """Whether a document is of the robot on this hub: by the robot's ID, or
+    by the hub when one of the two has no ID (older files)."""
+    mine, theirs = known_robot_id(hub_serial), document.get("robot_id")
+    if theirs and (mine or another_robot_on(hub_serial)):
+        return mine == theirs
+    return document.get("hub_serial") == hub_serial
+
+
+def _stamp(document: dict[str, Any], hub_serial: str) -> dict[str, Any]:
+    """The document with the identity of the robot on this hub."""
+    mine = known_robot_id(hub_serial)
+    if mine is None and not another_robot_on(hub_serial):
+        mine = document.get("robot_id")
+    return {
+        **document,
+        "hub_serial": hub_serial,
+        **({"robot_id": mine} if mine else {}),
+    }
+
+
+def _owner(document: dict[str, Any]) -> str:
+    if document.get("robot_id"):
+        return f"robot {document['robot_id']!r}"
+    return f"hub {document.get('hub_serial')!r}"
+
+
 def _coerce_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -197,11 +233,11 @@ def load_calibration(
 
     if expected_hub_serial is not None:
         stored_hub_serial = raw.get("hub_serial")
-        if stored_hub_serial != expected_hub_serial:
+        if not _belongs(raw, expected_hub_serial):
             reason = (
                 "has no robot identity"
                 if stored_hub_serial is None
-                else f"belongs to hub {stored_hub_serial!r}"
+                else f"belongs to {_owner(raw)}"
             )
             warning_key = (path, expected_hub_serial, repr(stored_hub_serial))
             if warning_key not in _warned_identity:
@@ -307,8 +343,65 @@ def load_calibration(
                         side,
                         joint,
                     )
+            if "motor_correction" in entry:
+                correction = entry["motor_correction"]
+                try:
+                    if correction is not None:
+                        MotorCorrection.from_json(correction)
+                    clean["motor_correction"] = correction
+                except ValueError as exc:
+                    _warn_dropped(path, side, str(joint), "motor_correction", str(exc))
             if clean:
                 out[side][str(joint)] = clean
+    return out
+
+
+def slow_friction_calibrated(entry: dict[str, Any]) -> bool:
+    """Whether a joint's calibration entry holds a slow-profile friction fit.
+
+    ``tune.factory`` (slow profile, the default) and ``tune.friction
+    --profile slow --save`` write the fitted Stribeck curve next to the
+    friction; the standard-profile sweep and pre-#317 factory runs do not.
+    A joint with it runs :data:`almond_axol.robot.config._SLOW_FRICTION_GAINS`.
+    """
+    return "stribeck_dfs" in entry
+
+
+def joint_calibration(side: str, joint: str, hub_serial: str | None) -> dict[str, Any]:
+    """One joint's calibration: the factory data under the local file."""
+    if not hub_serial:
+        return {}
+    factory = load_factory_calibration(expected_hub_serial=hub_serial)
+    local = load_calibration(expected_hub_serial=hub_serial)
+    return {**factory[side].get(joint, {}), **local[side].get(joint, {})}
+
+
+def load_motor_corrections(hub_serial: str | None) -> dict[tuple[str, str], Any]:
+    """``{(side, joint): MotorCorrection}`` of this robot.
+
+    The local file wins over the factory data per joint, as for every other
+    calibration field. A correction measured before the joint's friction was
+    calibrated is left out: the joint runs other gains since.
+    """
+    out: dict[tuple[str, str], Any] = {}
+    for side in _SIDES:
+        for joint in ("shoulder_1", "shoulder_2"):
+            entry = joint_calibration(side, joint, hub_serial)
+            if entry.get("motor_correction") is None:
+                continue
+            correction = MotorCorrection.from_json(entry["motor_correction"])
+            if correction.suits(slow_friction_calibrated(entry)):
+                out[side, joint] = correction
+            else:
+                _logger.warning(
+                    "The friction calibration of the %s arm's %s changed since its "
+                    "motor correction was measured, so the motor runs without one "
+                    "and may vibrate. Run `axol tune.motor --%s --joint %s`.",
+                    side,
+                    joint,
+                    side[0],
+                    joint,
+                )
     return out
 
 
@@ -320,6 +413,24 @@ def load_factory_calibration(
         path=FACTORY_CALIBRATION_PATH,
         expected_hub_serial=expected_hub_serial,
     )
+
+
+def factory_calibration_missing(hub_serial: str) -> bool:
+    """Whether the cloud should be asked for this robot's calibration.
+
+    Not when there is one here, nor within ten minutes of being told that
+    there is none for this robot.
+    """
+    try:
+        document = json.loads(FACTORY_CALIBRATION_PATH.read_text())
+        age = time.time() - FACTORY_CALIBRATION_PATH.stat().st_mtime
+    except (OSError, ValueError):
+        return True
+    if not isinstance(document, dict) or not _belongs(document, hub_serial):
+        return True
+    if any(document.get(side) for side in _SIDES):
+        return False
+    return "robot_id" not in document or not 0 <= age < 600
 
 
 def save_factory_calibration(
@@ -338,12 +449,12 @@ def save_factory_calibration(
     if hub_serial is not None:
         if not hub_serial:
             raise ValueError("hub_serial must not be empty")
-        if stored_hub_serial not in (None, hub_serial):
+        if stored_hub_serial is not None and not _belongs(document, hub_serial):
             raise ValueError(
                 "Factory calibration identity mismatch: document belongs to "
                 f"{stored_hub_serial!r}, not {hub_serial!r}"
             )
-        document = {**document, "hub_serial": hub_serial}
+        document = _stamp(document, hub_serial)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
@@ -379,6 +490,7 @@ def _update_joint_calibration(
     com: tuple[float, float, float] | None = None,
     stribeck: dict[str, float] | None = None,
     mass: float | None = None,
+    motor_correction: MotorCorrection | None | EllipsisType = ...,
     hub_serial: str | None = None,
     path: Path = CALIBRATION_PATH,
 ) -> Path:
@@ -391,6 +503,8 @@ def _update_joint_calibration(
     and ``mass`` its mass (kg, must be positive); ``friction`` may add
     ``fl``; ``stribeck`` carries any of the ``stribeck_*`` fields (the
     low-speed friction curve and its gain).
+    ``motor_correction`` is a measured correction, or ``None`` to record that
+    the joint's motor needs none.
     The document is scoped to ``hub_serial`` (auto-detected when omitted) and
     stale data for another robot is never merged into it. If an existing file
     is unscoped or belongs to another robot, it is preserved in a numbered
@@ -440,17 +554,13 @@ def _update_joint_calibration(
         raw = {}
 
     stored_hub_serial = raw.get("hub_serial")
-    if stored_hub_serial != hub_serial:
+    if not _belongs(raw, hub_serial):
         backup = (
             _backup_displaced_calibration(path, original)
             if original is not None
             else None
         )
-        scope = (
-            "an unscoped legacy robot"
-            if stored_hub_serial is None
-            else f"hub {stored_hub_serial!r}"
-        )
+        scope = "an unscoped legacy robot" if stored_hub_serial is None else _owner(raw)
         if backup is not None:
             _logger.warning(
                 "Replacing calibration file %s for %s with calibration for "
@@ -462,8 +572,7 @@ def _update_joint_calibration(
             )
         raw = {}
 
-    raw["version"] = 1
-    raw["hub_serial"] = hub_serial
+    raw = _stamp({**raw, "version": 1}, hub_serial)
     side_map = raw.setdefault(side, {})
     if not isinstance(side_map, dict):
         side_map = {}
@@ -487,6 +596,10 @@ def _update_joint_calibration(
     ):
         if value is not None:
             entry[field] = float(value)
+    if motor_correction is not ...:
+        entry["motor_correction"] = (
+            motor_correction.to_json() if motor_correction is not None else None
+        )
     if friction is not None:
         entry["friction"] = {
             f: float(friction[f])

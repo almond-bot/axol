@@ -80,6 +80,7 @@ from ..constants import ARM_JOINTS
 from ..motor import ControlMode, Joint, Motor, MotorError, MotorGains, MotorStatus
 from ..motor.bus import CanBus
 from ..motor.motor import _JOINT_CONFIG
+from ..motor.myactuator import MyActuatorMotor
 from ..robot.axol import (
     AxolArm,
     AxolHardware,
@@ -92,9 +93,24 @@ from ..robot.base import (
     RobotBase,
     mark_hardware_cleanup_uncertain,
 )
-from ..robot.config import AxolConfig, JointConfig, check_loop_hz
+from ..robot.calibration import (
+    factory_calibration_missing,
+    joint_calibration,
+    load_motor_corrections,
+    save_factory_calibration,
+)
+from ..robot.calibration_cloud import fetch_calibration
+from ..robot.config import (
+    AxolConfig,
+    JointConfig,
+    check_loop_hz,
+    without_motor_corrections,
+)
 from ..robot.gravity import PayloadSide
+from ..robot.identity import hub_serial
+from ..robot.motor_correction import MotorCorrection, MotorIdentity
 from ..robot.motor_models import note_motor_models
+from ..robot.robot_id import note_robot, read_arm_motors
 from ..settings import SHARED
 from .link import FeedbackSlot, RtLink, config_header
 
@@ -120,6 +136,23 @@ _WIRE_MODES = frozenset({"mit", "a4", "pv"})
 #: wrists, 6-7). The core would refuse neither on the wire — the motor would
 #: simply ignore the frame — so the mismatch is caught here.
 _WIRE_VENDOR_IDS = {"a4": range(1, 6), "pv": range(6, 8)}
+
+
+#: Longest the download of a robot's calibration may hold up its bring-up.
+_DOWNLOAD_S = 3.0
+
+
+def _download_calibration(hub: str) -> None:
+    document = fetch_calibration(hub, timeout=_DOWNLOAD_S)
+    save_factory_calibration(document or {"version": 1}, hub_serial=hub)
+
+
+async def read_motor_identity(driver: MyActuatorMotor) -> MotorIdentity:
+    """What a motor's correction is tied to; the bus must be open and quiet."""
+    firmware = await driver.get_firmware_version()
+    built, calibration, direction, counts = await driver.get_factory_data()
+    zero = await driver.get_encoder_zero()
+    return MotorIdentity(firmware or 0, built, calibration, direction, zero, counts)
 
 
 def tf_nm_per_pct(joint: Joint, gains: JointConfig) -> float:
@@ -309,6 +342,11 @@ class Axol(RobotBase):
         # bring-up, so only a session that records them (an MCAP recording)
         # turns it on.
         self.read_hardware_ids = False
+        # ``{(side, joint): MotorCorrection}`` to run instead of this robot's
+        # calibration (``tune.motor``'s trials); ``None`` uses the calibration.
+        self.motor_corrections: dict[tuple[str, str], MotorCorrection] | None = None
+        # The ``(side, joint)`` motors the last bring-up sent a correction for.
+        self.corrected_motors: set[tuple[str, str]] = set()
         self._loop_hz = loop_hz
         self._watchdog_ms = watchdog_ms
         self._max_vel = max_vel
@@ -638,6 +676,9 @@ class Axol(RobotBase):
             # next config, whose shoulder defaults depend on it.
             note_motor_models("left" if side == 0 else "right", arm.motors)
 
+        await self._identify_robot()
+        await self._send_motor_corrections()
+
         # Each part's hardware ID and firmware, read while the bus is still
         # quiet when the session records them. Never fails the bring-up.
         self.hardware_ids = (
@@ -679,6 +720,144 @@ class Axol(RobotBase):
             "rt: armed — axol-rt owns the bus at %.0f Hz; Python streams targets",
             self._loop_hz,
         )
+
+    async def _send_motor_corrections(self) -> None:
+        """Give the core the correction of each motor that has one.
+
+        Only to the motor it was measured on: a replaced, moved or
+        reflashed one runs without, and the operator is told.
+        """
+        corrections = getattr(self, "motor_corrections", None)
+        self.corrected_motors = set()
+        saved = corrections is None
+        if saved:
+            try:
+                hub = hub_serial()
+            except (OSError, RuntimeError):
+                hub = None  # no single hub: the calibration isn't loaded either
+            corrections = load_motor_corrections(hub)
+        text = ""
+        for side, arm in self._arms():
+            name = "left" if side == 0 else "right"
+            for i, joint in enumerate(Joint):
+                correction = corrections.get((name, joint.value))
+                if correction is None or joint not in arm.motors:
+                    continue
+                driver = arm.motors[joint]._driver
+                if not isinstance(driver, MyActuatorMotor):
+                    continue
+                try:
+                    motor = await read_motor_identity(driver)
+                except (MotorError, asyncio.TimeoutError) as exc:
+                    self._drop_correction_gains(arm, name, joint, correction)
+                    _logger.warning(
+                        "Could not check the %s arm's %s motor (%s), so it runs "
+                        "without its correction and may vibrate.",
+                        name,
+                        joint.value,
+                        exc,
+                    )
+                    continue
+                moved = motor.zero_moved(correction.motor)
+                if motor != correction.motor or moved is None:
+                    self._drop_correction_gains(arm, name, joint, correction)
+                    _logger.warning(
+                        "The %s arm's %s motor was replaced, moved or updated "
+                        "since its correction was measured, so it runs without one "
+                        "and may vibrate. Run `axol tune.motor --%s --joint %s`.",
+                        name,
+                        joint.value,
+                        name[0],
+                        joint.value,
+                    )
+                    continue
+                offset = float(arm._joint_offsets[i]) + moved
+                if saved:
+                    self._apply_correction_gains(arm, name, joint, correction)
+                self.corrected_motors.add((name, joint.value))
+                text += correction.message(side, _JOINT_CONFIG[joint].motor_id, offset)
+        if text:
+            await self._link.correct(text)
+
+    async def _identify_robot(self) -> None:
+        """Read which robot this is, and download its calibration if this
+        computer has none. Never fails a bring-up.
+
+        The config was built before the motors could be asked, for the robot
+        last seen on this hub. Its motor corrections are only sent now, so
+        they always are this robot's; the rest needs another start.
+        """
+        try:
+            hub = hub_serial()
+            if not hub:
+                return
+            motors: dict[str, str] = {}
+            for side, arm in self._arms():
+                motors |= await read_arm_motors(
+                    "left" if side == 0 else "right", arm.motors
+                )
+            before = self._saved_calibration(hub)
+            if note_robot(motors, hub) and factory_calibration_missing(hub):
+                await asyncio.wait_for(
+                    asyncio.to_thread(_download_calibration, hub), _DOWNLOAD_S + 1.0
+                )
+        except Exception as exc:  # noqa: BLE001 - informational until it worked
+            _logger.debug("rt: robot not identified (%s)", exc)
+            return
+        after = self._saved_calibration(hub)
+        if self.motor_corrections is None:
+            for side, arm in self._arms():
+                name = "left" if side == 0 else "right"
+                for joint in (Joint.SHOULDER_1, Joint.SHOULDER_2):
+                    old = before[1].get((name, joint.value))
+                    if old and joint in arm.motors:
+                        self._drop_correction_gains(arm, name, joint, old)
+        if before[0] != after[0]:
+            _logger.warning(
+                "The calibration of this Axol was loaded after it started. Start "
+                "it again to use all of it."
+            )
+
+    @staticmethod
+    def _saved_calibration(hub: str) -> tuple[dict[Any, Any], dict[Any, Any]]:
+        """This robot's calibration without, and only, its motor corrections."""
+        rest: dict[Any, Any] = {}
+        for name in ("left", "right"):
+            for joint in ARM_JOINTS:
+                entry = joint_calibration(name, joint.value, hub)
+                entry.pop("motor_correction", None)
+                if entry:
+                    rest[name, joint.value] = entry
+        return rest, load_motor_corrections(hub)
+
+    @staticmethod
+    def _apply_correction_gains(
+        arm: AxolArm, side: str, joint: Joint, correction: MotorCorrection
+    ) -> None:
+        """Put the damping a correction was measured with on its joint, for a
+        config that was built without it. A value set by hand stays."""
+        with without_motor_corrections():
+            plain = getattr(getattr(AxolConfig(), side), joint.value)
+        gains = getattr(arm._arm_config, joint.value)
+        for name, value in correction.gains.items():
+            if getattr(gains, name) == getattr(plain, name):
+                setattr(gains, name, value)
+
+    @staticmethod
+    def _drop_correction_gains(
+        arm: AxolArm, side: str, joint: Joint, correction: MotorCorrection
+    ) -> None:
+        """Give a joint back the damping it has without ``correction``.
+
+        The damping goes out with every target, so changing it here, before
+        the first one, is in time. A value set by hand stays.
+        """
+        with without_motor_corrections():
+            plain = getattr(getattr(AxolConfig(), side), joint.value)
+        gains = getattr(arm._arm_config, joint.value)
+        for name, value in correction.gains.items():
+            if getattr(gains, name) == value:
+                setattr(gains, name, getattr(plain, name))
 
     async def _rollback_enable(self, setup_error: BaseException) -> None:
         """Undo a failed :meth:`enable`, torquing off only what it brought up.
@@ -938,7 +1117,9 @@ class Axol(RobotBase):
                             self._state_cond.notify_all()
                             fresh = True
                     if fresh and self._state_listeners:
-                        self._notify_state_listeners(snapshot, left, right)
+                        self._notify_state_listeners(snapshot, (left, right))
+                elif len(arms) == 1 and self._state_listeners:
+                    self._notify_one_arm(side, arm)
                 self._state_sides.clear()
                 self._state_side_ts.clear()
             if self._rec is not None and self._recording_engaged:
@@ -997,8 +1178,9 @@ class Axol(RobotBase):
         :attr:`AxolArm.torques`. ``applied`` is ``(left_seq, left_ts,
         right_seq, right_ts)``: per arm, the seq of the newest target the core
         has started sending to the motors and when (``perf_counter``), NaN
-        before the first. It must be quick and must not block; an exception
-        is logged once and the listener is dropped.
+        before the first. An arm this robot doesn't have reads NaN.
+        It must be quick and must not block; an exception is logged once and
+        the listener is dropped.
         """
         self._state_listeners.append(listener)
 
@@ -1007,12 +1189,27 @@ class Axol(RobotBase):
         with contextlib.suppress(ValueError):
             self._state_listeners.remove(listener)
 
+    def _notify_one_arm(self, side: int, arm: AxolArm) -> None:
+        """A one-arm robot's sample for the listeners, the other arm's half NaN."""
+        none = np.full(len(Joint), np.nan, dtype=np.float32)
+        try:
+            pos, trq = arm.positions.copy(), arm.torques.copy()
+        except (KeyError, MotorError, RuntimeError, TypeError, ValueError):
+            return
+        perf_ts = time.perf_counter() - (time.time() - self._state_side_ts[side])
+        halves = (pos, none, trq, none) if side == 0 else (none, pos, none, trq)
+        arms = (arm, None) if side == 0 else (None, arm)
+        self._notify_state_listeners((perf_ts, *halves), arms)
+
     def _notify_state_listeners(
-        self, snapshot: tuple, left: AxolArm, right: AxolArm
+        self, snapshot: tuple, arms: tuple[AxolArm | None, AxolArm | None]
     ) -> None:
         perf_ts, left_pos, right_pos, left_trq, right_trq = snapshot
+        none = np.full(len(left_pos), np.nan, dtype=np.float32)
         try:
-            velocities = np.concatenate([left.velocities, right.velocities])
+            velocities = np.concatenate(
+                [none if arm is None else arm.velocities for arm in arms]
+            )
         except (KeyError, MotorError, RuntimeError, TypeError, ValueError):
             velocities = np.full(2 * len(left_pos), np.nan, dtype=np.float32)
         positions = np.concatenate([left_pos, right_pos])

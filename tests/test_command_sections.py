@@ -18,6 +18,7 @@ _WORKBENCH_TABS = {
     "tune.pid",
     "tune.friction",
     "tune.gravity",
+    "tune.motor",
     "tune.motion",
     "motion.build",
     "diag.offline",
