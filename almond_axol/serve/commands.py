@@ -1178,7 +1178,7 @@ COMMANDS: dict[str, CommandDef] = {
         "argparse",
         _argparse_loader("..cli.reforge"),
         requires_hardware=True,
-        # Reads the hub's USB serial only; the motors stay idle and observable.
+        # Reads the hub's USB serial and the recorded robot ID; the motors stay idle and observable.
         uses_can_bus=False,
         hardware_profiles=("axol",),
         section="calibration",

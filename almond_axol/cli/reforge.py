@@ -26,13 +26,13 @@ to the shared settings too, with the same keys Reforge writes.
 
 The Reforge API key is Almond's OEM key, shared with customers privately. It
 comes from ``REFORGE_API_KEY`` in the environment or a
-``.env`` file (loaded by the ``axol`` entry point). The hub serial identifies
-the robot to Reforge; it defaults to the attached Axol hub.
+``.env`` file (loaded by the ``axol`` entry point). The robot's ID, made from
+its arm motors, identifies it to Reforge (:func:`resolve_robot_id`).
 
 Examples:
     axol reforge.setup
     axol reforge.calibrate
-    axol reforge.calibrate --hub-serial 004800345542501420373234
+    axol reforge.calibrate --robot-id AX-0123456789AB
 """
 
 from __future__ import annotations
@@ -54,16 +54,18 @@ from ..utils.reforge_license import RUN_USER_ENV
 SCRIPT = Path(__file__).with_name("reforge_setup.sh")
 API_KEY_ENV = "REFORGE_API_KEY"
 INTERFACE_DIR_ENV = "REFORGE_INTERFACE_DIR"
+# Where the setup script saves the ID in the license file.
+SAVED_ID_KEY = "REFORGE_PROFILE_AXOL_EXT_ROBOT_ID"
 SIDES = ("left", "right")
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument(
-        "--hub-serial",
+        "--robot-id",
         default=None,
-        metavar="SERIAL",
-        help="Robot ID for the Joint Tracker license. Leave empty to use the "
-        "attached hub's serial.",
+        metavar="ID",
+        help="Robot ID for the Joint Tracker license. Leave empty to use this "
+        "robot's own ID.",
     )
 
 
@@ -106,19 +108,60 @@ def run_account() -> tuple[str, Path]:
         ) from None
 
 
-def resolve_hub_serial(explicit: str | None) -> str:
-    """The robot ID: ``--hub-serial``, else the attached Axol hub's serial."""
+def saved_robot_id(license_file: Path) -> str | None:
+    """The ID this robot is registered with Reforge under, if it is."""
+    try:
+        lines = license_file.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in lines:
+        name, _, value = line.partition("=")
+        if name.strip() == SAVED_ID_KEY:
+            return value.strip().strip("\"'") or None
+    return None
+
+
+def resolve_robot_id(
+    explicit: str | None, license_file: Path, *, read_motors: bool
+) -> str:
+    """The ID that names this robot to Reforge.
+
+    ``--robot-id`` wins. Otherwise it is the ID made from the arm motors
+    (:mod:`almond_axol.robot.robot_id`), or the hub's serial while the motors
+    have never been read. To Reforge a new ID is a new robot, which takes
+    another license, so a robot registered under its hub's serial keeps it.
+
+    ``read_motors`` reads the motors now, so nothing else may use the CAN
+    buses. Without it the ID recorded at the last bring-up is used.
+    """
     if explicit and explicit.strip():
         return explicit.strip()
     from ..robot.identity import attached_hub_serials, hub_serial
+    from ..robot.robot_id import identify_attached, known_robot_id
 
     serial = hub_serial()
     if not serial or serial not in attached_hub_serials():
         raise SystemExit(
-            "No Axol hub found. Check the hub's USB cable, or enter the hub "
-            "serial, then run this again."
+            "No Axol hub found. Check the hub's USB cable, or enter the robot "
+            "ID, then run this again."
         )
-    return serial
+    saved = saved_robot_id(license_file)
+    if saved == serial:
+        return serial
+    if read_motors:
+        found = asyncio.run(identify_attached(serial))
+    else:
+        found = known_robot_id(serial)
+    if not found:
+        return saved or serial
+    if saved and saved != found:
+        raise SystemExit(
+            f"The Joint Tracker license on this computer is for robot {saved}, but "
+            f"this robot's ID is {found}. Nothing moved. If it is the same robot "
+            f"with a new motor or hub, enter {saved} as the robot ID and run this "
+            "again. If it is another robot, contact Almond."
+        )
+    return found
 
 
 def model_dirs(interface_dir: Path) -> dict[str, Path]:
@@ -280,7 +323,7 @@ AXOL_UV_ENV = frozenset({"UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_PYTHON_INSTALL_DI
 
 def script_env(
     *,
-    serial: str,
+    robot_id: str,
     run_user: str,
     interface_dir: Path,
     base: dict[str, str],
@@ -292,7 +335,7 @@ def script_env(
     env = {k: v for k, v in base.items() if k not in AXOL_UV_ENV}
     if requirement:
         env["AXOL_REQUIREMENT"] = requirement
-    env["AXOL_SERIAL"] = serial
+    env["AXOL_SERIAL"] = robot_id
     env[RUN_USER_ENV] = run_user
     env[INTERFACE_DIR_ENV] = str(interface_dir)
     if not env.get("UV_BIN"):
@@ -358,9 +401,13 @@ def run(args: argparse.Namespace) -> None:
     interface_dir = Path(
         os.environ.get(INTERFACE_DIR_ENV) or home / "reforge-interface"
     )
-    serial = resolve_hub_serial(args.hub_serial)
+    license_file = Path(
+        os.environ.get(reforge_license.LICENSE_FILE_ENV)
+        or home / reforge_license.LICENSE_FILENAME
+    )
+    robot_id = resolve_robot_id(args.robot_id, license_file, read_motors=args.calibrate)
     env = script_env(
-        serial=serial,
+        robot_id=robot_id,
         run_user=run_user,
         interface_dir=interface_dir,
         base=dict(os.environ),
@@ -369,7 +416,7 @@ def run(args: argparse.Namespace) -> None:
     argv = ["bash", str(SCRIPT)]
     if args.calibrate:
         argv.append("--calibrate")
-    print(f"Joint Tracker: robot {serial}, account {run_user}", flush=True)
+    print(f"Joint Tracker: robot {robot_id}, account {run_user}", flush=True)
     started = time.time()
     rc = run_script(argv, env, hold_wheels=args.calibrate)
     if rc != 0:

@@ -17,8 +17,8 @@ from almond_axol.serve.commands import COMMANDS, get_schema
 from almond_axol.utils import reforge_license
 
 
-def _args(*, calibrate: bool, hub_serial: str | None = "HUB1") -> argparse.Namespace:
-    return argparse.Namespace(calibrate=calibrate, hub_serial=hub_serial)
+def _args(*, calibrate: bool, robot_id: str | None = "HUB1") -> argparse.Namespace:
+    return argparse.Namespace(calibrate=calibrate, robot_id=robot_id)
 
 
 def _bundles(root: Path) -> dict[str, Path]:
@@ -130,36 +130,91 @@ class RunAccountTest(unittest.TestCase):
         self.assertIn("AXOL_RUN_USER", str(ctx.exception))
 
 
-class HubSerialTest(unittest.TestCase):
-    def test_explicit_serial_wins(self) -> None:
-        self.assertEqual(reforge.resolve_hub_serial(" ABC "), "ABC")
+class RobotIdTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.license = Path(tmp.name) / "robot.env"
 
-    def test_attached_hub(self) -> None:
+    def _resolve(
+        self,
+        *,
+        saved: str | None = None,
+        recorded: str | None = None,
+        read: str | None = None,
+        read_motors: bool = False,
+        attached: tuple[str, ...] = ("HUB",),
+    ) -> str:
+        if saved:
+            self.license.write_text(
+                f"REFORGE_ORG_ID=x\nREFORGE_PROFILE_AXOL_EXT_ROBOT_ID={saved}\n"
+            )
+        identity = "almond_axol.robot.identity"
+        ids = "almond_axol.robot.robot_id"
         with (
-            mock.patch("almond_axol.robot.identity.hub_serial", return_value="HUB"),
+            mock.patch(f"{identity}.hub_serial", return_value="HUB"),
+            mock.patch(f"{identity}.attached_hub_serials", return_value=list(attached)),
+            mock.patch(f"{ids}.known_robot_id", return_value=recorded),
             mock.patch(
-                "almond_axol.robot.identity.attached_hub_serials", return_value=["HUB"]
-            ),
+                f"{ids}.identify_attached", mock.AsyncMock(return_value=read)
+            ) as identify,
         ):
-            self.assertEqual(reforge.resolve_hub_serial(None), "HUB")
+            try:
+                return reforge.resolve_robot_id(
+                    None, self.license, read_motors=read_motors
+                )
+            finally:
+                self.motors_read = identify.await_count
+
+    def test_explicit_id_wins(self) -> None:
+        self.assertEqual(
+            reforge.resolve_robot_id(" ABC ", self.license, read_motors=True), "ABC"
+        )
+
+    def test_setup_uses_the_recorded_motor_id_without_the_bus(self) -> None:
+        self.assertEqual(self._resolve(recorded="AX-1"), "AX-1")
+        self.assertEqual(self.motors_read, 0)
+
+    def test_calibrate_reads_the_motors(self) -> None:
+        self.assertEqual(self._resolve(read="AX-1", read_motors=True), "AX-1")
+
+    def test_hub_serial_until_the_motors_were_read(self) -> None:
+        self.assertEqual(self._resolve(), "HUB")
+
+    def test_robot_registered_under_its_hub_keeps_that_id(self) -> None:
+        for read_motors in (False, True):
+            with self.subTest(read_motors=read_motors):
+                found = self._resolve(
+                    saved="HUB", recorded="AX-1", read="AX-1", read_motors=read_motors
+                )
+                self.assertEqual(found, "HUB")
+
+    def test_registered_motor_id(self) -> None:
+        self.assertEqual(self._resolve(saved="AX-1", recorded="AX-1"), "AX-1")
+        # Motors never read by this account: the registered ID stands.
+        self.assertEqual(self._resolve(saved="AX-1"), "AX-1")
+        self.assertEqual(self._resolve(saved="'AX-1'"), "AX-1")
+
+    def test_another_id_than_the_registered_one_is_refused(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            self._resolve(saved="AX-1", read="AX-2", read_motors=True)
+        self.assertIn("AX-1", str(ctx.exception))
+        self.assertIn("AX-2", str(ctx.exception))
 
     def test_pinned_but_detached_hub_is_refused(self) -> None:
-        with (
-            mock.patch("almond_axol.robot.identity.hub_serial", return_value="HUB"),
-            mock.patch(
-                "almond_axol.robot.identity.attached_hub_serials", return_value=[]
-            ),
-        ):
-            with self.assertRaises(SystemExit) as ctx:
-                reforge.resolve_hub_serial("")
+        with self.assertRaises(SystemExit) as ctx:
+            self._resolve(attached=())
         self.assertIn("No Axol hub found", str(ctx.exception))
+
+    def test_saved_id_key_is_the_one_the_script_writes(self) -> None:
+        self.assertIn(f'"{reforge.SAVED_ID_KEY}": serial', reforge.SCRIPT.read_text())
 
 
 class ScriptEnvTest(unittest.TestCase):
     def test_shared_values_and_uv(self) -> None:
         with mock.patch("shutil.which", return_value="/usr/local/bin/uv"):
             env = reforge.script_env(
-                serial="HUB",
+                robot_id="HUB",
                 run_user="op",
                 interface_dir=Path("/home/op/reforge-interface"),
                 base={"PATH": "/usr/bin", "REFORGE_API_KEY": "k"},
@@ -172,7 +227,7 @@ class ScriptEnvTest(unittest.TestCase):
 
     def test_axol_uv_folders_are_dropped(self) -> None:
         env = reforge.script_env(
-            serial="HUB",
+            robot_id="HUB",
             run_user="op",
             interface_dir=Path("/x"),
             base={
@@ -189,7 +244,7 @@ class ScriptEnvTest(unittest.TestCase):
 
     def test_existing_uv_bin_is_kept(self) -> None:
         env = reforge.script_env(
-            serial="HUB",
+            robot_id="HUB",
             run_user="op",
             interface_dir=Path("/x"),
             base={"UV_BIN": "/opt/uv"},
@@ -409,12 +464,12 @@ class RunTest(unittest.TestCase):
 
 
 class CatalogTest(unittest.TestCase):
-    def test_both_commands_offer_only_the_hub_serial(self) -> None:
+    def test_both_commands_offer_only_the_robot_id(self) -> None:
         for cmd_id in ("reforge.setup", "reforge.calibrate"):
             with self.subTest(cmd_id):
                 schema = get_schema(cmd_id)
                 names = [node["key"] for node in schema.nodes]
-                self.assertEqual(names, ["hub_serial"])
+                self.assertEqual(names, ["robot_id"])
 
     def test_only_calibrate_moves_the_arms(self) -> None:
         self.assertFalse(COMMANDS["reforge.setup"].drives_motors)
@@ -460,7 +515,7 @@ class AxolRequirementTest(unittest.TestCase):
 
     def test_env_carries_the_requirement(self) -> None:
         env = reforge.script_env(
-            serial="HUB",
+            robot_id="HUB",
             run_user="op",
             interface_dir=Path("/x"),
             base={},
