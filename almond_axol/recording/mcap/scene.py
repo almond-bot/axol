@@ -268,6 +268,8 @@ class Scene:
     # URL prefix that /robot_description puts before each relative mesh
     # path ("" keeps the paths relative).
     mesh_base: str = ""
+    # Where the upper body sits on Jelly against the model (m, x and y).
+    body_on_jelly_m: tuple[float, float] = (0.0, 0.0)
 
     @classmethod
     def build(
@@ -292,7 +294,8 @@ class Scene:
         urdf_path = Path(urdf_path)
         raw = urdf_path.read_bytes()
         tree = UrdfTree(raw.decode())
-        origins = body_origins(tree, body_shift(robot_serial))
+        shift = body_shift(robot_serial)
+        origins = body_origins(tree, shift)
         if origins:
             tree = UrdfTree(patch_urdf(tree.xml, origins))
         scene = cls(
@@ -305,6 +308,7 @@ class Scene:
             head=head and all(j in tree.joints for j in HEAD_JOINT_NAMES.values()),
             cameras=cameras,
             mesh_base=mesh_base_url(urdf_path, software_version),
+            body_on_jelly_m=shift if origins else (0.0, 0.0),
         )
         scene.arm_joints = {
             side: urdf_arm_joint_names(is_left=side == "left") for side in SIDES

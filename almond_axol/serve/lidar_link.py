@@ -1255,10 +1255,15 @@ class LidarHub:
             if not (config.lidar_ip and config.host_ip):
                 raise RuntimeError("The lidar isn't set up. Run `axol lidar.setup`.")
             self._mount = config.mount.matrix()
+            before = self._mount_json
             self._mount_json = {
                 k: round(float(v), 4)
                 for k, v in dataclasses.asdict(config.mount).items()
             }
+            if self._map is not None and before != self._mount_json:
+                # The map was made with the old mount.
+                self._map_rebuild = True
+                self._map_wake.set()
             stream = self._stream_factory(config, on_frame=self._on_frame, queue_size=1)
             stream.start()
         except Exception as exc:  # noqa: BLE001 - surfaced to the viewer

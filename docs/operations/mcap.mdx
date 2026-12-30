@@ -236,6 +236,7 @@ The `calibration` metadata says what was used:
 | `calibration_skipped` | Transforms in the file that were not used, and why. |
 | `tf_sources` | The source of every `/tf_static` transform: `calibration`, `zed_factory`, `urdf`, `gripper_model`, or `urdf_at_zero` for a moving joint nothing measures. |
 | `<camera>.extrinsics` | The source of each camera's mount. |
+| `body_on_jelly_m` | Where [`calibration.lidar`](/cli/calibration-lidar) measured the upper body on Jelly, against the robot model: forward and left, in metres, as JSON. The transforms include it. `[0.0, 0.0]` when none is used. |
 | `joint_offsets_rad` | The camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets) added to every arm joint position in `/joint_states`, `/tf`, `/ee_pose`, `/joint_command` and `/ee_target`, in radians by joint name, as JSON. Subtract them to get the raw readings and the targets as the arms received them. `{}` when none were added. |
 | `intrinsics_validation`, `intrinsics_validation_id` | `PASS` or `FAIL` from the calibration's check of the factory intrinsics and head stereo, and that calibration's ID. Empty when no calibration was used. |
 | `arm_accuracy` | `MEASURED`, `PASS` or `FAIL` from the calibration's [arm accuracy check](/operations/camera-calibration#arm-accuracy-check). The numbers are in the attached `camera_calibration.json`. Empty when no calibration was used. |

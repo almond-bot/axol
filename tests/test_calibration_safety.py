@@ -43,6 +43,7 @@ class _Robot:
         self.right = _Arm(READY["right"])
         self.sent: list[tuple[np.ndarray, np.ndarray]] = []
         self.gravity = 0
+        self.grips: list[Any] = []
         self.resets = 0
         self.samples = 0
         self.residual = residual or (lambda n: (np.zeros(7), np.zeros(7)))
@@ -54,8 +55,9 @@ class _Robot:
         self.samples += 1
         return self.residual(self.samples)
 
-    async def gravity_compensate(self, kd: float = 0.5) -> None:
+    async def gravity_compensate(self, kd: float = 0.5, gripper_targets=None) -> None:
         self.gravity += 1
+        self.grips.append(gripper_targets)
 
     def reset_command_state(self) -> None:
         self.resets += 1
@@ -87,6 +89,17 @@ def _session(robot: _Robot, table_z: float | None = -1.0) -> tuple[Any, list[str
 
 def _raised() -> dict[str, np.ndarray]:
     return {side: np.asarray(READY[side], float) + 0.05 for side in ("left", "right")}
+
+
+class GripTest(unittest.TestCase):
+    def test_a_gripper_with_the_board_keeps_its_grip_while_the_arms_float(self) -> None:
+        for holding, grip in (("right", (None, 0.0)), (None, (None, None))):
+            robot = _Robot()
+            session, _said = _session(robot)
+            session.holding = holding
+            asyncio.run(session.float_after_stop())
+            self.assertGreater(len(robot.grips), 1)
+            self.assertEqual(set(robot.grips), {grip})
 
 
 class MoveTest(unittest.TestCase):

@@ -4610,9 +4610,10 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         """Stop the idle Teleop (motors off) so something else gets the robot.
 
         Holds the keeper off while it stops, and waits up to 30 s for it to
-        end. Nothing happens while another operation runs.
+        end. Nothing happens while another operation runs, or while a command
+        beside Teleop uses it: an operator may be driving Jelly for it.
         """
-        if not runner.is_running() or not _idle_teleop():
+        if not runner.is_running() or not _idle_teleop() or _listener_active():
             return
         keeper.hold_off(_FREE_ROBOT_HOLD_S)
         _logger.info("Stopping the idle Teleop for another task.")

@@ -125,13 +125,19 @@ class LidarConfig:
 
     @classmethod
     def from_dict(cls, data: dict) -> LidarConfig:
+        """Raises ``ValueError`` for anything that isn't a lidar config."""
+        if not isinstance(data, dict) or not isinstance(data.get("mount") or {}, dict):
+            raise ValueError("The lidar's config isn't a lidar config.")
         known = {f.name for f in fields(cls)}
         values = {k: v for k, v in data.items() if k in known and k != "mount"}
         mount_data = data.get("mount") or {}
         mount_known = {f.name for f in fields(LidarMount)}
-        mount = LidarMount(
-            **{k: float(v) for k, v in mount_data.items() if k in mount_known}
-        )
+        try:
+            mount = LidarMount(
+                **{k: float(v) for k, v in mount_data.items() if k in mount_known}
+            )
+        except TypeError as exc:
+            raise ValueError(f"The lidar's place isn't a number: {exc}") from exc
         return cls(**values, mount=mount)
 
     def save(self, path: str | Path | None = None) -> Path:

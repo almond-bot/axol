@@ -16,8 +16,9 @@ The arms don't move.
 
 1. Set up the lidar with [`lidar.setup`](/cli/lidar-setup).
 2. If you also calibrate the cameras, do that first. See [Calibrating the Cameras](/operations/camera-calibration).
-3. Start Teleop. Wait until the 3D view shows the cameras and the lidar. The arm motors can stay off.
-4. Park Jelly where it can drive 1.5 m forward and turn on the spot. Shelves, boxes or furniture should fill the head camera's view.
+3. Save the map if you want to keep it. A map you haven't saved starts over when Teleop uses the result.
+4. Start Teleop. Wait until the 3D view shows the cameras and the lidar. The arm motors can stay off.
+5. Park Jelly where it can drive 1.5 m forward and turn on the spot. Shelves, boxes or furniture should fill the head camera's view.
 
 ## Run it
 
@@ -54,6 +55,7 @@ The run saves nothing when any of these is true. It then says what to do.
 - The two halves of the drive are more than 0.5 degrees or 10 mm apart.
 - The heading is more than 6 degrees from what was set.
 - The upper body measures more than 60 mm from its place.
+- The head camera leans more than 2.5 degrees against the lidar.
 
 The heading goes into `~/.almond/lidar.json`, and the upper body's place into `~/.almond/jelly_alignment.json`. Teleop and recordings use both. The upper body's place belongs to one robot, and another robot ignores it.
 

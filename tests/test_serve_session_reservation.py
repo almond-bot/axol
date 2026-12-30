@@ -1095,6 +1095,25 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
             [s.command_id for s in manager.sessions], ["calibration.lidar"]
         )
 
+    async def test_teleop_stays_while_a_command_listens_to_it(self) -> None:
+        # With its arm motors off, Teleop makes way for other tasks. Not while
+        # an operator drives Jelly for a calibration.
+        manager, runner = _Manager(), _Runner()
+        async with await self._client(manager, runner) as client:
+            teleop = runner.start("teleop", {"teleop.start_motors": False})
+            started = await client.post(
+                "/api/diagnostics/run",
+                json={"command": "calibration.lidar", "args": {}},
+            )
+            self.assertEqual(started.status_code, 200, started.text)
+            other = await client.post(
+                "/api/diagnostics/run",
+                json={"command": "tracker.identify", "args": {"backend": "survive"}},
+            )
+            self.assertEqual(other.status_code, 409)
+            self.assertIs(runner.current(), teleop)
+            self.assertTrue(runner.is_running())
+
     async def test_subprocess_uses_effective_args_for_checks_session_and_history(
         self,
     ) -> None:

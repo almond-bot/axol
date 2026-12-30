@@ -102,6 +102,22 @@ class SolveTest(unittest.TestCase):
         with self.assertRaises(al.AlignmentError):
             al.solve(track, pairs[:20])
 
+    def test_a_leaning_head_camera_is_not_a_moved_body(self) -> None:
+        head = np.array([0.1, 0.0, 1.35])
+        track, pairs = made(-88.7, (0.029, 0.005))
+        for degrees, refused in ((1.0, False), (3.0, True)):
+            lean = np.eye(4)
+            lean[:3, :3] = Rotation.from_euler("y", degrees, degrees=True).as_matrix()
+            lean[:3, 3] = head - lean[:3, :3] @ head
+            leaned = [
+                al.Pair(p.t0, p.t1, np.linalg.inv(lean) @ p.motion @ lean)
+                for p in pairs
+            ]
+            result = al.measure(track, leaned, MOUNT, head=head)
+            np.testing.assert_allclose(result.body, (0.029, 0.005), atol=0.003)
+            self.assertAlmostEqual(result.lean_deg, degrees, delta=0.15)
+            self.assertEqual("leans" in " ".join(al.problems(result)), refused)
+
 
 class CameraMotionTest(unittest.TestCase):
     def test_reads_the_motion_from_two_views_of_a_room(self) -> None:
@@ -202,6 +218,8 @@ class ModelTest(_Home):
         moved = Scene.build(JELLY_V2, robot_serial=SERIAL, **build)
         shift = self._root(moved.tree.xml) - self._root(plain.tree.xml)
         np.testing.assert_allclose(shift[:3, 3], [0.029, 0.001, 0], atol=0.002)
+        self.assertEqual(plain.body_on_jelly_m, (0.0, 0.0))
+        self.assertEqual(moved.body_on_jelly_m, al.body_shift(SERIAL))
 
     def test_a_damaged_file_is_ignored(self) -> None:
         al.path().write_text("{")
@@ -260,11 +278,65 @@ class CommandTest(_Home):
         self.answers["/api/op/status"]["session"]["args"]["sim"] = True
         with self.assertRaisesRegex(SystemExit, "sim"):
             self.run_it()
+        del self.answers["/api/op/status"]["session"]["args"]["sim"]
+        self.answers["/api/calibration/status"] = {}
+        with self.assertRaisesRegex(SystemExit, "which calibration Teleop uses"):
+            self.run_it()
         self.answers["/api/op/status"] = {"running": False}
         with self.assertRaisesRegex(SystemExit, "Teleop isn't running"):
             self.run_it()
+        self.answers["/api/op/status"] = {}
+        with self.assertRaisesRegex(SystemExit, "Can't reach the robot's server"):
+            self.run_it()
         self.assertEqual(LidarConfig.load().mount.yaw, -90.0)
         self.assertFalse(al.path().exists())
+
+    def test_a_stop_saves_nothing(self) -> None:
+        async def stopped(*_args) -> None:
+            raise KeyboardInterrupt
+
+        async def cut_off(*_args) -> None:
+            raise ConnectionResetError("gone")
+
+        args = argparse.Namespace(host="h", port=1, dry_run=False, reset=False)
+        with self.assertRaisesRegex(SystemExit, "Stopped. Nothing was saved."):
+            align.run(args, capture=stopped, serial=lambda: SERIAL)
+        with self.assertRaisesRegex(SystemExit, "Lost the connection"):
+            align.run(args, capture=cut_off, serial=lambda: SERIAL)
+        self.assertFalse(al.path().exists())
+
+
+class MotionsTest(unittest.TestCase):
+    def test_a_long_drive_compares_pairs_from_all_of_it(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        t = np.arange(0.0, 80.0, 0.1)
+        track = al.Track(t, drive(t))
+        frames = [
+            al.Features(s, *(np.empty((0, n)) for n in (2, 3, 128)), np.eye(3))
+            for s in np.arange(0.0, 80.0, 0.25)
+        ]
+        with (
+            ThreadPoolExecutor(2) as pool,
+            mock.patch.object(al, "camera_motion", lambda *_a: np.eye(4)),
+        ):
+            pairs = align.motions(frames, np.eye(4), pool, track)
+        self.assertEqual(len(pairs), align.MAX_PAIRS)
+        self.assertLess(pairs[0].t0, 3.0)
+        self.assertGreater(pairs[-1].t0, 74.0)
+
+
+class ConfigTest(_Home):
+    def test_a_damaged_config_means_no_lidar(self) -> None:
+        from almond_axol.serve.commands import command_specs
+
+        for text in ("[]", "null", '{"mount": {"yaw": null}}', '{"mount": 3}', "{"):
+            (self.home / "lidar.json").write_text(text)
+            with self.assertRaises(ValueError, msg=text):
+                LidarConfig.load()
+            ids = [spec["id"] for spec in command_specs()]
+            self.assertIn("teleop", ids)
+            self.assertNotIn("calibration.lidar", ids)
 
 
 class HeadTest(unittest.TestCase):

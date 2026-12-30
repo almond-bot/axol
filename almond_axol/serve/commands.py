@@ -1082,8 +1082,8 @@ COMMANDS: dict[str, CommandDef] = {
             },
             "gripper": {
                 "label": "Gripper step",
-                "help": "Adds a step with the board in each gripper, to line up "
-                "both arms with the head camera.",
+                "help": "Adds a step with the board in each parallel gripper, to line "
+                "up both arms with the head camera.",
             },
             # Form-only: shows the limits below. The command never sees it.
             "pass_limits": {

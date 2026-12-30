@@ -54,6 +54,8 @@ MAX_SHIFT_M = 0.06
 MAX_HALVES_DEG = 0.5
 MAX_HALVES_M = 0.010
 MAX_RESIDUAL_M = 0.015
+# How far the head camera may lean against the lidar.
+MAX_LEAN_DEG = 2.5
 
 # How exact one pair's motion is: the residuals' scale (m, rad).
 _SIGMA_M = 0.006
@@ -291,16 +293,27 @@ class Result:
     driven_m: float
     turned_deg: float
 
+    @property
+    def lean_deg(self) -> float:
+        """How far the head camera leans against the lidar."""
+        return math.hypot(self.fit.pitch, self.fit.roll)
 
-def split(fit: Alignment, mount: LidarMount) -> tuple[float, tuple[float, float]]:
+
+def split(
+    fit: Alignment, mount: LidarMount, head: Sequence[float] = (0.0, 0.0, 0.0)
+) -> tuple[float, tuple[float, float]]:
     """A fit as the lidar's new heading and the body's shift.
 
     Turning the lidar where it sits doesn't turn the base about its centre, so
-    what is left of the shift is worked out with the lidar already turned.
+    what is left of the shift is worked out with the lidar already turned. It
+    is taken at the ``head`` camera (its place on the base, m): a camera that
+    leans a degree would read 2 cm of shift at the floor below it.
     """
     turned = LidarMount(**{**asdict(mount), "yaw": mount.yaw - fit.yaw})
     left = turned.matrix() @ np.linalg.inv(mount.matrix()) @ fit.matrix()
-    return turned.yaw, (float(left[0, 3]), float(left[1, 3]))
+    at = np.asarray(head, np.float64)
+    moved = left[:3, :3] @ at + left[:3, 3] - at
+    return turned.yaw, (float(moved[0]), float(moved[1]))
 
 
 def measure(
@@ -308,17 +321,19 @@ def measure(
     pairs: Sequence[Pair],
     mount: LidarMount,
     body: tuple[float, float] = (0.0, 0.0),
+    head: Sequence[float] = (0.0, 0.0, 0.0),
 ) -> Result:
     """The lidar's heading and the body's shift from one drive. ``body`` is
-    the shift the robot model already had while driving."""
+    the shift the robot model already had while driving, ``head`` where the
+    head camera sits on the base."""
     fit = solve(track, pairs)
-    yaw, shift = split(fit, mount)
+    yaw, shift = split(fit, mount, head)
     # Every other 10 s of the drive, so each half has straights and turns.
     group = np.array([int(p.t0 // 10.0) % 2 for p in pairs])
     parts = []
     for g in (0, 1):
         some = [p for p, i in zip(pairs, group, strict=True) if i == g]
-        parts.append(split(solve(track, some), mount))
+        parts.append(split(solve(track, some), mount, head))
     (yaw_a, at_a), (yaw_b, at_b) = parts
     driven, turned = track.travel()
     return Result(
@@ -360,6 +375,12 @@ def problems(result: Result) -> list[str]:
             f"The lidar reads {abs(result.turned):.1f} degrees from its set heading. "
             "Set its place with `axol lidar.setup --mount`, then try again."
         )
+    if result.lean_deg > MAX_LEAN_DEG:
+        out.append(
+            f"The head camera leans {result.lean_deg:.1f} degrees against the lidar. "
+            "Check that both are fixed firmly, run the camera calibration, then try "
+            "again."
+        )
     if math.hypot(*result.body) > MAX_SHIFT_M:
         out.append(
             f"The upper body measures {math.hypot(*result.body) * 1000:.0f} mm from "
@@ -396,6 +417,7 @@ def save(
                 "halves_mm": round(result.halves_m * 1000, 2),
                 "driven_m": round(result.driven_m, 2),
                 "turned_deg": round(result.turned_deg, 1),
+                "lean_deg": round(result.lean_deg, 2),
                 "fit": asdict(result.fit),
             },
         },

@@ -1395,11 +1395,14 @@ class RobotSession:
 
     async def _gravity(self, done: asyncio.Event) -> None:
         """Gravity comp until ``done``: the arms float and move freely by
-        hand."""
+        hand. A gripper that holds the board keeps its grip."""
         dt = 1.0 / self.plan.float_hz
         due = time.perf_counter()
         while not done.is_set():
-            await self.robot.gravity_compensate(kd=self.plan.float_kd)
+            grip = tuple(0.0 if side == self.holding else None for side in _SIDES)
+            await self.robot.gravity_compensate(
+                kd=self.plan.float_kd, gripper_targets=grip
+            )
             due += dt
             await asyncio.sleep(max(0.0, due - time.perf_counter()))
 
@@ -2788,7 +2791,7 @@ async def run_robot_session(
         _start_mcap_recorder,
         _start_video_relay,
     )
-    from ..constants import camera_urdf_path
+    from ..constants import camera_urdf_path, is_parcel_gripper
     from ..kinematics.solver import KinematicsSolver
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
@@ -2834,6 +2837,13 @@ async def run_robot_session(
         say(
             "Starting over. The last run's recordings are deleted when this run "
             "saves its Recording A."
+        )
+    if plan.held and (
+        not cfg.axol.has_gripper or is_parcel_gripper(resolve_gripper(cfg.axol.gripper))
+    ):
+        raise RuntimeError(
+            "The gripper step needs the parallel gripper on both arms. Turn off "
+            "Gripper step, then run the calibration again."
         )
     collect.robot_config.apply_detected_stereo(stereo_serials())
     codec = collect.mcap_video_codec
@@ -2916,6 +2926,9 @@ async def run_robot_session(
     session_folder = work
 
     def on_saved(label: str) -> None:
+        if label == "A" and plan.held and not session.held_ok:
+            # Recording B is made the way A was: without the gripper step.
+            resume.update(session_folder, gripper=False)
         note_saved(root, session_folder, label)
 
     try:

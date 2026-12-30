@@ -58,7 +58,7 @@ from .checks import (
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
-from .held import HELD, agreement, held_views
+from .held import HELD, MIN_VIEWS, agreement, held_views
 from .recording import PLACED, Frame, Recording, read
 from .solve import CameraSpec, JointFit, Limits, View, solve
 from .stance import describe as describe_stance
@@ -597,6 +597,15 @@ def run(
         joint_axes_b=axes_b,
         nominal_axes={n: tree.joints[n].axis for n in axes_a},
     )
+    if held_a:
+        # Without it B is fitted another way, and the two can't be compared.
+        outcome.add(
+            "gripper step",
+            "all",
+            "in A and B" if held_b else "too few views in Recording B",
+            f"at least {MIN_VIEWS} views in each gripper, in A and B",
+            bool(held_b),
+        )
     progress("Checking the factory intrinsics on Recording B")
     lens_b = lens_errors(rec_b, board)
     intrinsics_checks, validation = intrinsics_validation(

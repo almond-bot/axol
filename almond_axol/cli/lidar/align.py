@@ -366,7 +366,8 @@ def motions(
     turned = np.abs(np.arctan2(moved[:, 1, 0], moved[:, 0, 0]))
     wanted = [w for w, m in zip(wanted, far + turned > 0.05, strict=True) if m]
     if len(wanted) > MAX_PAIRS:
-        wanted = [wanted[i] for i in np.linspace(0, len(wanted) - 1, MAX_PAIRS, int)]
+        some = np.linspace(0, len(wanted) - 1, MAX_PAIRS).astype(int)
+        wanted = [wanted[i] for i in some]
     back = np.linalg.inv(head)
     seen = pool.map(lambda w: al.camera_motion(frames[w[0]], frames[w[1]]), wanted)
     return [
@@ -411,6 +412,8 @@ def run(
     capture: Callable[..., Any] = _capture,
     serial: Callable[[], str | None] | None = None,
 ) -> None:
+    from websockets.exceptions import WebSocketException
+
     from ...kinematics.calibrated import robot_serial
 
     if args.reset:
@@ -428,6 +431,11 @@ def run(
         )
     op = _status(args.host, args.port, "/api/op/status")
     session = op.get("session") or {}
+    if not op:
+        raise SystemExit(
+            f"Can't reach the robot's server on {args.host}:{args.port}. Check that "
+            "it is running, or give its port with --port."
+        )
     if not op.get("running") or session.get("command") != "teleop":
         raise SystemExit("Teleop isn't running. Start it, then try again.")
     if (session.get("args") or {}).get("sim"):
@@ -438,7 +446,13 @@ def run(
     shift = _status(args.host, args.port, "/api/calibration/status").get(
         "body_on_jelly_m"
     )
-    before = (float(shift[0]), float(shift[1])) if shift else (0.0, 0.0)
+    if shift is None:
+        # The result adds to it: guessing zero would undo the last calibration.
+        raise SystemExit(
+            "The robot didn't say which calibration Teleop uses. Stop Teleop and "
+            "start it again, then try again."
+        )
+    before = (float(shift[0]), float(shift[1]))
     drive = Drive()
     try:
         with ThreadPoolExecutor(4) as pool:
@@ -449,9 +463,17 @@ def run(
             head = head_on_base(track, frames)
             pairs = motions([f for f, _pose in frames], head, pool, track)
         config = LidarConfig.load()
-        result = al.measure(track, pairs, drive.mount or config.mount, before)
+        result = al.measure(
+            track, pairs, drive.mount or config.mount, before, head[:3, 3]
+        )
     except al.AlignmentError as exc:
         raise SystemExit(f"Nothing was saved. {exc}") from None
+    except KeyboardInterrupt:
+        raise SystemExit("Stopped. Nothing was saved.") from None
+    except (OSError, WebSocketException) as exc:
+        raise SystemExit(
+            f"Nothing was saved. Lost the connection to the robot ({exc}). Start again."
+        ) from None
     for line in report(result, before):
         print(line)
     wrong = al.problems(result)
@@ -467,7 +489,10 @@ def run(
         measured_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
     config.save()
-    print("Saved. Stop Teleop and start it again to use it.")
+    print(
+        "Saved. Stop Teleop and start it again to use it. A map you haven't saved "
+        "starts over then."
+    )
     if abs(result.turned) > 0.3:
         print(
             "Maps saved before this were made with the lidar's old heading. Make "
