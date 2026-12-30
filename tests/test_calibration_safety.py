@@ -209,6 +209,43 @@ class FloatTest(unittest.TestCase):
         self.assertGreater(robot.gravity, 0)
         self.assertEqual(robot.sent, [])
 
+    def test_guided_arms_float_then_hold_where_they_are_left(self) -> None:
+        # The right arm's readings are 2 Nm off; a hand adds 5 to the left.
+        push = np.zeros(7)
+        robot = _Robot(residual=lambda n: (push, np.full(7, 2.0)))
+        session, _said = _session(robot)
+
+        async def go() -> None:
+            done = asyncio.Event()
+            guided = robot_mod._HandGuided(robot, session.arms, session.plan)
+            run = asyncio.create_task(guided.run(done))
+            await asyncio.sleep(0.1)
+            self.assertGreater(robot.gravity, 3)
+            self.assertEqual(robot.sent, [])
+            guided.hold = True
+            robot.left.positions[0] += 0.3  # where the operator left it
+            await asyncio.sleep(0.1)
+            floated = robot.gravity
+            self.assertEqual(guided.load("right"), 0.0)
+            push[3] = 5.0
+            robot.left.positions[0] += 0.01  # pushed: the target stays
+            await asyncio.sleep(0.5)
+            self.assertGreater(guided.load("left"), 4.0)
+            self.assertEqual(robot.gravity, floated)
+            self.assertEqual(robot.resets, 1)
+            for left, _right in robot.sent:
+                np.testing.assert_allclose(left, robot.sent[0][0])
+            self.assertAlmostEqual(
+                float(robot.sent[0][0][0]), READY["left"][0] + 0.3, places=5
+            )
+            guided.hold = False
+            await asyncio.sleep(0.1)
+            self.assertGreater(robot.gravity, floated)
+            done.set()
+            await run
+
+        asyncio.run(go())
+
     def test_a_stop_while_floating_floats_a_while_longer_then_ends(self) -> None:
         robot = _Robot()
         session, said = _session(robot)
@@ -853,6 +890,7 @@ class BoardPlacementTest(unittest.TestCase):
         session.table_z = None
         session.first_place = None
         session.places = []
+        session.height_kept = True  # the height isn't offered (see HeightTest)
         session.wrist_seen = {}
         phases: list = []
         asyncio.run(session._table_phase(1, count, phases, last=False))

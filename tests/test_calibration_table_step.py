@@ -5,9 +5,11 @@ counted as they come so a recording never ends short of the checks."""
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -266,6 +268,8 @@ def _table_session(
     session.table_z = None
     session.first_place = None
     session.places = []
+    session.height_kept = True
+    session.saved = set()
     session.wrist = {"left": Wrist("left"), "right": Wrist("right")}
     session.wrist_cov = {s: Coverage(1920, 1200) for s in ("left", "right")}
     session.wrist_seen = {"left": [], "right": []}
@@ -315,16 +319,12 @@ class TableStepTest(unittest.TestCase):
         self.assertIn("Move the board at least 5 cm", asked[2])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class _HandCamera:
     """A wrist camera the operator moves by hand: each view in ``views`` is
     seen for ``frames`` reads in a row (the arm left still), then the next.
     ``None`` in ``views``: the board isn't seen."""
 
-    def __init__(self, views: list[np.ndarray | None], frames: int = 3) -> None:
+    def __init__(self, views: list[np.ndarray | None], frames: int = 5) -> None:
         self.script = [v for v in views for _ in range(frames)]
 
     def view(self):
@@ -334,6 +334,35 @@ class _HandCamera:
         n = int(round(pose[0, 3] * 10))
         pixels = np.array([[100.0 + 450 * (n % 4), 100.0 + 300 * (n // 4 % 4)]] * 4)
         return pixels, pose
+
+
+class _HandRobot:
+    """Counts float cycles; ``push`` is what the left arm's motors read above
+    the gravity model while they hold it."""
+
+    def __init__(self) -> None:
+        self.floated = 0
+        self.holds: list[tuple[int, int | None]] = []  # held (from, to), ns
+        self.push = 0.0
+
+    @property
+    def held(self) -> bool:
+        return bool(self.holds) and self.holds[-1][1] is None
+
+    async def gravity_compensate(self, kd: float) -> None:
+        self.floated += 1
+        if self.held:
+            self.holds[-1] = (self.holds[-1][0], time.time_ns())
+
+    async def hold_here(self) -> None:
+        self.holds.append((time.time_ns(), None))
+
+    async def hold_still(self) -> None:
+        assert self.held
+
+    def torque_residuals(self):
+        # The readings are 2 Nm off the model whatever the arm does.
+        return np.full(7, 2.0 + (self.push if self.held else 0.0)), None
 
 
 def _hand_session(left_views, *, seen_left: int = 2):
@@ -346,49 +375,60 @@ def _hand_session(left_views, *, seen_left: int = 2):
     session.wrist_lens = {"left": SimpleNamespace(width=1920, height=1200)}
     guides: list = []
     lifted: list[str] = []
-    floated: list[bool] = []
-
-    async def gravity(done):
-        floated.append(True)
-        await done.wait()
+    robot = _HandRobot()
 
     async def float_arms(text, button, then_hold=True):
         lifted.append(text)
 
-    session._gravity = gravity
+    session.robot = robot
+    session.arms.hold_here = robot.hold_here
+    session.arms.hold_still = robot.hold_still
     session.float_arms = float_arms
     session._show_guide = guides.append
     session._clear = lambda side, q: True
     session._raise = lambda side, q: q
-    return session, asked, said, guides, lifted, floated
+    return session, asked, said, guides, lifted, robot
 
 
 class GuideByHandTest(unittest.TestCase):
     def setUp(self) -> None:
-        # A view counts after a short hold here, not 0.8 s.
-        self._hold = robot_mod._HAND_HOLD_S
-        robot_mod._HAND_HOLD_S = 0.05
-
-    def tearDown(self) -> None:
-        robot_mod._HAND_HOLD_S = self._hold
+        # A view counts within a few camera reads here, not in seconds.
+        for name, value in (
+            ("_HAND_HOLD_S", 0.05),
+            ("_HAND_SETTLE_S", 0.15),
+            ("_HAND_VIEW_S", 0.05),
+            ("_HAND_LOAD_TAU_S", 0.01),
+        ):
+            patcher = mock.patch.object(robot_mod, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_a_short_camera_is_guided_until_it_has_what_the_recording_wants(
         self,
     ) -> None:
         # Holding view 2 again adds nothing; views 3 to 5 are new.
         views = [_view(i) for i in (2, 2, 3, 4, 5, 6, 7)]
-        session, asked, said, guides, lifted, floated = _hand_session(views)
+        session, asked, said, guides, lifted, robot = _hand_session(views)
         phases: list = []
         asyncio.run(session._guide_short(2, phases))
         self.assertEqual(len(asked), 1)
         self.assertIn("The left arm can't reach enough views", asked[0])
-        self.assertEqual(floated, [True])
+        self.assertGreater(robot.floated, 0)
         self.assertEqual(len(distinct(session.wrist_seen["left"])), 6)
         self.assertIn("  left wrist camera: has the views it needs", said)
-        # The views go into the recording as the last placement, left arm.
+        # Each new view goes into the recording as its own phase, and only
+        # while the motors held the arm.
         self.assertEqual(
-            [(p.kind, p.placement, p.arm) for p in phases], [("table", 2, "left")]
+            [(p.kind, p.placement, p.arm) for p in phases], [("table", 2, "left")] * 4
         )
+        for p in phases:
+            self.assertAlmostEqual((p.end_ns - p.start_ns) / 1e9, 0.05, places=3)
+            self.assertTrue(
+                any(
+                    a <= p.start_ns and (b or p.end_ns) >= p.end_ns
+                    for a, b in robot.holds
+                )
+            )
         self.assertEqual(len(lifted), 1)
         self.assertIn("Lift the left arm", lifted[0])
         shown = [g for g in guides if g]
@@ -402,18 +442,182 @@ class GuideByHandTest(unittest.TestCase):
     def test_it_waits_for_the_views_however_long_it_takes(self) -> None:
         # The camera loses the board for a while, then finds new views.
         views = [None] * 10 + [_view(i) for i in (2, 3, 4, 5)]
-        session, _asked, said, guides, lifted, _floated = _hand_session(views)
+        session, _asked, said, guides, lifted, _robot = _hand_session(views)
         asyncio.run(session._guide_short(1, []))
         self.assertIn("  left wrist camera: has the views it needs", said)
         self.assertEqual(len(lifted), 1)
 
     def test_a_camera_over_the_limits_is_not_guided(self) -> None:
-        session, asked, _said, _guides, lifted, _floated = _hand_session(
-            [], seen_left=4
-        )
+        session, asked, _said, _guides, lifted, _robot = _hand_session([], seen_left=4)
         asyncio.run(session._guide_short(1, []))
         self.assertEqual(asked, [])
         self.assertEqual(lifted, [])
+
+    def _until(self, session, robot, phases, stop) -> None:
+        """Guide the left arm until ``stop()``, then press Stop."""
+
+        async def countdown() -> None:
+            self.assertFalse(session_guided[0].hold)
+
+        session_guided: list = []
+        make = robot_mod._HandGuided
+
+        def guided(*args):
+            session_guided.append(make(*args))
+            return session_guided[0]
+
+        session._countdown = countdown
+
+        async def go() -> None:
+            run = asyncio.create_task(session._guide_by_hand("left", 1, phases))
+            for _ in range(300):
+                await asyncio.sleep(0.01)
+                if stop() or run.done():
+                    break
+            else:
+                self.fail("it never got there")
+            run.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await run
+
+        with mock.patch.object(robot_mod, "_HandGuided", guided):
+            asyncio.run(go())
+
+    def test_a_view_waits_for_the_hand_to_let_go(self) -> None:
+        session, _asked, _said, _guides, _lifted, robot = _hand_session(
+            [_view(2)] * 100
+        )
+        robot.push = 6.0
+        phases: list = []
+        self._until(
+            session,
+            robot,
+            phases,
+            lambda: robot.held and time.time_ns() - robot.holds[-1][0] > 5e8,
+        )
+        self.assertEqual(phases, [])
+        # Let go: the same view counts. The readings' own error isn't a hand.
+        robot.push = 0.0
+        self._until(session, robot, phases, lambda: bool(phases))
+        self.assertEqual(len(phases), 1)
+
+    def test_an_arm_still_pushed_floats_again(self) -> None:
+        session, _asked, _said, _guides, _lifted, robot = _hand_session(
+            [_view(2)] * 100
+        )
+        robot.push = 6.0
+        phases: list = []
+        with mock.patch.object(robot_mod, "_HAND_GIVE_UP_S", 0.3):
+            self._until(session, robot, phases, lambda: len(robot.holds) >= 2)
+        self.assertIsNotNone(robot.holds[0][1])
+        self.assertEqual(phases, [])
+
+    def test_a_camera_that_still_sways_does_not_count(self) -> None:
+        # 3 mm between reads: still enough to hold, not to take a view.
+        a, b = _view(2), _view(2)
+        b[2, 3] += 0.003
+        session, _asked, _said, _guides, _lifted, robot = _hand_session([])
+        session.wrist["left"] = _HandCamera([a, b] * 100, frames=1)
+        phases: list = []
+        self._until(
+            session,
+            robot,
+            phases,
+            lambda: robot.held and time.time_ns() - robot.holds[-1][0] > 6e8,
+        )
+        self.assertEqual(phases, [])
+
+    def test_the_reader_takes_one_view_from_each(self) -> None:
+        from almond_axol.camera_calibration.recording import _still_windows
+
+        mock.patch.stopall()
+        times = (np.arange(0, robot_mod._HAND_VIEW_S, 1 / 240) * 1e9).astype(np.int64)
+        still = np.zeros((len(times), 7))
+        self.assertEqual(len(_still_windows(times, still)), 1)
+        # A twitch anywhere in it never makes it two.
+        for i in range(2, len(times) - 2):
+            twitch = still.copy()
+            twitch[i:] = 0.01
+            self.assertLessEqual(len(_still_windows(times, twitch)), 1)
+
+
+class HeightTest(unittest.TestCase):
+    """An arm that reaches too few views wherever the board lies: the
+    operator is offered a change of height before guiding it by hand."""
+
+    def _run(self, reach, *, kept=False, saved=(), table_z=None, web=False):
+        session, asked, said, planned = _table_session(reach)
+        session.wrist_want = robot_mod.ViewTargets(0, 0, 0)
+        session.height_kept = kept
+        session.saved = set(saved)
+        session.resume_within_h = 24.0
+        session.web_prompts = False
+        offered: list[tuple[str, str]] = []
+        raised: list[str] = []
+
+        async def lift_clear(text, button="Continue"):
+            offered.append((text, button))
+
+        async def go_raised(side, hold=None):
+            raised.append(side)
+
+        session._lift_clear = lift_clear
+        session._go_raised = go_raised
+        session.table_z = table_z
+        # The stand-in boards lie where the table is.
+        locate = session._locate
+
+        async def on_table():
+            board = await locate()
+            if table_z is not None:
+                board[2, 3] = table_z
+            return board
+
+        session._locate = on_table
+        asyncio.run(session._table_phase(1, 8, [], last=False))
+        return session, asked, offered, raised, said
+
+    def test_it_is_offered_after_the_board_was_moved(self) -> None:
+        # The right arm reaches 3, 2 and 0 of 8; at the same height, 1.
+        session, asked, offered, raised, said = self._run(
+            {"left": [], "right": [3, 2, 0, 1]}
+        )
+        self.assertEqual(len(asked), 3)
+        self.assertEqual(len(offered), 1)
+        text, button = offered[0]
+        self.assertEqual(button, "Go on")
+        self.assertIn("The right arm still reaches only 0 of the 8 views", text)
+        self.assertIn("press Ctrl+C", text)
+        self.assertNotIn("Recording A is saved", text)
+        # Both arms go back to their raised poses before the tours.
+        self.assertEqual(raised[:2], ["left", "right"])
+        # The tours are planned again: the arms floated meanwhile.
+        self.assertTrue(any("The right arm reaches only 1 of 8" in m for m in said))
+        self.assertTrue(session.height_kept)
+
+    def test_it_is_offered_once_per_recording(self) -> None:
+        _s, _asked, offered, _raised, _said = self._run(
+            {"left": [], "right": [3, 2, 0]}, kept=True
+        )
+        self.assertEqual(offered, [])
+
+    def test_arms_that_reach_are_not_asked(self) -> None:
+        _s, _asked, offered, _raised, _said = self._run({"left": [], "right": [3]})
+        self.assertEqual(offered, [])
+
+    def test_it_says_which_way_and_how_to_continue(self) -> None:
+        reach = {"right": 2}
+        text = robot_mod._height_text(reach, 16, 0.55, True, "")
+        self.assertIn("too high for the arms", text)
+        self.assertIn("raise Axol with the lift or the Ox Cart", text)
+        self.assertIn("press Stop", text)
+        text = robot_mod._height_text(reach, 16, 0.05, True, "")
+        self.assertIn("too low for the arms", text)
+        self.assertIn("lower Axol with the lift or the Ox Cart", text)
+        _s, _asked, offered, _raised, _said = self._run(
+            {"left": [], "right": [3, 2, 0]}, saved=("A",)
+        )
+        self.assertIn("Recording A is saved", offered[0][0])
 
 
 class WristGuideTest(unittest.TestCase):
@@ -443,3 +647,7 @@ class WristGuideTest(unittest.TestCase):
         self.assertEqual(len(guide["targets"]), 2)
         self.assertTrue(guide["tilt"]["new"])
         self.assertEqual(guide["hold"], {"state": "holding", "progress": 0.5})
+
+
+if __name__ == "__main__":
+    unittest.main()
