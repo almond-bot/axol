@@ -91,7 +91,11 @@ from ..lerobot.camera.configuration_zed import (
     ZedCameraConfig,
     resolution_for_dims,
 )
-from ..lerobot.robot.config_axol import AxolRobotConfig, require_matching_ik_backend
+from ..lerobot.robot.config_axol import (
+    AxolRobotConfig,
+    require_bundled_ik_model,
+    require_matching_ik_backend,
+)
 from ..lerobot.rollout import arms_reporting
 from ..lerobot.teleop.config_vr import AxolVRTeleopConfig
 from ..mantis.quality import EpisodeTrackingQuality, quality_ready
@@ -885,7 +889,7 @@ def _start_mcap_recorder(
     from ..recording.mcap.topics import parse_frame_names, parse_topic_names
     from ..robot.identity import hub_serial
     from ..robot.jelly import WHEEL_SIGNS, drive_settings
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..zed.calibration import SETTINGS_DIR
 
     axol = getattr(robot, "axol", None)
@@ -932,7 +936,15 @@ def _start_mcap_recorder(
         raw_meta={src: m for src, m in relay.raw_meta.items() if src in expected},
         config={
             "dataset_root": str(dataset_root),
-            "urdf_path": str(camera_urdf_path(model, gripper=gripper)),
+            "motorized_head": getattr(teleop, "head", None) is not None,
+            "urdf_path": str(
+                camera_urdf_path(
+                    model,
+                    gripper=gripper,
+                    jelly=resolve_jelly_design(),
+                    wrist_camera=axol_cfg.wrist_camera,
+                )
+            ),
             "calibration_dir": str(SETTINGS_DIR),
             "has_gripper": bool(axol_cfg.has_gripper),
             "jelly_wheels": bool(jelly is not None and jelly.has_wheels),
@@ -1055,6 +1067,10 @@ class CollectDataConfig:
     # ``observation.jelly`` column (see almond_axol.recording.jelly_state).
     # Needs Axol on Jelly with its wheels and lift on. Ignored with Mantis.
     record_jelly: bool = False
+    # Record the motorized head's angles when one is attached, as the
+    # ``observation.head`` and ``observation.head_target`` columns (see
+    # almond_axol.recording.head_state). MCAP episodes always have them.
+    record_head: bool = True
     rerun_ip: str | None = None
     rerun_port: int = 9876
     log_level: LogLevel = "INFO"
@@ -2137,6 +2153,8 @@ def _run_session(
         require_matching_ik_backend(
             cfg.robot_config, cfg.teleop_config.kinematics_config.backend
         )
+        # And the same arm model: the robot's side uses the bundled one.
+        require_bundled_ik_model(cfg.teleop_config.kinematics_config)
 
     # The teleop's action keys must match the robot's: propagate the SKU's
     # gripper capability so the gripperless SKU records no gripper channels.
@@ -2222,6 +2240,18 @@ def _run_session(
             f"Incomplete dataset found at {dataset_root} (missing tasks.parquet or episodes/). "
             "Move or delete that exact dataset directory, then rerun to start fresh."
         )
+    # The head's columns follow the hardware: recorded when a head is attached.
+    # MCAP writes them from the tick ring instead.
+    head_state: Any = None
+    head_extra_features: dict[str, dict[str, Any]] = {}
+    if not mcap_mode and not mantis_mode:
+        from ..recording.head_state import session_head_features
+
+        head_extra_features = session_head_features(
+            bool(getattr(cfg, "record_head", True)),
+            teleop.head,
+            dataset_root if is_complete else None,
+        )
     # A resumed dataset's image resolution is fixed by its existing metadata, so
     # the relay must record at it regardless of the configured dataset_resolution
     # — otherwise the downscaled frames mismatch the stored feature shape and
@@ -2265,7 +2295,7 @@ def _run_session(
         resume_extras = (
             {"observation.pose_lag": RESUME_FILLABLE_FEATURES["observation.pose_lag"]}
             if mantis_mode
-            else dict(jelly_extra_features) or None
+            else {**jelly_extra_features, **head_extra_features} or None
         )
         expected_resume_features = dataset_features_for_robot(
             robot,
@@ -2314,7 +2344,9 @@ def _run_session(
     progress.plan(
         ["cameras", "arms"]
         + (["grippers"] if mantis_mode else [])
-        + ["headset", "ik", "dataset"]
+        + ["headset"]
+        + (["head"] if teleop.head is not None else [])
+        + ["ik", "dataset"]
     )
     progress.step("cameras")
     mcap_codec = getattr(cfg, "mcap_video_codec", "h264")
@@ -2516,7 +2548,7 @@ def _run_session(
         extra_features = (
             {"observation.pose_lag": RESUME_FILLABLE_FEATURES["observation.pose_lag"]}
             if mantis_mode
-            else dict(jelly_extra_features) or None
+            else {**jelly_extra_features, **head_extra_features} or None
         )
         features = dataset_features_for_robot(robot, extra_features=extra_features)
         obs_keys = list(robot.get_joint_observation().keys())
@@ -2524,6 +2556,10 @@ def _run_session(
             from ..recording.jelly_state import JELLY_KEYS
 
             obs_keys += list(JELLY_KEYS)
+        if head_extra_features:
+            from ..recording.head_state import HEAD_KEYS
+
+            obs_keys += list(HEAD_KEYS)
         action_keys = list(robot.action_features.keys())
         if is_complete:
             # External relay readers expose the actual downscaled dataset
@@ -2564,6 +2600,16 @@ def _run_session(
                 raise RuntimeError("Record Jelly is on, but Jelly did not start.")
             jelly_state = JellyStateReader(teleop.jelly)
             jelly_state.wait_ready()
+        if head_extra_features:
+            from ..recording.head_state import HeadStateReader
+
+            if teleop.head is None:
+                raise RuntimeError(
+                    "The head did not start, so its angles can't be recorded. Fix "
+                    "the head and start again, or turn off Record head."
+                )
+            head_state = HeadStateReader(teleop.head)
+            head_state.wait_ready()
         try:
             activity.start()
         except OSError as exc:
@@ -3204,19 +3250,21 @@ def _run_session(
                         arm_mode="gravity_compensation" if limp else "impedance",
                         # The core reports when it applies these (see rt.link).
                         target_seqs=getattr(axol, "last_target_seqs", None),
+                        head=teleop.head,
                     ),
                     {},
                     ts,
                 )
             else:
-                recorder.publish(_with_jelly(joint_obs), dataset_act, ts)
+                recorder.publish(_with_extras(joint_obs), dataset_act, ts)
 
-        def _with_jelly(observation: dict[str, Any]) -> dict[str, Any]:
-            # Record Jelly: the lift and wheel readings ride along with the
-            # arm state into the observation.jelly column.
-            if jelly_state is None:
-                return observation
-            return {**observation, **jelly_state.read()}
+        def _with_extras(observation: dict[str, Any]) -> dict[str, Any]:
+            # Jelly's and the head's readings ride along with the arm state
+            # into their own observation.* columns.
+            for reader in (jelly_state, head_state):
+                if reader is not None:
+                    observation = {**observation, **reader.read()}
+            return observation
 
         def _publish_mantis_boundary(gripper_obs: dict[str, Any]) -> None:
             # Closing capture may still consume final camera exposures. Their
@@ -3385,6 +3433,14 @@ def _run_session(
             if _stopped():
                 if mantis_mode:
                     await robot.disable_grippers_async()
+                return False
+            if head_state is not None and head_state.fault is not None:
+                # A stopped head has no fresh angles to record.
+                _logger.error(
+                    "Cannot start recording: the head stopped (%s). Stop, fix the "
+                    "head and start again, or turn off Record head.",
+                    head_state.fault,
+                )
                 return False
             if quality_monitor.required:
                 # Recheck after gripper preparation, then include the whole

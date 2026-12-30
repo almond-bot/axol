@@ -19,17 +19,23 @@ per-joint offset so the public API stays in joint frame (``0`` = rest).
 MyActuator motors that need Change Motor Direction get it turned on before
 they are zeroed, because turning it on moves the zero.
 
+``--head`` zeroes the motorized head instead: pan at its left end stop and
+tilt at its lower one. Use ``--guided`` the first time, because it also finds
+out which way each motor turns.
+
 Examples:
     axol motor.set-zero-pos --l --id 0x01
     axol motor.set-zero-pos --r --id 0x06
     axol motor.set-zero-pos --l --guided
     axol motor.set-zero-pos --l --guided --joints wrist_2,wrist_3
+    axol motor.set-zero-pos --head --guided
 """
 
 import argparse
 import asyncio
 import math
 import sys
+from typing import Any
 
 from ...constants import ARM_JOINTS, CAN_LEFT, CAN_RIGHT, Joint
 from ...motor.bus import CanBus
@@ -76,7 +82,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
     p.add_argument(
         "--guided",
         action="store_true",
-        help="Walk the arm joints, zeroing each at an end stop "
+        help="Walk the joints, zeroing each at an end stop "
         "(wrist_2/wrist_3 accept either side).",
     )
     p.add_argument(
@@ -84,7 +90,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         default=None,
         help="Comma-separated subset of arm joints to walk in --guided mode "
         "(e.g. wrist_2,wrist_3). Default: all seven. One of: "
-        f"{', '.join(j.value for j in ARM_JOINTS)}.",
+        f"{', '.join(j.value for j in ARM_JOINTS)}. With --head: pan, tilt.",
+    )
+    p.add_argument(
+        "--head",
+        action="store_true",
+        help="Zero the motorized head instead of an arm.",
     )
     p.add_argument(
         "--web-prompts",
@@ -106,6 +117,16 @@ def run(args: argparse.Namespace) -> None:
 
 
 async def _run(args: argparse.Namespace) -> None:
+    if getattr(args, "head", False):
+        from . import head_zero
+
+        if args.guided:
+            await head_zero.run_guided(args)
+        elif args.id is None:
+            raise SystemExit("error: --id is required (or use --guided).")
+        else:
+            await head_zero.run_single(args)
+        return
     if args.guided:
         if args.id is not None:
             print("note: --id is ignored in --guided mode.")
@@ -483,13 +504,14 @@ async def _run_guided(args: argparse.Namespace) -> None:
             )
 
 
-async def _apply_damiao_zeros(motors: list[Motor], web_prompts: bool) -> None:
+async def _apply_damiao_zeros(motors: list[Any], web_prompts: bool) -> bool:
     """Power-cycle Axol through Jelly's safety board so new Damiao zeros apply.
 
     A Damiao only takes a new zero after a reset. With a safety board on the
     lift bus this cuts power for a few seconds and restores it, once the
     operator has the arms supported. Without one (or if the operator
-    declines), it falls back to asking for a manual power cycle.
+    declines), it falls back to asking for a manual power cycle. Returns
+    whether it cycled the power.
     """
     names = ", ".join(m.joint.name for m in motors)
     manual = f"\n⚠  Damiao motors zeroed ({names}) — power-cycle required."
@@ -498,7 +520,7 @@ async def _apply_damiao_zeros(motors: list[Motor], web_prompts: bool) -> None:
 
     if not iface_up(channel):
         print(manual)
-        return
+        return False
     board = SafetyBoard(channel)
     try:
         await board.start(bring_up=False)
@@ -507,7 +529,7 @@ async def _apply_damiao_zeros(motors: list[Motor], web_prompts: bool) -> None:
         # No safety board on this robot.
         await board.close()
         print(manual)
-        return
+        return False
     try:
         if not _prompt(
             f"Zeroing is done. To apply the new zeros on {names}, Axol's power "
@@ -517,14 +539,14 @@ async def _apply_damiao_zeros(motors: list[Motor], web_prompts: bool) -> None:
             button="Power-cycle Axol",
         ):
             print(manual)
-            return
+            return False
         print("\n  power-cycling Axol through the safety board...", flush=True)
         try:
             await board.power_cycle()
         except SafetyError as exc:
             print(f"\n⚠  power cycle failed: {exc}")
             print(manual)
-            return
+            return False
     finally:
         await board.close()
     print("  ✓ power is back on.")
@@ -534,3 +556,4 @@ async def _apply_damiao_zeros(motors: list[Motor], web_prompts: bool) -> None:
         except Exception as exc:  # noqa: BLE001 - reported, zero already saved
             print(f"  {motor.joint.name:<12} not answering yet ({exc})")
     print("  Damiao zeros applied.")
+    return True

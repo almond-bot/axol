@@ -9,7 +9,11 @@ import MountAxol from "/snippets/hardware/mount-axol.mdx";
   <img src="/assets/axol_mount_jelly.png" alt="Almond Axol on the Jelly Mobile base" width="400" style={{ margin: "0 auto" }} />
 </Frame>
 
-Jelly Mobile is a **powered mobile base** for Axol. It has omni-wheels that drive in any direction, a 672 mm telescoping lift and a 2.4 kWh battery. Once Axol is on Jelly, you drive the base and the lift with the headset thumbsticks during teleoperation (see [Jelly in the VR interface guide](/guides/vr-interface#jelly)).
+Jelly Mobile is a **powered mobile base** for Axol. It has omni-wheels that drive in any direction, a 672 mm telescoping lift and a 2.4 kWh battery. Once Axol is on Jelly, you drive the base and the lift during Teleop:
+
+- With the headset thumbsticks. See [Jelly in the VR interface guide](/guides/vr-interface#jelly).
+- From the **Drive** and **Lift** tabs of Teleop in the [control panel](/guides/control-panel#teleop), with the keyboard or a game controller.
+- On Axol on Jelly v2, also from the [agent page](/guides/agent-page#drive-axol).
 
 For specs, see the [Jelly Mobile product page](https://almond.bot/jelly-mobile). For base and lift dimensions, see the [outline drawing](https://downloads.almond.bot/resources/jelly_outline.pdf) (PDF).
 
@@ -38,7 +42,7 @@ The power panel is on the back of Jelly. It has four parts:
 - **Anderson connector**: the charge port. See [Charging Jelly](#charging-jelly).
 
 <Warning>
-  The E-Stop cuts power to Axol at once, and the arms drop. It does not cut power to the Jetson.
+  The E-Stop cuts power to Axol right away, and the arms drop. It does not cut power to the Jetson.
 </Warning>
 
 <Note>
@@ -47,7 +51,7 @@ The power panel is on the back of Jelly. It has four parts:
 
 ### Software E-Stop
 
-Some Jelly builds include a safety board. On those, you can also cut power from the control panel, the command line or Python. A software stop works like the E-Stop: Axol loses power at once, and the arms drop.
+Some Jelly builds include a safety board. On those, you can also cut power from the control panel, the command line or Python. A software stop works like the E-Stop: Axol loses power right away, and the arms drop.
 
 | To | Control panel | Command line |
 |---|---|---|
@@ -58,6 +62,7 @@ Some Jelly builds include a safety board. On those, you can also cut power from 
 | Update the safety board's firmware | **Diagnostics → Helpers → Update safety board firmware** | [`axol safety.update`](/cli/safety-update) |
 
 - Power stays off after a stop until someone switches it back on.
+- On the [agent page](/guides/agent-page#cut-power), **Cut power** and **Restore power** are on the toolbar.
 - The Jetson stays on through any stop, so the control panel keeps working.
 - The green on-switch always switches power back on, even after a software stop.
 - Nothing switches power on while the E-Stop is pressed. Release it first.
@@ -96,7 +101,7 @@ Some Jelly builds include a safety board. On those, you can also cut power from 
     Plug the **XT90** power lead and the **USB-C** control cable into the back of Axol. Then fit the cameras with the [Axol Cameras](/hardware-setup/cameras) guide. You connected the camera cables to the computer when you mounted it.
   </Step>
   <Step title="Drive">
-    During teleoperation, drive the base and the lift with the headset thumbsticks. See [Jelly in the VR interface guide](/guides/vr-interface#jelly).
+    Start **Teleop** in the [control panel](/guides/control-panel#teleop). Drive the base and the lift with the headset thumbsticks, or from the **Drive** and **Lift** tabs. See [Jelly in the VR interface guide](/guides/vr-interface#jelly).
   </Step>
 </Steps>
 
@@ -158,7 +163,7 @@ Axol pairs its packs by itself. A few minutes after it starts on Jelly with no p
 
 <Steps>
   <Step title="Get ready">
-    Switch Jelly on, stop anything running on the robot, and unplug the charger. Close the LiTime app on your phone, because a pack accepts one connection at a time.
+    Switch Jelly on, stop anything running on the robot, and unplug the charger. This includes a Teleop that runs with the arm motors off. Close the LiTime app on your phone, because a pack accepts one connection at a time.
   </Step>
   <Step title="Find the packs">
     On the **Jelly** card, press **Find packs** in the **Packs** row, then **Find packs** again. The test takes about a minute.

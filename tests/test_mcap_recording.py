@@ -59,6 +59,7 @@ from almond_axol.recording.mcap.zed_conf import (
     parse_conf_text,
     stereo_transform,
 )
+from almond_axol.robot.head import HeadCommand, HeadSample
 from almond_axol.robot.jelly import WHEEL_SIGNS, JellyConfig, drive_settings, mix
 from almond_axol.video.shm_frames import (
     SnapshotReader,
@@ -1157,6 +1158,17 @@ class SessionTest(unittest.TestCase):
                     issue_t=t + 0.0005,
                     arm_mode="impedance",
                     target_seqs=(2 * i + 1, 2 * i + 2),
+                    # The head reads at 60 Hz here, so each reading and
+                    # setpoint is seen by two ticks.
+                    head=SimpleNamespace(
+                        running=True,
+                        sample=HeadSample(
+                            pan=0.01 * (i // 2), tilt=-0.1, at=start + (i // 2) / 60
+                        ),
+                        latest_command=HeadCommand(
+                            i // 2 + 1, start + (i // 2) / 60, 0.2, -0.1
+                        ),
+                    ),
                 ),
                 {},
                 t,
@@ -1312,6 +1324,14 @@ class SessionTest(unittest.TestCase):
         # One message per headset frame, not per tick.
         self.assertEqual(len(by_topic["/teleop/left/pose"]), 30)
         self.assertEqual(len(by_topic["/teleop/joy"]), 30)
+
+        head = by_topic["/head/joint_states"]
+        self.assertEqual(len(head), 30)  # one per distinct reading
+        self.assertEqual(head[0].ros_msg.name, ["head_pan_0", "head_tilt_0"])
+        self.assertAlmostEqual(head[-1].ros_msg.position[0], 0.29)
+        targets = by_topic["/head/joint_command"]
+        self.assertEqual(len(targets), 30)
+        self.assertEqual(list(targets[0].ros_msg.position), [0.2, -0.1])
 
         wheels = by_topic["/base/wheel_states"]
         self.assertEqual(len(wheels), 20)  # one per distinct wheel sample

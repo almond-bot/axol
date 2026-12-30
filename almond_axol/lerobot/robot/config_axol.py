@@ -191,3 +191,22 @@ def require_matching_ik_backend(
             f"kinematics_config.backend={kinematics_backend!r}. Set both to the "
             "same value (the control panel's IK solver setting does this)."
         )
+
+
+def require_bundled_ik_model(kinematics_config: object) -> None:
+    """Refuse a collection session whose teleop solves with a calibrated model.
+
+    The robot's Cartesian controller solves with the bundled model. A teleop
+    that solves with the robot's calibrated one
+    (``kinematics_config.model_urdf``, see
+    :mod:`almond_axol.kinematics.calibrated`) would track targets, plan resets
+    and record Cartesian actions against two different arms.
+    """
+    model = getattr(kinematics_config, "model_urdf", None)
+    if model:
+        raise ValueError(
+            "IK model mismatch: the teleop's kinematics_config.model_urdf="
+            f"{model!r} is a calibrated model, but the robot's Cartesian "
+            "controller uses the bundled one. Leave model_urdf unset for data "
+            "collection."
+        )

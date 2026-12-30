@@ -33,6 +33,7 @@ import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
@@ -158,6 +159,8 @@ class SyntheticOptions:
     duration_s: float = 15.0
     # Render size over the camera's resolution (sharper, slower).
     supersample: float = 1.25
+    # The head camera sits where the robot model has it.
+    head_at_model: bool = False
 
 
 @dataclass
@@ -346,7 +349,7 @@ class Rig:
         }
         self.raw_meta = meta
         cameras = {src: CameraSource.from_meta(src, m) for src, m in meta.items()}
-        self.urdf = urdf_path(AxolModel.MOBILE, gripper="parallel")
+        self.urdf = urdf_path(AxolModel.MOBILE, gripper="parallel", head=False)
         self.scene = Scene.build(
             self.urdf,
             has_gripper=True,
@@ -362,6 +365,8 @@ class Rig:
         cad = self.tree
         entries = []
         for child, (mm, deg) in _MOUNT_ERRORS.items():
+            if options.head_at_model and child.startswith("head_"):
+                mm, deg = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
             parent = _MOUNT_PARENTS[child]
             serial = next(c.serial for c in cameras.values() if c.frame_id == child)
             entries.append(
@@ -1023,14 +1028,26 @@ def render_video(
     done = 0
     started = time.monotonic()
     workers = max(1, min(options.workers, len(jobs)))
-    with ctx.Pool(workers, initializer=_worker_init, initargs=(state,)) as pool:
-        for source, aus in pool.imap_unordered(_render_chunk, jobs):
-            for index, au in aus:
-                results[source][index] = au
-            done += 1
-            if progress is not None and (done % 8 == 0 or done == len(jobs)):
-                elapsed = time.monotonic() - started
-                progress(f"rendered {done}/{len(jobs)} chunks in {elapsed:.0f} s")
+    # An executor, not a Pool: a Pool waits forever for the chunk of a worker
+    # that was killed (out of memory). Each batch gets new workers, because the
+    # renderer's memory grows with every chunk (max_tasks_per_child would do
+    # it, but can hang on some versions of Python: gh-115634).
+    batch = 12 * workers
+    for first in range(0, len(jobs), batch):
+        with ProcessPoolExecutor(
+            workers, mp_context=ctx, initializer=_worker_init, initargs=(state,)
+        ) as pool:
+            pending = [
+                pool.submit(_render_chunk, job) for job in jobs[first : first + batch]
+            ]
+            for future in as_completed(pending):
+                source, aus = future.result()
+                for index, au in aus:
+                    results[source][index] = au
+                done += 1
+                if progress is not None and (done % 8 == 0 or done == len(jobs)):
+                    elapsed = time.monotonic() - started
+                    progress(f"rendered {done}/{len(jobs)} chunks in {elapsed:.0f} s")
     return {
         source: [frames[i] for i in range(len(exposures[source]))]
         for source, frames in results.items()

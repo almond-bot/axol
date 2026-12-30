@@ -53,6 +53,8 @@ from ..recording import (
 )
 from ..robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
 from ..robot.control import ContactWatchdog
+from ..robot.head import HeadConfig, hold_straight_ahead
+from ..robot.head import release as release_head
 from ..robot.start_pose import StartPoseError, check_start_pose
 from ..teleop.config import VRTeleopConfig
 from ..teleop.filter import TrapezoidalFilter
@@ -152,6 +154,9 @@ class RunPolicyConfig:
     # policy types; unused for custom endpoints, which own model selection.
     policy_path: str = ""
     robot_config: RobotConfig = field(default_factory=_default_robot_config)
+    # The motorized head, when one is attached. It looks straight ahead for the
+    # whole run: nothing else moves it, so the head camera sees one fixed view.
+    head: HeadConfig = field(default_factory=HeadConfig)
     episode_time_s: int = 120  # 0 means operator-ended custom-policy episodes
     # An explicit q parks through rest and zero before releasing torque. Other
     # exits preserve support when enabled. Existing clients keep their normal
@@ -3032,6 +3037,7 @@ def _run(
     episode_workers_stopped = True
     session_error: BaseException | None = None
     robot_connected = False
+    head: Any = None
     normal_quit = False
     abort_requested = False
     # Disabling raised arms drops them under gravity, so the cleanup below
@@ -3233,6 +3239,8 @@ def _run(
         except StartPoseError:
             robot.hold_on_disconnect()
             raise
+
+        head = hold_straight_ahead(cfg.head)
 
         # A Cartesian-action policy resolves each action to joints via IK in
         # send_action. Build that solver now, before the control loop, so its
@@ -3766,6 +3774,7 @@ def _run(
         # may still be inside the robot, so disconnecting beneath it would race
         # ownership. OperationRunner treats the HardwareCleanupError as a
         # process-lifetime lockout instead.
+        release_head(head)
         robot_error = _cleanup_after_episode_workers(
             workers_stopped=episode_workers_stopped,
             label="robot disconnect",

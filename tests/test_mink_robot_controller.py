@@ -13,6 +13,8 @@ from unittest import mock
 
 import numpy as np
 
+from almond_axol.utils import threadsafe
+
 from almond_axol.cli import run_policy
 from almond_axol.lerobot.robot.config_axol import AxolRobotConfig
 from almond_axol.lerobot.robot.robot_axol import AxolRobot
@@ -517,7 +519,7 @@ class MinkRobotControllerTest(unittest.TestCase):
 
         self.loop.call_soon_threadsafe(block_loop)
         self.assertTrue(entered.wait(timeout=1))
-        submit = asyncio.run_coroutine_threadsafe
+        submit = threadsafe.run_coroutine_threadsafe
         futures = []
 
         def submit_and_release_after_cancel(coroutine, loop):
@@ -532,7 +534,7 @@ class MinkRobotControllerTest(unittest.TestCase):
         try:
             with (
                 mock.patch(
-                    "asyncio.run_coroutine_threadsafe",
+                    "almond_axol.lerobot.robot.robot_axol.run_coroutine_threadsafe",
                     side_effect=submit_and_release_after_cancel,
                 ),
                 self.assertRaises(TimeoutError),

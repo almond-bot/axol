@@ -70,6 +70,9 @@ class _Settings:
         )
         return {"values": values, "cameras": None, "advanced": {}}
 
+    def cameras(self) -> dict[str, Any] | None:
+        return None
+
     def merged_args(self, _command: str, args: dict[str, Any]) -> dict[str, Any]:
         merged = dict(self.merged_values)
         merged.update(args)
@@ -1069,6 +1072,47 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
                 json={"command": "tracker.identify", "args": {"backend": "survive"}},
             )
         self.assertEqual(response.status_code, 409)
+
+    async def test_a_command_that_listens_to_teleop_runs_beside_it(self) -> None:
+        run = {"command": "calibration.lidar", "args": {}}
+        manager, runner = _Manager(), _Runner()
+        async with await self._client(manager, runner) as client:
+            refused = await client.post("/api/diagnostics/run", json=run)
+            self.assertEqual(refused.status_code, 409)
+            self.assertIn("Start Teleop first", refused.json()["error"])
+            runner.start("collect-data", {})
+            refused = await client.post("/api/diagnostics/run", json=run)
+            self.assertEqual(refused.status_code, 409)
+
+            teleop = runner.start("teleop", {})
+            started = await client.post("/api/diagnostics/run", json=run)
+            self.assertEqual(started.status_code, 200, started.text)
+            self.assertIs(runner.current(), teleop)
+            self.assertTrue(runner.is_running())
+            again = await client.post("/api/diagnostics/run", json=run)
+            self.assertEqual(again.status_code, 409)
+        self.assertEqual(
+            [s.command_id for s in manager.sessions], ["calibration.lidar"]
+        )
+
+    async def test_teleop_stays_while_a_command_listens_to_it(self) -> None:
+        # With its arm motors off, Teleop makes way for other tasks. Not while
+        # an operator drives Jelly for a calibration.
+        manager, runner = _Manager(), _Runner()
+        async with await self._client(manager, runner) as client:
+            teleop = runner.start("teleop", {"teleop.start_motors": False})
+            started = await client.post(
+                "/api/diagnostics/run",
+                json={"command": "calibration.lidar", "args": {}},
+            )
+            self.assertEqual(started.status_code, 200, started.text)
+            other = await client.post(
+                "/api/diagnostics/run",
+                json={"command": "tracker.identify", "args": {"backend": "survive"}},
+            )
+            self.assertEqual(other.status_code, 409)
+            self.assertIs(runner.current(), teleop)
+            self.assertTrue(runner.is_running())
 
     async def test_subprocess_uses_effective_args_for_checks_session_and_history(
         self,

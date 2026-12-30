@@ -1,20 +1,37 @@
 import { Download, ExternalLink, Loader2 } from "lucide-react"
-import type { UpdateChannel, UpdatePhase, UpdateStatus } from "@/lib/supervisor"
+import type { UpdatePhase, UpdateStatus, UpdateTarget } from "@/lib/supervisor"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
-import { PHASE_LABEL, describeChange, releaseTag } from "@/lib/update-view"
+import {
+  PHASE_LABEL,
+  describeChange,
+  installedTarget,
+  releaseTag,
+  sameTarget,
+} from "@/lib/update-view"
+
+/** The branch a target follows, for the banner's heading. */
+function branchName(target: UpdateTarget): string {
+  return target.channel === "main" ? "main" : (target.branch ?? "a branch")
+}
 
 /** The banner's heading, for an update within the installed channel or a switch to `to`. */
-function title(update: UpdateStatus, to: UpdateChannel): string {
-  const from = update.channel ?? "release"
-  if (to !== from) return to === "main" ? "Switching to main" : "Switching to the latest release"
-  return from === "main" ? "New changes are available on main" : "A new release is available"
+function title(update: UpdateStatus, to: UpdateTarget): string {
+  const from = installedTarget(update)
+  if (!sameTarget(from, to)) {
+    return to.channel === "release"
+      ? "Switching to the latest release"
+      : `Switching to ${branchName(to)}`
+  }
+  return from.channel === "release"
+    ? "A new release is available"
+    : `New changes are available on ${branchName(from)}`
 }
 
 /**
  * Banner shown above the page while newer code is available or being
  * installed: a release with a higher version, new commits on main, or a switch
- * between the two channels. It shows what the host moves from and to, a link
+ * between channels or branches. It shows what the host moves from and to, a link
  * to the changes and the update's progress. The Update button is disabled
  * while an operation is running (a connected robot is fine), since applying it
  * restarts the server.
@@ -30,8 +47,8 @@ export function UpdateBanner({
   onUpdate,
 }: {
   update: UpdateStatus
-  /** The channel being switched to, while a channel switch applies. */
-  switchTo?: UpdateChannel | null
+  /** The channel or branch being switched to, while a switch applies. */
+  switchTo?: UpdateTarget | null
   /** The version being installed from an uploaded offline bundle. */
   fromFileVersion?: string | null
   updating: boolean
@@ -45,7 +62,7 @@ export function UpdateBanner({
 }) {
   const hint = busyReason ?? "The Host Computer is busy"
   const updatingLabel = (phase && PHASE_LABEL[phase]) || "Updating…"
-  const to = switchTo ?? update.channel ?? "release"
+  const to = switchTo ?? installedTarget(update)
   const change = describeChange(update, to)
   const { link, linkLabel } = change
   const jump = fromFileVersion

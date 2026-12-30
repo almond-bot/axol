@@ -73,7 +73,11 @@ jobs:
           OMP_NUM_THREADS: "1"
         # One worker per vCPU. loadscope keeps each test class on one worker,
         # so a class's setUpClass (an IK solver build) runs once.
-        run: uv run --no-sync pytest -n auto --dist loadscope --junitxml=pytest.xml
+        # A crashed worker (out of memory) ends the run: with loadscope, the run
+        # can otherwise wait forever for the tests that worker still had.
+        run: >-
+          uv run --no-sync pytest -n auto --dist loadscope --max-worker-restart=0
+          --junitxml=pytest.xml
       - name: Save JAX compilation cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4

@@ -209,7 +209,7 @@ def _session(saved: set[str] | None = None, **kw: Any) -> Any:
             num_joints=14, left_indices=np.arange(7), right_indices=np.arange(7, 14)
         ),
         kin=SimpleNamespace(),
-        tree=SimpleNamespace(fk=lambda *a: np.eye(4)),
+        tree=SimpleNamespace(fk=lambda *a: np.eye(4), has_link=lambda link: False),
         board=Board(),
         relay=SimpleNamespace(set_raw_enabled=lambda on: None),
         recorder=SimpleNamespace(),
@@ -233,7 +233,7 @@ class SessionTest(unittest.TestCase):
 
         session._find_table = lambda: step("table")
         session._lift_by_hand = lambda: step("lift")
-        session.record = lambda label, *a: step(f"record {label}")
+        session.record = lambda label, *a, **k: step(f"record {label}")
         session.float_arms = lambda *a, **k: step("lower")
         asyncio.run(session.run())
         return steps
@@ -313,8 +313,11 @@ class _Started(Exception):
 class RobotRunTest(unittest.TestCase):
     """``run_robot_session`` with ``--resume``, up to the cameras."""
 
-    def _go(self, root: Path, *, current: dict[str, Any] | None = None) -> Any:
+    def _go(
+        self, root: Path, *, current: dict[str, Any] | None = None, axol: Any = None
+    ) -> Any:
         cfg = SimpleNamespace(
+            axol=axol,
             packages=str(root.parent),
             resume=True,
             resume_within_h=24.0,
@@ -362,6 +365,25 @@ class RobotRunTest(unittest.TestCase):
                 self._go(root)
             self.assertFalse((folder / "episode_000001.mcap.partial").exists())
             self.assertTrue((folder / "episode_000000.mcap").exists())
+
+    def test_the_gripper_step_follows_recording_a(self) -> None:
+        arms = SimpleNamespace(has_gripper=True, gripper="parallel")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "recordings"
+            folder = _run(root, "20261219T090000", saved={"A": 3})
+            resume.update(folder, gripper=True)
+            self.assertEqual(set(resume.saved(folder)), {"A"})
+            with self.assertRaises(_Started):
+                self._go(root, axol=arms)
+            # It holds the board in the parallel gripper only.
+            for gripper, has in (("parcel_v2", True), ("parallel", False)):
+                arms = SimpleNamespace(has_gripper=has, gripper=gripper)
+                with self.assertRaisesRegex(RuntimeError, "parallel gripper"):
+                    self._go(root, axol=arms)
+            # Left out of Recording A, it stays out of B.
+            resume.update(folder, gripper=False)
+            with self.assertRaises(_Started):
+                self._go(root, axol=arms)
 
     def test_a_changed_robot_is_refused_before_the_cameras_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

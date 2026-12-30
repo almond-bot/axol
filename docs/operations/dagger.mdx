@@ -16,6 +16,7 @@ The policy drives the arms as in [Run Policy](/operations/run-policy), and you t
 - Have a trained checkpoint and its policy type (`act`, `smolvla`, `pi0` and so on). The checkpoint can be a local path or a HuggingFace repo.
 - Inference runs on this computer. You need a PyTorch build with CUDA, or pass `--device cpu`. On a Jetson, the hosted install comes with the CPU-only PyTorch build. Axol's updater doesn't replace a JetPack-compatible build you installed yourself.
 - [Authorize the VR certificate](/operations/teleop#authorize-the-tls-certificate) and have the headset ready. You correct the policy from it.
+- If Teleop is running with the arm motors off (see [Keep Teleop ready](/guides/control-panel#keep-teleop-ready)), **Start** in the control panel stops it first. Before you run the command from a terminal, press **Stop** on the running Teleop in the control panel.
 
 <Warning>
   Load only checkpoints and datasets that you made or got from a source you trust. Model and dataset loading is not sandboxed.

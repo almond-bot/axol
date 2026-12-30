@@ -20,6 +20,7 @@ Run it on the computer that is wired to the hardware and has the ZED cameras att
   - Mantis uses separate Head, Left Mantis and Right Mantis slots.
   - Both can record the stereo head camera and both wrist cameras together.
 - For Axol, and for Mantis with the Quest source, have a Meta Quest with the [TLS certificate authorized](/operations/teleop#authorize-the-tls-certificate). Mantis with Lighthouse needs no headset.
+- If Teleop is running with the arm motors off (see [Keep Teleop ready](/guides/control-panel#keep-teleop-ready)), **Start** in the control panel stops it first. Before you run `axol collect-data` from a terminal, press **Stop** on the running Teleop in the control panel. Teleop and data collection can't use the robot and the cameras together.
 
 <Tip>
   To list the connected cameras and their serial numbers, run:
@@ -233,7 +234,7 @@ Every return to rest is guarded, including the **X** reset and the first move at
 
 You can also stop the arms when they push hard during a take. This check is off by default, because recording often pushes on the scene on purpose. Set **Teleop contact stop** in **Axol settings → Robot** (`--teleop_config.vr_teleop_config.teleop_torque_threshold`). The panel suggests `16` Nm.
 
-When it trips, tracking disengages, the take is discarded and the arms go limp. Guide them clear, then press **X** and record again. [Teleoperation](/operations/teleop) uses the same settings.
+When it trips, tracking disengages, the take is discarded and the arms go limp. Guide them clear, then press **X** and record again. [Teleop](/operations/teleop) uses the same settings.
 
 These stops apply to Axol's arms. Mantis has no arms to return home. Each Mantis take starts with the source's [start gesture](/mantis/tracking#start-gesture-and-recovery), and the grippers are off between takes.
 
@@ -297,7 +298,22 @@ Each frame then has an `observation.jelly` column next to `observation.state`:
 
 `observation.state` doesn't change, so a policy trained on the arms alone still runs with [Run Policy](/operations/run-policy).
 
-The session won't start unless Jelly's wheels and lift are both on and reporting. If the lift has never been homed, run **Home the lift** first. Keep the setting the same for every session that adds to one dataset.
+The session won't start unless Jelly's wheels and lift are both on and reporting. If the lift has never been homed, run [**Home the lift**](/cli/lift-home) first. Keep the setting the same for every session that adds to one dataset.
+
+## Record the head
+
+When Axol has the motorized head, each frame also records where the head looks. It is on by default. To leave it out, turn off **Record head** in the **Recording** settings (`--record_head false` on the command line).
+
+| Column | Names | Value |
+|---|---|---|
+| `observation.head` | `head_pan.pos`, `head_tilt.pos` | Measured angles in radians. `0` is straight ahead, positive pan is left and positive tilt is up. |
+| `observation.head_target` | `head_pan.target`, `head_tilt.target` | Angles the head was told to turn to. |
+
+`observation.state` and `action` don't change. Run Policy keeps the head looking straight ahead, so a policy can't move the head. If you train a policy that uses the head camera, turn off **Head follows you** while you collect, so that the view matches.
+
+- A dataset that was started without the head stays without these columns when you add episodes to it.
+- A dataset that has these columns needs the head attached to add episodes.
+- If the head stops because of a fault, the next take won't start until you restart the session.
 
 ## Record MCAP instead
 

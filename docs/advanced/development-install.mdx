@@ -31,6 +31,7 @@ Add optional extras as you need them. The install script includes `lerobot`, `si
 |---|---|---|
 | `lerobot` | LeRobot (from PyPI, pinned to 0.6.1) | `collect-data`, `run-policy` |
 | `sim` | viser | `teleop --sim` |
+| `sam3` | Hugging Face Transformers with SAM 3 and SAM 2.1 | The agent's [visual servoing](/guides/agent#follow-an-object) |
 
 ```bash
 uv sync --extra lerobot --extra sim --extra tracker   # same extras as the install script
@@ -41,7 +42,7 @@ uv sync --extra lerobot --extra sim --extra tracker   # same extras as the insta
 </Warning>
 
 <Note>
-  Streaming the ZED cameras to the headset (`teleop --cameras`, `collect-data`) is not an extra. It needs system packages that [`axol provision`](/cli/provision) installs. See [Headset-video stack](#headset-video-stack) below.
+  Streaming the ZED cameras (Teleop, `collect-data`) is not an extra. It needs system packages that [`axol provision`](/cli/provision) installs. See [Camera streaming stack](#camera-streaming-stack) below.
 </Note>
 
 ## ZED Python bindings
@@ -54,9 +55,9 @@ axol zed.install
 
 See [`zed.install`](/cli/zed-install) for details.
 
-## Headset-video stack
+## Camera streaming stack
 
-Streaming the ZED cameras to the headset needs GStreamer, **PyGObject** and Axol's patched ZED GStreamer plugins. None of these come from PyPI. [`axol provision`](/cli/provision) installs them all, and it is safe to run again. The install script and the updater run the same command:
+Streaming the ZED cameras needs GStreamer, **PyGObject** and Axol's patched ZED GStreamer plugins. None of these come from PyPI. [`axol provision`](/cli/provision) installs them all, and it is safe to run again. The install script and the updater run the same command:
 
 ```bash
 axol provision
@@ -66,10 +67,11 @@ Its main steps are listed below, in the order they run. Each optional step is sk
 
 | Step | What it does |
 |---|---|
-| Quest over USB | Installs `adb` for the [Quest-over-USB](/guides/quest-over-usb) link. |
+| adb | Installs `adb` and the udev rule for the [Quest over USB](/guides/quest-over-usb) link. |
 | [`tracker.install`](/cli/tracker#axol-trackerinstall) | Installs Lighthouse tracking for [Mantis](/mantis/tracking). |
-| [`zed.driver`](/cli/zed-driver) | Upgrades the GMSL camera driver on a ZED Box Duo or Mini, or a ZED Link Duo on an AGX Orin. |
-| `gyro.install` | Gives access to the board's motion sensor, which [Jelly](/guides/vr-interface#jelly) uses to hold its heading. |
+| [`zed.driver`](/cli/zed-driver) | Upgrades the GMSL camera driver on a ZED Box Duo or Mini, a ZED Link Duo on an AGX Orin, or a MIC-742 on a Thor. |
+| [`zed.sdk`](/cli/zed-sdk) | Upgrades the ZED SDK to the pinned release. |
+| `gyro.install` | Gives access to the board's motion sensor, which [Jelly](/hardware-setup/jelly) uses to hold its heading. |
 | [`zed.install`](/cli/zed-install) | Installs the ZED Python bindings. |
 | [`gst.install`](/cli/gst-install) | Installs GStreamer and PyGObject. |
 | [`gst.build-zed`](/cli/gst-build-zed) | Builds the patched ZED GStreamer plugins. |
@@ -90,13 +92,12 @@ The command asks for `sudo` when it needs it. It also installs a service that br
 
 ## Build the web UI
 
-In a repo checkout, `axol serve` serves the web UI from `web/app/dist`. To serve the control panel and VR interface from your own computer, build it once:
+In a repo checkout, `axol serve` serves the web UI from `web/app/dist`. To serve the [control panel](/guides/control-panel), the [VR interface](/guides/vr-interface) and the [agent page](/guides/agent-page) from your own computer, build them once:
 
 ```bash
 cd web
 npm install
-npm run build --workspace=packages/axol-vr-client   # client package first
-npm run build --workspace=app                        # → web/app/dist
+npm run build    # builds web/app/dist, with the agent page in web/app/dist/agent
 ```
 
 Then start the server and open the printed URL:
@@ -105,7 +106,7 @@ Then start the server and open the printed URL:
 axol serve
 ```
 
-You can skip the build. Without it, `axol serve` still runs, and the hosted UI at [axol.almond.bot](https://axol.almond.bot) connects to it. See [`serve`](/cli/serve) and the [Web Control Panel guide](/guides/control-panel).
+You can skip the build. Without it, `axol serve` still runs, and the hosted UI at [axol.almond.bot](https://axol.almond.bot) connects to it. See [`serve`](/cli/serve) and the [control panel guide](/guides/control-panel).
 
 ## Next steps
 

@@ -6,6 +6,7 @@ export const F = ({ children }) => <code style={{ whiteSpace: "nowrap" }}>{child
 | <F>--{prefix}right_stiffness</F> | `1.0` | Same, for the right arm. |
 | <F>--{prefix}has_gripper</F> | `true` | Set `false` on the gripperless model. The gripper motors are never enabled and datasets record 7 channels per arm instead of 8. |
 | <F>--{prefix}gripper</F> | `parallel` | Which gripper is fitted: `parallel` (the stock two-finger gripper), or `parcel_v1` or `parcel_v2` (the two versions of the hinged-plate parcel gripper). Box mode works only with a parcel gripper. |
+| <F>--{prefix}wrist_camera</F> | `zed_x_one_s` | Camera on each parallel gripper: `zed_x_one_s` (the Camera Kit's ZED X One S) or `zed_x_nano` (a ZED X Nano on its own mount). Axol keeps the arms clear of the one you pick and places its images with it. Only a ZED X Nano adds depth to the 3D scene. |
 | <F>--{prefix}max_step_rad</F> | `0.5` | Largest joint move (rad) allowed between two consecutive commands. Bigger moves are dropped with a warning. `inf` disables. |
 | <F>--{prefix}controller</F> | `impedance` | Control law for the arms. `impedance` is compliant and runs at 240 Hz, and `position` hands each joint to its motor's own position loop at 400 Hz (see the notes below). |
 | <F>--{prefix}robot_model</F> | `null` | Axol version, which sets the joint limits: `classic`, `standalone`, `ox_cart`, `owl` or `mobile`. On every version except `classic`, the elbow can bend 24° past straight. Teleop keeps it bent. `null` picks the same version as the IK solver. |

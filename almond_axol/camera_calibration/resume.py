@@ -158,6 +158,14 @@ def mark_saved(
     _write(folder, manifest)
 
 
+def update(folder: Path, **values: Any) -> None:
+    """Change what ``session.json`` says of the run. A folder without one is
+    left alone."""
+    manifest = load(folder)
+    if manifest is not None:
+        _write(folder, {**manifest, **values})
+
+
 def saved(folder: Path, manifest: Mapping[str, Any] | None = None) -> dict[str, Path]:
     """``{label: file}`` for each recording the run saved whose file is still
     there."""

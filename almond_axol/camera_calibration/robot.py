@@ -33,8 +33,27 @@ so the calibration sees exactly the images episodes get. Each recording:
    view is taken. The control panel shows what the camera still needs, until
    it has the views. So a recording never ends short.
 
-Recording A uses two board placements, Recording B one. At the end the arms
-float again and the operator lowers them before they turn off. Then
+3. **Wall phase** (the wall step, ``RobotPlan.wall``). The operator tapes
+   the board flat on a wall or the front of a shelf in front of the robot.
+   The head camera finds it, or else a wrist camera turned to look ahead
+   from the raised pose. Each arm then moves its wrist camera through poses
+   that face the board, reaching forward, as in a table phase. The wall's
+   plane joins the clearance for the rest of the run. A board lower than
+   the table top means the table is out of the way: the operator says so,
+   and the arms may go below the table's height in front of the board.
+
+4. **Gripper step** (``RobotPlan.held``, before the wall phase). Each arm in
+   turn holds its gripper out in front of the head camera, the operator
+   clamps the board in it, and the arm moves the board through poses the head
+   camera sees (:mod:`.held`). The board counts as part of the arm: the arm
+   keeps it clear of the table, the robot and the other arm. The arm ends
+   where it began, so a board that slipped in the jaws shows and is clamped
+   again. An arm that can't do the step is left out, and the calibration then
+   goes on without it.
+
+Recording A uses two board placements on the table, Recording B one, and
+each one more on the wall with the wall step. At the end the arms float
+again and the operator lowers them before they turn off. Then
 :mod:`.procedure` fits A, locks it, checks B and writes the package. A run
 that stops after Recording A is saved can be continued: it records only B
 (:mod:`.resume`).
@@ -77,24 +96,37 @@ import numpy as np
 from .board import Board, Detection
 from .checks import ProcedureLimits
 from .clearance import Clearance
+from .held import MIN_VIEWS, HeldClearance, handover, held_poses, moved
 from .optics import Lens
 from .poses import (
     GRID,
     TILT_DEG,
     Coverage,
+    board_corners,
     differs,
     distinct,
     image_tilt,
+    look_at,
     path_margin,
     route,
     tilted_indices,
     tilted_views,
+    upright_deg,
+    upright_hint,
     wrist_poses,
 )
 from .recording import Phase, phases_json
+from .stance import STANCE_KEY, read_lidar
+from .stance import describe as describe_stance
+from .stance import to_metadata as stance_metadata
 
 _logger = logging.getLogger(__name__)
 _SIDES = ("left", "right")
+# Every calibration records the cameras' full image, whatever size episodes
+# are saved at. Where a camera sits doesn't depend on it, and at SVGA the head
+# camera can't read the board's 22 mm markers on the table: a simulated run at
+# SVGA never linked the head camera or measured either arm.
+RECORD_RESOLUTION = "HD1200"
 # How far the board's size measured by the head camera's two eyes may be from
 # its settings. A board of another size puts the board, and the table under
 # it, at the wrong distance, so the arms would aim at the wrong place.
@@ -185,6 +217,42 @@ def _move_board_text(short: dict[str, int], count: int) -> str:
         "the middle of the table, straight in front of the robot, where both "
         "arms reach it. Then press Continue."
     )
+
+
+def _move_wall_text(short: dict[str, int], count: int) -> str:
+    """What the operator reads when an arm reaches too few views in front of
+    the board on the wall."""
+    (first, n), *rest = sorted(short.items())
+    reach = f"The {first} arm can reach only {n}"
+    reach += "".join(f" and the {side} arm only {m}" for side, m in rest)
+    return (
+        f"{reach} of the {count} views in front of the board here. Tape the "
+        "board closer to the robot, straight in front of it, where both arms "
+        "reach it. Then press Continue."
+    )
+
+
+# A board on a wall stands within this many degrees of upright.
+WALL_UPRIGHT_DEG = 20.0
+# Nearest (m, ahead of root's z axis) the board on the wall may be: the arms
+# need room in front of it.
+WALL_NEAREST_M = 0.45
+# A board on the wall whose lowest corner is less than this (m) above the
+# table top asks for it higher or for the table out of the way: reaching
+# forward that low, the elbows come down near the table.
+WALL_ABOVE_TABLE_M = 0.15
+# With the table out of the way, the arms keep this far (m) above the board's
+# lowest corner in front of the wall.
+WALL_BELOW_M = 0.10
+# A board in a gripper that ends more than this (m) from where it began, with
+# the arm back at the same place, slipped in the jaws.
+_HELD_SLIP_M = 0.006
+# The board found again within this (m) of where it was has not moved.
+_SAME_PLACE_M = 0.05
+# Where a wrist camera looks for the board on the wall when the head camera
+# can't see it: from where the raised pose holds it, turned to look ahead and
+# down by these angles (degrees), the first the arm reaches clear.
+_LOOK_DOWN_DEG = (15.0, 30.0, 0.0)
 
 
 # Where the table's height (m, in root) suits both arms' views best. Planned
@@ -663,48 +731,30 @@ class StopRun(RuntimeError):
 
 
 def _jelly_wheels() -> Any:
-    """This robot's Jelly settings with the wheels attached and the lift left
-    alone, or ``None`` when there are no Jelly wheels."""
-    from dataclasses import replace
+    """This robot's Jelly wheels config, or ``None`` (see :mod:`jelly_hold`)."""
+    from ..robot.jelly_hold import wheels_config
 
-    from ..robot.jelly import JellyConfig, detect_jelly
-    from ..settings import shared_config
-
-    cfg = detect_jelly(shared_config(JellyConfig, "teleop", "jelly"))
-    if cfg is None or cfg.channel is None:
-        return None
-    return replace(cfg, lift=False)
+    return wheels_config()
 
 
 @contextlib.asynccontextmanager
 async def _parked_jelly(say: Callable[[str], None]):
     """Hold Jelly's wheels in place for the run, when this robot is on Jelly.
 
-    With no Jelly driver the wheel motors are off and the base can roll while
-    the arms swing, which moves the board relative to the cameras between
-    views. Started with no command, the wheel core anchors the wheels into its
-    park hold on its first tick and keeps them there. The lift isn't touched.
+    With no Jelly driver the base can roll while the arms swing, which moves
+    the board relative to the cameras between views.
     """
-    cfg = _jelly_wheels()
-    if cfg is None:
-        yield
-        return
-    from ..robot.jelly import Jelly
+    from ..robot.jelly_hold import WheelsNotStarted, held_wheels
 
-    jelly = Jelly(cfg)
     try:
-        await jelly.enable()
-    except Exception as exc:  # noqa: BLE001 - reported to the operator
+        async with held_wheels(say, _jelly_wheels()):
+            yield
+    except WheelsNotStarted as exc:
         raise StopRun(
             f"Jelly's wheels didn't start ({exc}). Nothing was saved.",
             "Jelly's wheels didn't start, so Jelly could roll during calibration. "
             "Check that Jelly is on, then run Calibrate cameras again.",
         ) from exc
-    say("Jelly's wheels are held in place until calibration ends.")
-    try:
-        yield
-    finally:
-        await jelly.disable()
 
 
 class BoardSizeError(StopRun):
@@ -849,6 +899,22 @@ class RobotPlan:
     # After a Stop, how long the arms float before they turn off. The panel
     # allows 15 s for the whole stop.
     stop_float_s: float = 8.0
+    # The wall step: after the table, each recording adds one placement of
+    # the board taped on a wall in front of the robot, with this many wrist
+    # poses per arm.
+    wall: bool = False
+    wall_a: int = 12
+    wall_b: int = 10
+    # The gripper step: this many views of the board in each gripper, each
+    # held longer than a wrist view (the board swings after a move).
+    held: bool = False
+    held_views: int = 12
+    held_hold_s: float = 1.5
+    # How long a gripper takes to close on the board (s).
+    grip_s: float = 2.0
+    # The most the board may add to a joint's torque (Nm). The contact
+    # watchdog leaves what it adds out.
+    held_load: float = 3.0
 
 
 def smooth_path(
@@ -906,6 +972,10 @@ class _Arms:
         self.solver = solver
         self.plan = plan
         self.q_last: np.ndarray | None = None
+        # Each gripper's opening (1 open, 0 closed), and what a board in it
+        # adds to the arm's joint torques.
+        self.grip = {side: _GRIP_OPEN for side in _SIDES}
+        self.load: dict[str, np.ndarray] = {}
 
     def current(self) -> np.ndarray:
         q = np.zeros(self.solver.num_joints, dtype=np.float32)
@@ -923,8 +993,9 @@ class _Arms:
         return np.asarray(q[idx], dtype=np.float64)
 
     async def _send(self, q: np.ndarray) -> None:
-        left = np.append(q[self.solver.left_indices], _GRIP_OPEN).astype(np.float32)
-        right = np.append(q[self.solver.right_indices], _GRIP_OPEN).astype(np.float32)
+        left = np.append(q[self.solver.left_indices], self.grip["left"])
+        right = np.append(q[self.solver.right_indices], self.grip["right"])
+        left, right = left.astype(np.float32), right.astype(np.float32)
         await self.robot.motion_control(
             left=left if self.robot.left is not None else None,
             right=right if self.robot.right is not None else None,
@@ -993,7 +1064,7 @@ class _Arms:
             began = time.monotonic()
             self.q_last = np.asarray(q, dtype=np.float32)
             await self._send(self.q_last)
-            residuals = self.robot.torque_residuals()
+            residuals = self.residuals()
             for side, r in zip(_SIDES, residuals, strict=True):
                 if r is not None and len(r):
                     k = int(np.argmax(np.abs(r)))
@@ -1027,6 +1098,41 @@ class _Arms:
             self.plan.contact_threshold,
             self.plan.contact_s,
         )
+
+    def residuals(self) -> tuple[Any, Any]:
+        """Each arm's joint torques above the gravity model, less what a board
+        in its gripper adds."""
+        left, right = self.robot.torque_residuals()
+        return tuple(  # type: ignore[return-value]
+            r if r is None or side not in self.load else r - self.load[side]
+            for side, r in zip(_SIDES, (left, right), strict=True)
+        )
+
+    async def rest_residual(self, side: str, seconds: float = 0.5) -> np.ndarray:
+        """One arm's joint torques above the gravity model while it holds
+        still (the median over ``seconds``)."""
+        rows = []
+        for _ in range(max(1, round(seconds * self.plan.rate_hz))):
+            await self._send(self._held_target())
+            r = self.robot.torque_residuals()[_SIDES.index(side)]
+            rows.append(np.asarray(r, dtype=np.float64))
+            await asyncio.sleep(1.0 / self.plan.rate_hz)
+        return np.median(rows, axis=0)
+
+    async def move_gripper(self, side: str, opening: float) -> None:
+        """Open or close one gripper over ``plan.grip_s`` while both arms
+        hold still."""
+        begin = self.grip[side]
+        steps = max(1, round(self.plan.grip_s * self.plan.rate_hz))
+        for i in range(1, steps + 1):
+            self.grip[side] = begin + (opening - begin) * i / steps
+            await self._send(self._held_target())
+            await asyncio.sleep(1.0 / self.plan.rate_hz)
+
+    def _held_target(self) -> np.ndarray:
+        if self.q_last is None:
+            self.q_last = self.current()
+        return self.q_last
 
     async def hold_here(self) -> None:
         """Hold the arms where they are, after they floated."""
@@ -1156,6 +1262,20 @@ async def _ask_web(text: str, button: str) -> str:
 class RobotSession:
     """Records the two calibration recordings on the robot."""
 
+    # The wall step's state, set by :meth:`_wall_phase`: the board on the
+    # wall the arms keep clear of, the height they keep above in place of the
+    # table while it is away, and whether the next table phase asks for the
+    # table back.
+    walls: list[np.ndarray] = []  # replaced, never changed in place
+    floor_z: float | None = None
+    _table_away: bool = False
+    _clearance_key: tuple[float, tuple[int, ...]] | None = None
+    # The gripper step's: the clearance with the board in a gripper, the arm
+    # whose gripper holds it, and whether every arm so far could do the step.
+    _held: HeldClearance | None = None
+    holding: str | None = None
+    held_ok: bool = True
+
     def __init__(
         self,
         *,
@@ -1212,6 +1332,7 @@ class RobotSession:
         # The recording in progress ("A", "B"), for the recorder checks.
         self._recording: str | None = None
         self._clearance: Clearance | None = None
+        self._clearance_key: tuple[float, tuple[int, ...]] | None = None
         # The wrist cameras (``board_pixels()``); without them the coverage
         # isn't followed and nothing is added.
         self.wrist = wrist or {}
@@ -1247,6 +1368,15 @@ class RobotSession:
         }
         self.raised: dict[str, np.ndarray] = {}
         self.table_z = plan.table_z
+        # Boards found on a wall (in root): their planes stay in the
+        # clearance for the rest of the run.
+        self.walls: list[np.ndarray] = []
+        # While the board on the wall is lower than the table top (the table
+        # moved out of the way): how low the arms may go. None: the table.
+        self.floor_z: float | None = None
+        # The operator moved the table away for the wall phase: the next
+        # table phase asks for it back.
+        self._table_away = False
         self.rng = np.random.default_rng(int(time.time()))
 
     async def ask(self, text: str, button: str = "Continue") -> None:
@@ -1265,12 +1395,17 @@ class RobotSession:
 
     @property
     def clearance(self) -> Clearance | None:
-        """The table and body gaps the arms keep (``None`` until the table is
-        measured)."""
+        """The table, body and wall gaps the arms keep, and those of a board
+        in a gripper (``None`` until the table is measured)."""
+        if self._held is not None:
+            return self._held  # type: ignore[return-value]
         if self.table_z is None:
             return None
-        if self._clearance is None or self._clearance.table_z != self.table_z:
-            self._clearance = Clearance(self.kin, self.table_z)
+        below = self.table_z if self.floor_z is None else self.floor_z
+        key = (below, tuple(id(w) for w in self.walls))
+        if self._clearance is None or self._clearance_key != key:
+            self._clearance = Clearance(self.kin, below, walls=self.walls)
+            self._clearance_key = key
         return self._clearance
 
     def _q(self, side: str, q: np.ndarray) -> dict[str, float]:
@@ -1352,11 +1487,14 @@ class RobotSession:
 
     async def _gravity(self, done: asyncio.Event) -> None:
         """Gravity comp until ``done``: the arms float and move freely by
-        hand."""
+        hand. A gripper that holds the board keeps its grip."""
         dt = 1.0 / self.plan.float_hz
         due = time.perf_counter()
         while not done.is_set():
-            await self.robot.gravity_compensate(kd=self.plan.float_kd)
+            grip = tuple(0.0 if side == self.holding else None for side in _SIDES)
+            await self.robot.gravity_compensate(
+                kd=self.plan.float_kd, gripper_targets=grip
+            )
             due += dt
             await asyncio.sleep(max(0.0, due - time.perf_counter()))
 
@@ -1366,6 +1504,11 @@ class RobotSession:
         self.say(
             f"Stopped. The arms float for {seconds:.0f} seconds, then turn off. "
             "Lower them to the rest pose by hand now."
+            + (
+                f" The {self.holding} gripper still holds the board."
+                if self.holding is not None
+                else ""
+            )
         )
         end = time.monotonic() + seconds
         while (left := end - time.monotonic()) > 0:
@@ -1430,10 +1573,23 @@ class RobotSession:
         table is measured and the arms lifted either way."""
         await self._find_table()
         await self._lift_by_hand()
+        wall = self.plan.wall
         if "A" not in self.saved:
-            await self.record("A", self.plan.head_a, self.plan.wrist_a, 2)
+            await self.record(
+                "A",
+                self.plan.head_a,
+                self.plan.wrist_a,
+                2,
+                wall=self.plan.wall_a if wall else 0,
+            )
         if "B" not in self.saved:
-            await self.record("B", self.plan.head_b, self.plan.wrist_b, 1)
+            await self.record(
+                "B",
+                self.plan.head_b,
+                self.plan.wrist_b,
+                1,
+                wall=self.plan.wall_b if wall else 0,
+            )
         await self.float_arms(
             "Both recordings are done. The arms float now. Lower them to the rest "
             "pose by hand, then press Turn off arms.",
@@ -1728,6 +1884,9 @@ class RobotSession:
                 "Lay the board flat on the table in front of the robot, with "
                 f"nothing else near it.{moved} The arms move around it next."
             )
+        if self._table_away:
+            text = "Put the table back where it was, at the same height. " + text
+            self._table_away = False
         sides = sides or self._sides()
         previous = self.places[-1] if self.places else None
         # Both arms' tours are planned before either moves: a board where an
@@ -1765,6 +1924,346 @@ class RobotSession:
                 current = await self._fill(side, board, current)
             await self._go_raised(side, hold=0.2)
             phases.append(Phase("table", start, time.time_ns(), number, side))
+
+    async def _wall_phase(
+        self, number: int, count: int, phases: list[Phase], first: bool = True
+    ) -> None:
+        """The board taped on a wall in front of the robot: each arm moves its
+        wrist camera through poses that face it, reaching forward."""
+        again = "" if first else " Use a different spot from Recording A."
+        await self.ask(
+            "Tape the board flat on a wall or the front of a shelf, straight in "
+            "front of the robot, 60 to 90 cm from it, at about the height the "
+            "arms work at. Keep the space between the robot and the board clear."
+            f"{again} The arms move in front of it next."
+        )
+        # As on the table: both arms' tours are planned before either moves.
+        # The wall the board is on now is the one the arms keep clear of,
+        # from here to the end of the run.
+        for attempt in range(_BOARD_MOVES + 1):
+            board = await self._locate_wall()
+            self.walls = [board]
+            self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
+            tours: dict[str, tuple[list[list[np.ndarray]], int]] = {}
+            for side in self._sides():
+                q_now = self.arms.side_q(self.arms.current(), side)
+                self.say(f"Planning the {side} arm's views in front of the board…")
+                found = await self._plan_wrist(
+                    side, board, q_now, count=count, x_hint=upright_hint(board)
+                )
+                tours[side] = await asyncio.to_thread(
+                    self._plan_tour, side, found, self._commanded(side)
+                )
+            short = {
+                side: len(routes)
+                for side, (routes, _) in tours.items()
+                if len(routes) < _enough_views(count)
+            }
+            if not short:
+                break
+            if attempt == _BOARD_MOVES:
+                for side, n in short.items():
+                    self.say(
+                        f"  The {side} arm reaches only {n} of {count} views in "
+                        "front of the board here."
+                    )
+                break
+            await self.ask(_move_wall_text(short, count))
+        try:
+            for side in self._sides():
+                routes, skipped = tours[side]
+                start = time.time_ns()
+                await self._visit(
+                    side, [], self.raised[side], routes=routes, skipped=skipped
+                )
+                await self._go_raised(side, hold=0.2)
+                phases.append(Phase("wall", start, time.time_ns(), number, side))
+        finally:
+            # Back above the table for whatever comes next.
+            self.floor_z = None
+
+    async def _held_phase(self, phases: list[Phase]) -> None:
+        """The board in each gripper in turn (the gripper step). An arm that
+        can't do it is said and left out, here and in Recording B."""
+        for side in self._sides():
+            for number in (1, 2):
+                done = await self._held_arm(side, number, phases)
+                if done is not False:
+                    break
+            if not done and self._recording == "B":
+                # Recording A has the step: without it, B's own fit isn't the
+                # same measurement, and the two can't be compared.
+                raise StopRun(
+                    f"Stopped: the {side} arm couldn't do the gripper step in "
+                    "Recording B, and Recording A has it.",
+                    prompt=f"The {side} arm couldn't do the gripper step in "
+                    "Recording B.",
+                )
+            if not done:
+                self.held_ok = False
+                self.say(
+                    f"Left out the gripper step for the {side} arm. The calibration "
+                    "goes on without the gripper step."
+                )
+                return
+
+    async def _held_arm(
+        self, side: str, number: int, phases: list[Phase]
+    ) -> bool | None:
+        """One arm's gripper step, the ``number``-th time the board is clamped
+        in it. Returns whether it gave enough views: ``False`` to clamp the
+        board again, ``None`` when the arm has no room for it."""
+        other = next((s for s in self._sides() if s != side), None)
+        at_other = None if other is None else self._q(other, self._commanded(other))
+        self.say(f"Planning where the {side} arm takes the board…")
+        offer = await asyncio.to_thread(
+            handover,
+            self.kin,
+            side,
+            seed=self.raised[side],
+            board=self.board,
+            lens=self.head.lens,
+            head_in_root=self.head_in_root,
+            clearance=self.clearance,
+            other=at_other,
+        )
+        way = (
+            None
+            if offer is None
+            else await asyncio.to_thread(
+                self._route, side, self._commanded(side), offer
+            )
+        )
+        if offer is None or way is None:
+            self.say(
+                f"The {side} arm has no room to hold the board in front of the head "
+                "camera here."
+            )
+            return None
+        await self._follow(side, way, hold=0.5)
+        without = await self.arms.rest_residual(side)
+        await self.ask(
+            f"Put the middle of a short side of the board between the {side} "
+            "gripper's jaws, about 3 cm deep, with the printed side toward the "
+            "robot's head. Hold the board by its far end and keep your fingers "
+            "away from the jaws. Then press Close gripper.",
+            button="Close gripper",
+        )
+        self.holding = side
+        await self.arms.move_gripper(side, 0.0)
+        await self.ask(
+            "Let go of the board. If it can move in the jaws, tape it to the "
+            "gripper. Then step back, out of the arm's reach, and press Continue. "
+            "The arm moves the board in front of the head camera next."
+        )
+        result = await self._show_board(side, number, offer, at_other, without, phases)
+        await self.ask(
+            f"Hold the board, then press Open gripper. {result[1]}".strip(),
+            button="Open gripper",
+        )
+        await self.arms.move_gripper(side, _GRIP_OPEN)
+        self.arms.load.pop(side, None)
+        self.holding = None
+        await self.ask(
+            f"Take the board away from the {side} gripper and step back, out of "
+            "the arm's reach. Then press Continue."
+        )
+        await self._go_raised(side, hold=0.2)
+        return result[0]
+
+    async def _show_board(
+        self,
+        side: str,
+        number: int,
+        offer: np.ndarray,
+        other: dict[str, float] | None,
+        without: np.ndarray,
+        phases: list[Phase],
+    ) -> tuple[bool | None, str]:
+        """Move the board clamped in ``side``'s gripper through its views and
+        back. Returns what :meth:`_held_arm` does, and why when it isn't
+        ``True``."""
+        load = await self.arms.rest_residual(side) - without
+        if float(np.abs(load).max()) > self.plan.held_load:
+            return False, "The arm feels too much load. The board must hang free."
+        self.arms.load[side] = load
+        seen = await self._head_sees()
+        if seen is None:
+            return False, (
+                "The head camera can't see the board. Clamp it with the printed "
+                "side toward the robot's head."
+            )
+        names = self.kin.joints[side]
+        q = dict(zip(names, self.arms.side_q(self.arms.current(), side), strict=True))
+        in_grip = (
+            np.linalg.inv(self.tree.fk("root", f"{side}_gripper", q))
+            @ self.head_in_root
+            @ seen
+        )
+        clearance = HeldClearance(self.clearance, side, self.board, in_grip, other)
+        self.say(f"Planning the {side} arm's views of the board…")
+        found = await asyncio.to_thread(
+            held_poses,
+            self.kin,
+            side,
+            start=offer,
+            in_grip=in_grip,
+            board=self.board,
+            lens=self.head.lens,
+            head_in_root=self.head_in_root,
+            clearance=clearance,
+            count=self.plan.held_views,
+            rng=self.rng,
+        )
+        if len(found) < MIN_VIEWS + 1:
+            return None, "The arm has too little room to move the board here."
+        raised = self.raised[side]
+        self._held, self.raised[side] = clearance, offer
+        try:
+            start = time.time_ns()
+            # Where the board was clamped is the first view, and the last.
+            await self.move({side: offer}, hold=self.plan.held_hold_s)
+            views = 1
+            for i, target in enumerate(found, start=1):
+                self._check_recording()
+                steps = await asyncio.to_thread(
+                    self._route, side, self._commanded(side), target
+                )
+                if steps is None:
+                    continue
+                self.say(f"  {side} arm: view {i} of {len(found)}")
+                await self._follow(side, steps, hold=self.plan.held_hold_s)
+                if await asyncio.to_thread(self.head.view) is not None:
+                    views += 1
+            await self._go_raised(side, hold=self.plan.held_hold_s)
+            end = time.time_ns()
+            again = await self._head_sees()
+        finally:
+            self._held, self.raised[side] = None, raised
+        w, h = self.board.size_m
+        middle = np.array([w / 2, h / 2, 0.0])
+        if again is None or moved(seen, again, middle) > _HELD_SLIP_M:
+            return False, (
+                "The board moved in the jaws. Clamp it again and tape it to the "
+                "gripper."
+            )
+        if views < MIN_VIEWS + 1:
+            return False, "The head camera saw the board in too few views."
+        phases.append(Phase(f"held_{side}", start, end, number, side))
+        self.say(f"  {side} arm: {views} views of the board in the gripper")
+        return True, ""
+
+    async def _head_sees(self) -> np.ndarray | None:
+        """The board in the head camera while it holds still: the middle one
+        of a few sightings (``None``: not seen)."""
+        poses = []
+        for _ in range(20):
+            pose = await asyncio.to_thread(self.head.board_pose)
+            if pose is not None:
+                poses.append(pose)
+                if len(poses) == 5:
+                    break
+            await asyncio.sleep(0.1)
+        if len(poses) < 3:
+            return None
+        at = np.array([p[:3, 3] for p in poses])
+        return poses[int(np.argmin(np.linalg.norm(at - np.median(at, axis=0), axis=1)))]
+
+    async def _locate_wall(self) -> np.ndarray:
+        """The board on the wall in root, once it stands upright in front of
+        the robot. A board low over the table (or below its top) asks for it
+        higher or for the table out of the way. Found again where it was, it
+        is taken that the table is away: the arms may then go below the
+        table's height, down to :data:`WALL_BELOW_M` above the board's lowest
+        corner."""
+        low_at: np.ndarray | None = None
+        while True:
+            board = await self._find_wall()
+            if board is None:
+                await self.ask(
+                    "The cameras can't see the whole board. Tape it flat on the "
+                    "wall, straight in front of the robot, 60 to 90 cm from it."
+                )
+                continue
+            problem = wall_problem(board, self.board.size_m)
+            if problem is not None:
+                await self.ask(problem)
+                continue
+            lowest = float(board_corners(board, self.board.size_m)[:, 2].min())
+            assert self.table_z is not None
+            self.floor_z = None
+            if lowest >= self.table_z + WALL_ABOVE_TABLE_M:
+                return board
+            here = board[:3, 3].copy()
+            if low_at is None or np.linalg.norm(here - low_at) > _SAME_PLACE_M:
+                low_at = here
+                await self.ask(
+                    "The board is low, so the arms would come close to the table "
+                    "in front of it. Tape the board higher, with its lower edge at "
+                    "least 20 cm above the table top. Or move the table away from "
+                    "the front of the robot, so nothing is between the arms and "
+                    "the board."
+                )
+                continue
+            self._table_away = True
+            self.floor_z = lowest - WALL_BELOW_M
+            return board
+
+    async def _find_wall(self) -> np.ndarray | None:
+        """The board in root, by the head camera, or else by a wrist camera
+        turned to look ahead (``None``: neither sees it)."""
+        for _ in range(20):
+            pose = await asyncio.to_thread(self.head.board_pose)
+            if pose is not None:
+                return self.head_in_root @ pose
+            await asyncio.sleep(0.1)
+        self.say("The head camera can't see the board. Looking with a wrist camera…")
+        for side in self._sides():
+            camera = self.wrist.get(side)
+            target = self._looking_ahead(side)
+            if camera is None or target is None:
+                continue
+            steps = await asyncio.to_thread(
+                self._route, side, self._commanded(side), target
+            )
+            if steps is None:
+                continue
+            await self._follow(side, steps, hold=0.5)
+            pose = None
+            for _ in range(20):
+                pose = await asyncio.to_thread(camera.board_pose)
+                if pose is not None:
+                    break
+                await asyncio.sleep(0.1)
+            q = self.arms.side_q(self.arms.current(), side)
+            await self._go_raised(side, hold=0.2)
+            if pose is not None:
+                optical = f"{side}_wrist_camera_optical"
+                return self.tree.fk("root", optical, self._q(side, q)) @ pose
+        return None
+
+    def _looking_ahead(self, side: str) -> np.ndarray | None:
+        """The arm's joints with its wrist camera where the raised pose holds
+        it, turned to look straight ahead and a little down (``None``: no
+        such pose is clear)."""
+        names = self.kin.joints[side]
+        raised = self.raised[side]
+        seed = self._q(side, raised)
+        optical = f"{side}_wrist_camera_optical"
+        here = self.tree.fk("root", optical, seed)[:3, 3]
+        gripper_in_camera = np.linalg.inv(self.camera_in_gripper[side])
+        for down in _LOOK_DOWN_DEG:
+            a = math.radians(down)
+            ahead = here + np.array([math.cos(a), 0.0, -math.sin(a)])
+            camera = look_at(here, ahead, np.array([0.0, -1.0, 0.0]))
+            target = camera @ gripper_in_camera @ self.kin.tool
+            q, err = self.kin.solve(side, target, seed, iterations=150)
+            if err > 2e-3:
+                continue
+            values = np.array([q[n] for n in names])
+            if self._clear(side, values):
+                return values
+        return None
 
     async def _plan_tours(
         self, sides: list[str], board: np.ndarray, count: int
@@ -2223,10 +2722,17 @@ class RobotSession:
             raise RecordingFailed(self._recording, error)
 
     async def record(
-        self, label: str, head_count: int, wrist_count: int, placements: int
+        self,
+        label: str,
+        head_count: int,
+        wrist_count: int,
+        placements: int,
+        wall: int = 0,
     ) -> None:
         """One recording, saved by the recorder with its phases. The arms
-        start above the table (see :meth:`_lift_by_hand`)."""
+        start above the table (see :meth:`_lift_by_hand`). ``wall``: wrist
+        poses per arm in front of the board on the wall after the table
+        (0: no wall phase)."""
         self.say(f"Recording {label}. Moving the arms to the raised pose.")
         for side in self._sides():
             await self._go_raised(side)
@@ -2260,6 +2766,10 @@ class RobotSession:
                     first=label == "A" and number == 1,
                 )
             await self._guide_short(placements, phases)
+            if self.plan.held and self.held_ok:
+                await self._held_phase(phases)
+            if wall:
+                await self._wall_phase(placements + 1, wall, phases, first=label == "A")
         except BaseException:
             # Already stopping (a Stop, an error, a contact): the recorder and
             # relay may be gone too, and their errors mustn't hide why.
@@ -2281,6 +2791,14 @@ class RobotSession:
         info = {"calibration_phases": phases_json(phases)}
         if self.board_size is not None:
             info["board_size_check"] = json.dumps(self.board_size)
+        # How the robot stands, for the fit's level (stance.py). The arms hold
+        # still here.
+        stance = await asyncio.to_thread(read_lidar, self.tree)
+        if stance is not None:
+            info[STANCE_KEY] = stance_metadata(stance)
+            _logger.info(
+                "recording %s: the robot leans %s", label, describe_stance(stance)
+            )
         self.recorder.save_episode(info)
         self.saved.add(label)
         if self.on_saved is not None:
@@ -2314,6 +2832,11 @@ async def run_safely(session: RobotSession) -> None:
             if isinstance(exc, StopRun)
             else f"The run stopped on an error: {exc}."
         )
+        if session.holding is not None:
+            prompt += (
+                f" The {session.holding} gripper still holds the board. Support it "
+                "while you lower the arm."
+            )
         if "A" in session.saved:
             prompt += " " + continue_text(
                 session.web_prompts, session.resume_within_h, "B" in session.saved
@@ -2326,14 +2849,31 @@ async def run_safely(session: RobotSession) -> None:
         raise
 
 
+def wall_problem(board: np.ndarray, size: tuple[float, float]) -> str | None:
+    """What the operator reads when the board found for the wall phase isn't
+    on a wall in front of the robot (``None``: it is)."""
+    if upright_deg(board) > WALL_UPRIGHT_DEG:
+        return (
+            "The board isn't upright. Tape it flat on a wall or the front of a "
+            "shelf, facing the robot."
+        )
+    centre = board_corners(board, size).mean(axis=0)
+    if float(np.hypot(centre[0], centre[1])) < WALL_NEAREST_M:
+        return (
+            "The board is too close to the robot for the arms to move in front "
+            "of it. Tape it 60 to 90 cm in front of the robot."
+        )
+    return None
+
+
 def _lens(intrinsics: Any) -> Lens:
     return Lens.from_intrinsics(intrinsics)
 
 
 def collect_config(store: Any | None = None) -> Any:
     """Collect data's config as the control panel starts it: its settings,
-    then the saved cameras (serials, eyes, capture size, recording
-    resolution), so the calibration records the images episodes get.
+    then the saved cameras (serials, eyes), recorded at
+    :data:`RECORD_RESOLUTION`.
 
     The cameras record only: nothing streams to a headset.
     """
@@ -2355,8 +2895,19 @@ def collect_config(store: Any | None = None) -> Any:
             "mcap_keyframe_interval": 1,
         },
     )
-    args = fold_camera_args(args, store.cameras(), streams_video=False)
-    return parse(CollectDataConfig, build_argv("collect-data", args))
+    cameras = store.cameras()
+    if cameras:
+        cameras = {**cameras, "record_resolution": RECORD_RESOLUTION}
+    args = fold_camera_args(args, cameras, streams_video=False)
+    config = parse(CollectDataConfig, build_argv("collect-data", args))
+    # A stereo wrist camera (ZED X Nano) is calibrated by its left eye, under
+    # the plain slot name, also where episodes record both of its eyes: the
+    # run finds each wrist's images as ``left_arm`` / ``right_arm``.
+    for side in _SIDES:
+        wrist = config.robot_config.cameras.get(f"{side}_arm")
+        if wrist is not None and getattr(wrist, "stereo", False):
+            wrist.eyes = "left"
+    return config
 
 
 def _pin_to_control_core() -> Callable[[], None]:
@@ -2405,19 +2956,22 @@ async def run_robot_session(
         _start_mcap_recorder,
         _start_video_relay,
     )
-    from ..constants import camera_urdf_path
+    from ..constants import camera_urdf_path, is_parcel_gripper
     from ..kinematics.solver import KinematicsSolver
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
     from ..robot.identity import hub_serial
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..synthetic.motion import ArmKinematics
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
     from . import resume
 
-    plan = plan or RobotPlan()
+    plan = plan or RobotPlan(
+        wall=bool(getattr(cfg, "wall", False)),
+        held=bool(getattr(cfg, "gripper", False)),
+    )
     # Production mode: Collect data's own cameras, resolution, rate and codec.
     collect = collect_config()
     collect.mcap_topics = ""
@@ -2435,6 +2989,11 @@ async def run_robot_session(
             say("Both recordings of the last run are saved. Checking them.")
             return solve_recordings(cfg, board, work, say=say, collect=collect)
         resume.drop_partials(work)
+        # Recording B is made the way Recording A was.
+        held = bool((resume.load(work) or {}).get("gripper", False))
+        if held != plan.held:
+            plan.held = held
+            say(f"The gripper step is {'on' if held else 'off'}, as in Recording A.")
         say(
             f"Continuing the last run. {resume.describe(work)} This run records "
             "only Recording B."
@@ -2443,6 +3002,13 @@ async def run_robot_session(
         say(
             "Starting over. The last run's recordings are deleted when this run "
             "saves its Recording A."
+        )
+    if plan.held and (
+        not cfg.axol.has_gripper or is_parcel_gripper(resolve_gripper(cfg.axol.gripper))
+    ):
+        raise RuntimeError(
+            "The gripper step needs the parallel gripper on both arms. Turn off "
+            "Gripper step, then run the calibration again."
         )
     collect.robot_config.apply_detected_stereo(stereo_serials())
     codec = collect.mcap_video_codec
@@ -2467,7 +3033,12 @@ async def run_robot_session(
     expected = set(collect.robot_config.observation_cameras().keys())
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    urdf = camera_urdf_path(model, gripper=gripper)
+    urdf = camera_urdf_path(
+        model,
+        gripper=gripper,
+        jelly=resolve_jelly_design(cfg.kinematics.jelly_design),
+        wrist_camera=cfg.axol.wrist_camera,
+    )
     tree = UrdfTree.load(urdf)
     kin = ArmKinematics(tree)
     sources = {
@@ -2512,10 +3083,17 @@ async def run_robot_session(
     if work is None:
         work = root / time.strftime("%Y%m%dT%H%M%S")
         work.mkdir(parents=True, exist_ok=True)
-        resume.start(work, ident, software_version=_software_version())
+        resume.start(
+            work,
+            {**ident, "gripper": plan.held},
+            software_version=_software_version(),
+        )
     session_folder = work
 
     def on_saved(label: str) -> None:
+        if label == "A" and plan.held and not session.held_ok:
+            # Recording B is made the way A was: without the gripper step.
+            resume.update(session_folder, gripper=False)
         note_saved(root, session_folder, label)
 
     try:
@@ -2696,7 +3274,7 @@ def solve_recordings(
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot.identity import hub_serial
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from . import resume
     from .procedure import run
 
@@ -2720,10 +3298,25 @@ def solve_recordings(
     if tree is None:
         model = resolve_robot_model()
         gripper = resolve_gripper(cfg.axol.gripper)
-        tree = UrdfTree.load(camera_urdf_path(model, gripper=gripper))
+        tree = UrdfTree.load(
+            camera_urdf_path(
+                model,
+                gripper=gripper,
+                jelly=resolve_jelly_design(cfg.kinematics.jelly_design),
+                wrist_camera=cfg.axol.wrist_camera,
+            )
+        )
     collect = collect or collect_config()
     codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}
+    stance = None
+    if getattr(cfg, "stance_from_lidar", False):
+        stance = read_lidar(tree)
+        if stance is None:
+            say(
+                "The lidar gave no steady reading of how the robot stands. "
+                "Checking the recordings with the robot taken as standing straight."
+            )
     result = run(
         paths[-2],
         paths[-1],
@@ -2740,6 +3333,7 @@ def solve_recordings(
         },
         progress=say,
         keep_recordings=keep,
+        stance=stance,
     )
     if not keep and resume.load(folder) is not None:
         # The recordings are in the evidence package now.

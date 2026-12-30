@@ -9,6 +9,10 @@ Records teleoperation episodes from the VR controllers and the ZED cameras attac
   For the end-to-end workflow, see the [Data Collection guide](/operations/data-collection).
 </Tip>
 
+<Note>
+  If the service keeps Teleop ready, stop it before you start a session from a terminal: press **Stop** on **Teleop** in the control panel. A session started from the control panel stops it for you. See [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
+</Note>
+
 This command is configured through draccus. The robot and teleop settings live in the nested `robot_config` and `teleop_config` configs: cameras, per-joint gains, IK and the VR server. Set them with dotted flags or a whole-config file (see [Command configuration](/cli/configuration)). The table below lists the common flags. Every nested field is listed with its default in [Data Collection Config Parameters](/operations/data-collection-config).
 
 | Flag | Description |

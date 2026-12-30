@@ -660,6 +660,7 @@ class Axol(RobotBase):
             # new gains — hence this runs *before* the offsets are resolved
             # from the (post-reset) multi-turn reading.
             await apply_firmware_gains(arm, cold_joints.get(side, []))
+            await arm.recheck_joint_wraps(cold_joints.get(side, []))
             await arm.resolve_joint_offsets()
             # Python never calls Motor.enable() in production control, so run the
             # MyActuator capability detection (position/torque decode ranges)

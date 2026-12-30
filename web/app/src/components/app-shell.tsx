@@ -258,6 +258,7 @@ export function AppShell({
   safety,
   subNav,
   wide = false,
+  full = false,
   children,
 }: {
   title: string
@@ -278,6 +279,8 @@ export function AppShell({
   subNav?: { under: string; items: SubNavItem[] }
   /** Wider content column, for chart-heavy pages. */
   wide?: boolean
+  /** Content spans the whole window, for live robot views. Overrides `wide`. */
+  full?: boolean
   children: ReactNode
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -339,7 +342,7 @@ export function AppShell({
         <div
           className={cn(
             "safe-x mx-auto flex h-14 items-center gap-3 sm:h-16",
-            wide ? "max-w-6xl" : "max-w-5xl"
+            full ? "max-w-none" : wide ? "max-w-6xl" : "max-w-5xl"
           )}
         >
           <button
@@ -375,7 +378,7 @@ export function AppShell({
       <main
         className={cn(
           "safe-x mx-auto flex flex-col gap-6 py-6 pb-[max(2rem,env(safe-area-inset-bottom))]",
-          wide ? "max-w-6xl" : "max-w-5xl"
+          full ? "max-w-none" : wide ? "max-w-6xl" : "max-w-5xl"
         )}
       >
         {description && <p className="-mt-1 max-w-prose text-sm text-white/50">{description}</p>}

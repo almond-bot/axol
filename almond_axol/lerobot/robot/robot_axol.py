@@ -47,6 +47,7 @@ from ...robot.base import HardwareCleanupError
 from ...teleop.config import VRTeleopConfig
 from ...teleop.filter import TrapezoidalFilter
 from ...utils import affinity
+from ...utils.threadsafe import run_coroutine_threadsafe
 from .config_axol import AxolRobotConfig
 
 if TYPE_CHECKING:
@@ -1637,7 +1638,9 @@ class AxolRobot(Robot):
                 # Retain ownership until cancellation has drained as well:
                 # Future.result(timeout) alone leaves a late motor send alive.
                 dispatch = self._send_action_async(action)
-                future = asyncio.run_coroutine_threadsafe(dispatch, self._loop)
+                # Cancellable before it starts on Python 3.12 too: a timed-out
+                # action must never reach the arms later.
+                future = run_coroutine_threadsafe(dispatch, self._loop)
                 try:
                     return future.result(timeout=1.0)
                 except BaseException:
@@ -1673,7 +1676,9 @@ class AxolRobot(Robot):
             action = joint_transform(action)
 
         dispatch = self.send_action_async(action)
-        future = asyncio.run_coroutine_threadsafe(dispatch, self._loop)
+        # Cancellable before it starts on Python 3.12 too: a timed-out action
+        # must never reach the arms later.
+        future = run_coroutine_threadsafe(dispatch, self._loop)
         try:
             future.result(timeout=5.0 if is_cartesian else 1.0)
         except BaseException:

@@ -728,46 +728,6 @@ const TABS: WbTab[] = [
     drivesMotors: true,
   },
   {
-    key: "factory",
-    label: "Factory",
-    command: "tune.factory",
-    description:
-      "Calibrate friction and gravity for all 14 joints in one run, on both arms at " +
-      "the same time, working from the wrist inward. Then check the shoulder motors and correct any " +
-      "that push unevenly. Each fit is saved to this robot's " +
-      "calibration as it finishes. If the upload key (AXOL_SUPABASE_KEY) is set, " +
-      "the result is also uploaded to the cloud under the hub serial. The run " +
-      "takes about 1 hour.",
-    presets: {},
-    fields: [
-      { key: "arms", label: "Arms", type: "select", options: ["both", "left", "right"] },
-      {
-        key: "one_arm_at_a_time",
-        label: "One arm at a time",
-        type: "boolean",
-        hint: "Calibrate the left arm, then the right arm. This takes about 1.5 hours.",
-      },
-      {
-        key: "velocities",
-        label: "Velocities (°/s)",
-        type: "text",
-        placeholder: "1 2 3 5 8 15 30",
-        width: "w-44",
-        hint: "Fewer velocities make the run faster and the friction fit coarser.",
-      },
-      {
-        key: "hub_serial",
-        label: "Hub serial",
-        type: "text",
-        placeholder: "auto-detect",
-        width: "w-52",
-        hint: "Robot ID for the cloud upload. Leave empty to use the attached hub's serial.",
-      },
-    ],
-    required: [],
-    drivesMotors: true,
-  },
-  {
     key: "motor",
     label: "Motor",
     command: "tune.motor",

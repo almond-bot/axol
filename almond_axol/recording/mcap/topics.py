@@ -39,12 +39,15 @@ FIXED_TOPICS: tuple[str, ...] = (
     "/ee_target/right",
     "/teleop/left/pose",
     "/teleop/right/pose",
+    "/teleop/head/pose",
     "/teleop/joy",
     "/base/odom",
     "/base/wheel_states",
     "/base/lift",
     "/base/command",
     "/base/cmd_vel",
+    "/head/joint_states",
+    "/head/joint_command",
 )
 CAMERA_TOPICS = ("video", "camera_info")
 

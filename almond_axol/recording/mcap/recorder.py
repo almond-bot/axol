@@ -247,6 +247,8 @@ class McapSession:
                 calibration_dir=Path(config["calibration_dir"]),
                 gripper=config.get("gripper"),
                 software_version=str(config.get("software_version") or ""),
+                head=bool(config.get("motorized_head", False)),
+                robot_serial=config.get("robot_serial") or None,
             )
         except BaseException:
             for reader in readers.values():
@@ -640,6 +642,7 @@ class McapSession:
             "gripper": config.get("gripper") or "",
             **finger_metadata(scene.finger),
             "jelly": "yes" if (scene.jelly_wheels or scene.jelly_lift) else "no",
+            "motorized_head": "yes" if config.get("motorized_head") else "no",
             "software_version": config.get("software_version") or "",
             "hostname": config.get("hostname") or socket.gethostname(),
             "compute_serial": self.compute_serial,
@@ -837,6 +840,9 @@ def calibration_metadata(
             f"{renamed.get(child, child)}={src}" for child, src in sources.items()
         ),
         "urdf_sha256": scene.urdf_sha256,
+        # The measured shift of the upper body on Jelly in the transforms
+        # written (m, x and y), on top of the URDF; zeros when none is used.
+        "body_on_jelly_m": json.dumps(list(scene.body_on_jelly_m)),
         # The calibration file's joint offsets added to every arm joint
         # position written (rad, by /joint_states name), so raw readings can
         # be recovered; "{}" when none were added.

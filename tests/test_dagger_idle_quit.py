@@ -44,6 +44,7 @@ class ScriptedTerminal(DaggerStdinControl):
 
 def test_idle_quit_wins_over_simultaneous_vr_record():
     teleop = Mock()
+    teleop.head = None
     teleop.get_teleop_events.return_value = {"start_recording": True}
     robot, home = Mock(), Mock()
     control = ScriptedTerminal("idle_q", [])
@@ -60,6 +61,7 @@ def test_idle_quit_wins_over_simultaneous_vr_record():
 
 def test_idle_teleop_remains_live_until_quit():
     teleop = Mock()
+    teleop.head = None
     teleop.get_teleop_events.return_value = {}
     teleop.consume_idle_reset.return_value = False
     teleop.teleop_engaged = True
@@ -133,6 +135,7 @@ def test_remote_collector_quit_lifecycle(tmp_path, mode, should_park):
     events = []
     control = ScriptedTerminal(mode, events)
     robot, reset, policy, teleop, recorder, worker = (Mock() for _ in range(6))
+    teleop.head = None
     robot._left_pos_keys = ["left_joint.pos"]
     robot._right_pos_keys = ["right_joint.pos"]
     robot.positions = ([0.2], [-0.2])
@@ -238,6 +241,7 @@ def test_idle_teleop_carries_box_spring_caps_and_lifts_them_on_return():
 
     caps = {Joint.SHOULDER_2: 4.0}
     teleop = Mock()
+    teleop.head = None
     teleop.get_teleop_events.return_value = {}
     teleop.consume_idle_reset.return_value = False
     teleop.teleop_engaged = True
@@ -257,6 +261,7 @@ def test_idle_teleop_carries_box_spring_caps_and_lifts_them_on_return():
 
 def test_spring_caps_apply_only_on_change():
     teleop = Mock()
+    teleop.head = None
     teleop.spring_caps.return_value = None
     robot = Mock()
     caps = collect_dagger._SpringCaps(robot, teleop)

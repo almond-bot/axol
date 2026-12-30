@@ -1,0 +1,21 @@
+---
+title: "nav.history"
+description: "List the changes Axol made to a map while navigating, and undo them."
+---
+
+Lists the changes Axol made to a saved map while it drove on it, and the map's saved earlier versions. Axol changes a map only when **Keep maps up to date** is on. See [Keep the map up to date](/guides/navigation#keep-the-map-up-to-date).
+
+```bash
+axol nav.history office
+axol nav.history office --undo
+axol nav.history office --restore 20261211-140503
+```
+
+| Option | What it does |
+|---|---|
+| `--undo` | Put back the version from before the newest change. |
+| `--restore VERSION` | Put back a saved version. The list shows each version's name. |
+
+Stop navigation on the map before you undo or restore. Putting back a version saves the current map as a version first, so you can undo that too.
+
+The last 5 versions are kept in `~/.almond/maps/NAME/versions/`.

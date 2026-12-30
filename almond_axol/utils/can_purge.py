@@ -44,6 +44,7 @@ from ..constants import (
     CAN_BASE,
     CAN_BRINGUP_SCRIPT,
     CAN_CHEST,
+    CAN_HEAD,
     CAN_LEFT,
     CAN_MANTIS_LEFT,
     CAN_MANTIS_RIGHT,
@@ -66,6 +67,7 @@ _PURGEABLE_INTERFACES = (
     CAN_RIGHT,
     CAN_BASE,
     CAN_CHEST,
+    CAN_HEAD,
     CAN_MANTIS_LEFT,
     CAN_MANTIS_RIGHT,
 )

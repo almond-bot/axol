@@ -92,6 +92,7 @@ class StartPoseCheckTest(unittest.TestCase):
 class TeleopStartupRefusalTest(unittest.IsolatedAsyncioTestCase):
     async def test_far_arms_are_refused_before_the_ik_worker_starts(self) -> None:
         teleop = object.__new__(VRTeleop)
+        teleop._config = SimpleNamespace(start_motors=True)
         teleop._vr_server = SimpleNamespace(enable=AsyncMock(), disable=AsyncMock())
         teleop._vr_thread = None
         teleop._vr_loop = None
@@ -127,6 +128,7 @@ class TeleopStartupRefusalTest(unittest.IsolatedAsyncioTestCase):
         # them held up): the refusal must not turn the motors off beneath
         # them, so the startup teardown releases the robot still holding.
         teleop = object.__new__(VRTeleop)
+        teleop._config = SimpleNamespace(start_motors=True)
         teleop._vr_server = SimpleNamespace(enable=AsyncMock(), disable=AsyncMock())
         teleop._vr_thread = None
         teleop._vr_loop = None

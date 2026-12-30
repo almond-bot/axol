@@ -828,6 +828,9 @@ class ZedSdkStereoCamera:
         zed = sl.Camera()
         init_params = sl.InitParameters()
         init_params.set_from_serial_number(self.config.serial)
+        # The image as the sensor sees it, never turned by gravity (the SDK's
+        # Auto default decides at open, from the camera's pose).
+        init_params.camera_image_flip = sl.FLIP_MODE.OFF
         resolution = self.config.resolution_name()
         if resolution is not None:
             init_params.camera_resolution = getattr(sl.RESOLUTION, resolution)

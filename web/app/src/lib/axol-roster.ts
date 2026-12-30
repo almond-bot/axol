@@ -15,7 +15,7 @@ export interface Character {
   stats: { label: string; value: number; reading: string }[]
 }
 
-const LIFT_MAX_MM = 680
+const LIFT_MAX_MM = 610
 
 export const ROSTER: Record<AxolModel, Character> = {
   classic: {
@@ -64,7 +64,7 @@ export const ROSTER: Record<AxolModel, Character> = {
     kind: "Mobile base",
     pitch: "Axol on a powered mobile base with a lift. Used automatically when Jelly is attached.",
     stats: [
-      { label: "Lift", value: 1, reading: "680 mm" },
+      { label: "Lift", value: 1, reading: "610 mm" },
       { label: "Mobility", value: 1, reading: "Drives" },
     ],
   },

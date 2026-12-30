@@ -6,7 +6,8 @@
   and ``<camera>/camera_info``, both stamped with the exposure time;
 - 240 Hz joint ring rows -> ``/joint_states``, the arm joints on ``/tf``,
   and the measured end-effector poses, each with the calibration file's
-  joint offsets added (see :func:`.mounts.joint_offsets`);
+  joint offsets added (see :func:`.mounts.joint_offsets`) and its arm mounts
+  in the arms' first joints (:func:`.mounts.mounted_joints`);
 - 120 Hz tick ring rows -> ``/joint_command`` and the commanded end-effector
   poses, with the same offsets added so commands and states are in the same
   terms, and the headset input, and Jelly's odometry, wheels, lift and drive
@@ -26,8 +27,10 @@ from typing import Any
 
 import numpy as np
 
+from ...robot.head import AXES as HEAD_AXES
+from ...robot.head import JOINT_NAMES as HEAD_JOINT_NAMES
 from . import messages
-from .mounts import EpisodeFrames, joint_offsets, resolve
+from .mounts import EpisodeFrames, joint_offsets, mounted_joints, resolve
 from .odometry import XDriveOdometry
 from .rings import (
     JOINT_NAMES,
@@ -166,14 +169,19 @@ class EpisodeRecording:
             for s, side in enumerate(SIDES):
                 for i, name in enumerate(scene.arm_joints[side]):
                     self._offsets[s * _N + i] = self.joint_offsets.get(name, 0.0)
-        self._arm_tf = [scene.tree.joints[n] for n in scene.arm_tf_joints()]
+        # The arms' first joints with the calibration's arm mounts in their
+        # origins, so /tf and the end-effector poses match Teleop's model.
+        mounted = mounted_joints(scene, self.frames)
+        self._arm_tf = [
+            mounted.get(n, scene.tree.joints[n]) for n in scene.arm_tf_joints()
+        ]
         self._arm_tf_frames = [
             (self.frame(j.parent), self.frame(j.child)) for j in self._arm_tf
         ]
         self._ee_links = scene.ee_links()
         self._ee_base = scene.ee_base()
         self._ee_paths = {
-            side: scene.tree.path(self._ee_base, link)
+            side: [mounted.get(j.name, j) for j in scene.tree.path(self._ee_base, link)]
             for side, link in self._ee_links.items()
         }
         # /ee_pose and /ee_target are at the TCP (the SDK's tool point), not
@@ -217,6 +225,8 @@ class EpisodeRecording:
         self._cmd_wheels: tuple[float, ...] | None = None
         self._vr_key: float | None = None
         self._base_command_id: float | None = None
+        self._head_t: float | None = None
+        self._head_command_id: float | None = None
         self.imu_samples: dict[str, int] = {}
         self._imu_last: dict[str, float] = {}
         # Application times from the joint feed: per arm, target seq -> perf.
@@ -620,6 +630,7 @@ class EpisodeRecording:
                     )
         self._teleop(row, ts)
         self._jelly(row, ts)
+        self._head(row, ts)
 
     def _teleop(self, row: np.ndarray, tick_ts: float) -> None:
         seq = self._col(row, "vr.seq")
@@ -639,6 +650,14 @@ class EpisodeRecording:
                 f"/teleop/{side}/pose",
                 "geometry_msgs/PoseStamped",
                 messages.pose_stamped(stamp, self.frame(VR_FRAME), pose),
+                stamp,
+            )
+        gaze = [self._col(row, f"vr.head.{axis}") for axis in POSE_AXES]
+        if all(math.isfinite(v) for v in gaze):
+            self.file.write(
+                "/teleop/head/pose",
+                "geometry_msgs/PoseStamped",
+                messages.pose_stamped(stamp, self.frame(VR_FRAME), gaze),
                 stamp,
             )
         axes = [self._col(row, f"vr.{name}") for name in VR_AXES]
@@ -744,6 +763,51 @@ class EpisodeRecording:
                     ),
                     stamp,
                 )
+
+    def _head(self, row: np.ndarray, tick_ts: float) -> None:
+        """The motorized head's readings and setpoints, one message each."""
+        names = [HEAD_JOINT_NAMES[axis] for axis in HEAD_AXES]
+
+        def pair(suffix: str) -> list[float]:
+            return [self._col(row, f"head.{axis}{suffix}") for axis in HEAD_AXES]
+
+        t = self._col(row, "head.t")
+        if math.isfinite(t) and (
+            self._head_t is None or abs(t - self._head_t) > _SAME_SAMPLE_S
+        ):
+            position = pair("")
+            if all(math.isfinite(v) for v in position):
+                self._head_t = t
+                stamp = self.stamp(t)
+                self.file.write(
+                    "/head/joint_states",
+                    "sensor_msgs/JointState",
+                    messages.joint_state(
+                        stamp, names, position, pair("_vel"), pair("_trq")
+                    ),
+                    stamp,
+                )
+                if self.scene.head:
+                    joints = [self.scene.tree.joints[n] for n in names]
+                    values = dict(zip(names, position, strict=True))
+                    self.file.write(
+                        "/tf",
+                        "tf2_msgs/TFMessage",
+                        messages.tf_message(self._transforms(stamp, joints, values)),
+                        stamp,
+                    )
+        command_id = self._col(row, "head.cmd_id")
+        if math.isfinite(command_id) and command_id != self._head_command_id:
+            self._head_command_id = command_id
+            issued = self._col(row, "head.cmd_t")
+            stamp = self.stamp(issued if math.isfinite(issued) else tick_ts)
+            target = [self._col(row, f"head.cmd_{axis}") for axis in HEAD_AXES]
+            self.file.write(
+                "/head/joint_command",
+                "sensor_msgs/JointState",
+                messages.joint_state(stamp, names, target),
+                stamp,
+            )
 
     def _wheel_sample(
         self, t: float, positions: np.ndarray, speeds: np.ndarray

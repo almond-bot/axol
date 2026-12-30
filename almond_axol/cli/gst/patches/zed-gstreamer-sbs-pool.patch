@@ -1,0 +1,21 @@
+diff --git a/gst-zed-src/gstzedsrc.h b/gst-zed-src/gstzedsrc.h
+index c3bed13..9b7f658 100644
+--- a/gst-zed-src/gstzedsrc.h
++++ b/gst-zed-src/gstzedsrc.h
+@@ -209,8 +209,14 @@ struct _GstZedSrc {
+     gpointer depth_img;          // sl::Mat *
+ 
+ #if defined(SL_ENABLE_ADVANCED_CAPTURE_API) && defined(HAVE_NVBUFSURFTRANSFORM)
+-    // Reusable destination surfaces for NV12 stereo side-by-side composition
+-#define GST_ZEDSRC_STEREO_SBS_POOL_SIZE 4
++    // Reusable destination surfaces for NV12 stereo side-by-side composition.
++    // Axol: 16 slots, not 4. With every slot held downstream the element
++    // makes a surface for that one frame and destroys it afterwards, and the
++    // composite into a later one-frame surface faults the GPU on a Jetson
++    // Thor (Xid 31, MMU fault) while the SDK computes depth. A slot's surface
++    // is only made the first time the slot is needed, so the spare ones cost
++    // nothing.
++#define GST_ZEDSRC_STEREO_SBS_POOL_SIZE 16
+     gpointer stereo_sbs_pool[GST_ZEDSRC_STEREO_SBS_POOL_SIZE];
+     gint stereo_sbs_pool_in_use[GST_ZEDSRC_STEREO_SBS_POOL_SIZE];
+     guint32 stereo_sbs_pool_width;

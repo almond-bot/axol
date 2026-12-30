@@ -293,7 +293,7 @@ its hub, a motor/gearbox/end-effector changed, or friction looks wrong.
 ```bash
 axol tune.factory                    # both arms at the same time, ~1 h
 axol tune.factory --keep-gravity     # if the panel settings hold link mass/CoM
-axol tune.factory --arms left        # one arm (~45 min)
+axol tune.factory --arms left        # one arm (~50 min)
 ```
 
 Preconditions: Phase 0 clean, nothing else on the buses, arms hanging at
@@ -309,14 +309,26 @@ Output to expect and how to read it:
 - Per joint a scorecard `speed / measured / fit`. Fit within ~10% at
   2–15 °/s is good; low at 1 °/s and high at 30 °/s is normal (the runtime
   law smooths friction through zero and can't fall with speed).
-- `! Gravity fit rejected: … CoM shift … mm` is **benign**: the fit moves one
-  link's CoM with its mass fixed, so a light link can't absorb a small
-  load error. The gravity model plus `Fo` stays within ~0.3 Nm.
+- `Gravity: this joint's sweep alone can't tell which link the load is on` is
+  normal. The whole-arm fit from the held poses at the end sets every link's
+  mass / CoM and every motor's torque offset (`fo`) together, and is kept
+  whenever it predicts held-out poses better. `! Large change: …` is saved
+  too: ask whether something touched the arm. `--held-poses-only` repeats
+  just that step (~5 min).
 - Stop and investigate on: `! return to rest did not complete`, a joint
   that moves differently from its neighbours, any guard/limit message.
 - The friction and gravity sweeps have **no tracking guard** and go to the joint
   limits: clear space, e-stop in hand, Ctrl-C **once** (a second one aborts
   the return home and leaves the arm holding).
+
+Last, each arm holds 18 poses from its sweeps and fits all its links'
+gravity at once (`Whole-arm gravity fit saved.` or `not saved: …`), then
+prints `Accuracy check: PASS/FAIL`: the predicted resting error per joint
+(degrees) and at the gripper (mm, pass ≤ 1 mm), plus what friction can
+add. A FAIL after a saved fit usually means the wrist load is wrong: ask
+what is mounted and its weighed mass, enter it, run again.
+`axol tune.gravity-refit` (no motion) refits from the settles logged in
+normal use.
 
 Afterwards 🔍 `can_trace.py summary ~/factory.log` should be quiet apart
 from transients. Results are in `~/.almond/calibration.json` (and uploaded
