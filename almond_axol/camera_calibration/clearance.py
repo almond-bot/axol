@@ -1,10 +1,13 @@
 """What the arms keep clear of during the calibration's own moves: the table
-top and the robot's body (its column, lift plate and head with its camera).
+top, the robot's body (its column, lift plate and head with its camera) and,
+once the board has been taped on one, the wall in front of the robot.
 
 Every arm part is its URDF ``<ik_collision>`` cylinder covered by a chain of
 spheres along its axis, so gaps are measured from the parts' surfaces, not
 their joint centres. The body parts are their URDF boxes. The table is a
-plane at ``table_z`` in ``root``.
+plane at ``table_z`` in ``root``. A wall is the plane of the board taped on
+it: every arm part keeps in front of it (on the robot's side), as above the
+table.
 
 A part that rests closer to a body part than the margin (the upper arm
 hangs next to the column) only has to keep its rest gap less 1 cm there.
@@ -16,7 +19,7 @@ from __future__ import annotations
 
 import math
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -26,6 +29,10 @@ from ..recording.mcap.urdf_tree import rpy_matrix
 # Gaps (m) to the table: every arm part's surface, and the tool point.
 TABLE_PARTS_M = 0.10
 TABLE_TOOL_M = 0.06
+# Gaps (m) to a wall in front of the robot: every arm part's surface, and the
+# tool point. The same as to the table.
+WALL_PARTS_M = TABLE_PARTS_M
+WALL_TOOL_M = TABLE_TOOL_M
 # Gap (m) from every arm part's surface to the head (camera and mount), and
 # to the rest of the body.
 HEAD_M = 0.10
@@ -111,9 +118,22 @@ def shapes(xml: str) -> dict[str, list[Sphere | Box]]:
     return out
 
 
+def wall_planes(boards: Sequence[np.ndarray]) -> list[tuple[np.ndarray, np.ndarray]]:
+    """``(point, normal)`` for each board on a wall (its pose in root): the
+    board's plane, its normal out of the printed side, toward the robot."""
+    return [
+        (np.asarray(b, float)[:3, 3].copy(), -np.asarray(b, float)[:3, 2].copy())
+        for b in boards
+    ]
+
+
 class Clearance:
-    """An arm pose's gaps to the table and the body, against what each part
-    needs."""
+    """An arm pose's gaps to the table, the body and any walls, against what
+    each part needs.
+
+    ``walls`` are boards taped on a wall, each as its pose in ``root``: see
+    :func:`wall_planes`.
+    """
 
     def __init__(
         self,
@@ -124,6 +144,9 @@ class Clearance:
         table_tool_m: float = TABLE_TOOL_M,
         head_m: float = HEAD_M,
         body_m: float = BODY_M,
+        walls: Sequence[np.ndarray] = (),
+        wall_parts_m: float = WALL_PARTS_M,
+        wall_tool_m: float = WALL_TOOL_M,
     ) -> None:
         self.kin = kin
         self.tree = kin.tree  # type: ignore[attr-defined]
@@ -131,6 +154,9 @@ class Clearance:
         self.table_z = table_z
         self.table_parts_m = table_parts_m
         self.table_tool_m = table_tool_m
+        self.walls = wall_planes(walls)
+        self.wall_parts_m = wall_parts_m
+        self.wall_tool_m = wall_tool_m
         found = shapes(self.tree.xml)
         # The body's boxes in the base frame, each with its margin.
         self.body: list[tuple[np.ndarray, np.ndarray, float]] = []
@@ -233,26 +259,50 @@ class Clearance:
             float(np.min(body)) if body.size else np.inf,
         )
 
+    def wall_gap(self, side: str, q: Mapping[str, float]) -> float:
+        """The smallest gap to any wall less what it needs (m); inf without
+        walls. Non-negative means clear."""
+        if not self.walls:
+            return np.inf
+        centers = self._centers(side, q)
+        radii = self._radius[side]
+        tool = self.kin.tcp(side, q)[:3, 3]  # type: ignore[attr-defined]
+        worst = np.inf
+        for point, normal in self.walls:
+            parts = (centers - point) @ normal - radii - self.wall_parts_m
+            tip = float((tool - point) @ normal) - self.wall_tool_m
+            worst = min(worst, float(np.min(parts)) if len(parts) else np.inf, tip)
+        return float(worst)
+
     def margin(self, side: str, q: Mapping[str, float]) -> float:
-        """The smallest of :meth:`gaps`: non-negative means clear."""
-        return min(self.gaps(side, q))
+        """The smallest of :meth:`gaps` and :meth:`wall_gap`: non-negative
+        means clear."""
+        return min(*self.gaps(side, q), self.wall_gap(side, q))
 
 
 class TableClearance:
-    """The table only, measured at the wrist links' origins (6 cm) and the
-    tool point (3 cm): the sim's synthetic sessions."""
+    """The table (and any walls) only, measured at the wrist links' origins
+    (6 cm) and the tool point (3 cm): the sim's synthetic sessions."""
 
-    def __init__(self, kin: object, table_z: float) -> None:
+    def __init__(
+        self, kin: object, table_z: float, walls: Sequence[np.ndarray] = ()
+    ) -> None:
         self.kin = kin
         self.table_z = table_z
+        self.walls = wall_planes(walls)
 
     def margin(self, side: str, q: Mapping[str, float]) -> float:
         tree = self.kin.tree  # type: ignore[attr-defined]
         base = self.kin.base  # type: ignore[attr-defined]
-        gaps = [
-            tree.fk(base, link, q)[2, 3] - self.table_z - 0.06
+        links = [
+            tree.fk(base, link, q)[:3, 3]
             for link in (f"{side}_w0", f"{side}_w1", f"{side}_w2", f"{side}_gripper")
             if tree.has_link(link)
         ]
-        gaps.append(self.kin.tcp(side, q)[2, 3] - self.table_z - 0.03)  # type: ignore[attr-defined]
+        tool = self.kin.tcp(side, q)[:3, 3]  # type: ignore[attr-defined]
+        gaps = [p[2] - self.table_z - 0.06 for p in links]
+        gaps.append(tool[2] - self.table_z - 0.03)
+        for point, normal in self.walls:
+            gaps += [float((p - point) @ normal) - 0.06 for p in links]
+            gaps.append(float((tool - point) @ normal) - 0.03)
         return float(min(gaps))

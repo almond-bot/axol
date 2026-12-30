@@ -654,6 +654,136 @@ class ParkTeardownTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(robot.released)
 
 
+class _GuardedRobot(_FakeRobot):
+    """A driver whose step guard drops every command: the arms stay where
+    they are, as when a park is planned from a pose the arms are not at."""
+
+    async def motion_control(self, *, left: np.ndarray, right: np.ndarray) -> None:
+        self.commands.append(np.asarray(left, dtype=np.float32))
+
+
+class ParkArrivalTest(unittest.IsolatedAsyncioTestCase):
+    """A park is done when the arms are at its pose, not when its commands
+    played out."""
+
+    def setUp(self) -> None:
+        for name in ("PARK_TIMEOUT_S", "PARK_ZERO_TIMEOUT_S"):
+            patcher = mock.patch.object(teleop_module, name, _TEST_PARK_TIMEOUT_S)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _session(self, robot: _FakeRobot, **kwargs: object) -> VRTeleop:
+        session = _teleop(robot, **kwargs)
+        self.addCleanup(_stop_ik_thread, session)
+        return session
+
+    async def test_a_park_the_arms_never_followed_keeps_the_motors_on(self) -> None:
+        robot = _GuardedRobot()
+        session = self._session(robot)
+        _leave_rest(session)
+
+        with self.assertLogs(teleop_module._logger, level="WARNING") as logs:
+            await session.disable()
+
+        self.assertTrue(robot.commands, "the park sent nothing")
+        np.testing.assert_allclose(robot.left.positions[:7], _RAISED)
+        self.assertFalse(robot.disabled, "the arms were dropped from where they are")
+        self.assertTrue(robot.released)
+        self.assertTrue(
+            any("did not reach the park pose" in line for line in logs.output),
+            logs.output,
+        )
+
+    async def test_arms_measured_off_rest_return_to_rest_first(self) -> None:
+        # The core thinks the arms are home (another source moved them):
+        # the measured joints decide, so the park starts with the rest leg.
+        robot = _FakeRobot()
+        session = self._session(robot, park_to_zero=False)
+        session._core._rest_target = np.full(14, _REST, dtype=np.float32)  # noqa: SLF001
+        self.assertTrue(session._core.at_rest)  # noqa: SLF001
+
+        held = await session._park_arms()  # noqa: SLF001
+
+        self.assertFalse(held)
+        self.assertTrue(_visited(robot, _REST))
+        np.testing.assert_allclose(robot.left.positions[:7], _REST, atol=1e-3)
+
+    async def test_arms_measured_at_rest_are_not_moved(self) -> None:
+        robot = _FakeRobot()
+        robot.left.positions[:7] = _REST
+        robot.right.positions[:7] = _REST
+        session = self._session(robot, park_to_zero=False)
+        session._core._rest_target = np.full(14, _REST, dtype=np.float32)  # noqa: SLF001
+
+        await session._park_arms()  # noqa: SLF001
+
+        self.assertEqual(robot.commands, [])
+
+    def test_arrived_checks_every_joint_of_each_arm_read(self) -> None:
+        core = mock.Mock(rest_target=np.full(14, _REST, dtype=np.float32))
+        at = np.zeros(8)
+        off = np.zeros(8)
+        off[3] = 0.5
+        self.assertTrue(shutdown.arrived(core, "zero", lambda: (at, at)))
+        self.assertFalse(shutdown.arrived(core, "zero", lambda: (at, off)))
+        self.assertTrue(shutdown.arrived(core, "zero", lambda: (at, None)))
+        self.assertFalse(shutdown.arrived(core, "zero", lambda: (None, None)))
+        rest = np.full(8, _REST)
+        self.assertTrue(shutdown.arrived(core, "rest", lambda: (rest, rest)))
+        self.assertFalse(
+            shutdown.arrived(mock.Mock(rest_target=None), "rest", lambda: (rest, rest))
+        )
+        self.assertFalse(
+            shutdown.arrived(core, "zero", lambda: (np.full(8, np.nan), at))
+        )
+
+        def broken() -> tuple[np.ndarray, np.ndarray]:
+            raise RuntimeError("no telemetry")
+
+        self.assertFalse(shutdown.arrived(core, "zero", broken))
+
+
+class MotorsOffWithThePageHoldingTest(unittest.IsolatedAsyncioTestCase):
+    """The Motors switch turned off while the page holds the arms at a pose
+    it moved them to: the park takes them over from that pose."""
+
+    def setUp(self) -> None:
+        for name in ("PARK_TIMEOUT_S", "PARK_ZERO_TIMEOUT_S"):
+            patcher = mock.patch.object(teleop_module, name, _TEST_PARK_TIMEOUT_S)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def test_the_page_keeps_its_hold_until_the_motors_are_off(self) -> None:
+        robot = _FakeRobot()
+        session = _teleop(robot)
+        self.addCleanup(_stop_ik_thread, session)
+        robot.connect = mock.AsyncMock()  # type: ignore[attr-defined]
+        calls: list[str] = []
+        arbiter = mock.Mock()
+        arbiter.cancel.side_effect = lambda: calls.append("cancel")
+        arbiter.sync_needed.return_value = True
+        arbiter.release_page_arms.side_effect = lambda: calls.append("release")
+        # Past the handover the core's output goes out as is.
+        arbiter.arm_output.side_effect = lambda left, right: (left, right)
+        session._arbiter = arbiter  # noqa: SLF001
+        disable = robot.disable
+
+        async def _disable() -> None:
+            calls.append("disable")
+            await disable()
+
+        robot.disable = _disable  # type: ignore[method-assign]
+        session._any_motor_holding = mock.AsyncMock(return_value=False)  # noqa: SLF001
+
+        await session._turn_motors_off()  # noqa: SLF001
+
+        self.assertEqual(calls, ["cancel", "disable", "release"])
+        # The core knew the arms were away, so the park went through rest.
+        self.assertTrue(_visited(robot, _REST))
+        np.testing.assert_allclose(robot.commands[-1][:7], 0.0, atol=1e-5)
+        self.assertTrue(robot.disabled)
+
+
 class ArmsReportingTest(unittest.TestCase):
     """The liveness check the LeRobot flows' teardown park starts from."""
 

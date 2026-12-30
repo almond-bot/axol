@@ -99,8 +99,18 @@ class CommandDef:
         settings_like: str | None = None,
         module: str = "almond_axol",
         section: str | None = None,
+        alias_of: str | None = None,
+        hidden: bool = False,
         form_fields: Mapping[str, Mapping[str, Any]] | None = None,
+        beside_teleop: bool = False,
+        needs_lidar: bool = False,
     ) -> None:
+        # Runs while Teleop runs, and needs it: the command only reads what
+        # Teleop's server sends (the 3D scene, the lidar map), so nothing is
+        # stopped for it and it takes no hardware.
+        self.beside_teleop = beside_teleop
+        # Offered only where a lidar is set up (``axol lidar.setup``).
+        self.needs_lidar = needs_lidar
         self.id = id
         self.cli = cli
         self.label = label
@@ -229,6 +239,11 @@ class CommandDef:
         # "tuning" (the tuning workbench's suites, on the same tab).
         # Meaningless outside that category; leave it None there.
         self.section = section
+        # Another command's id this one is an old name for: starting it starts
+        # that command (the runner maps the id and the args, see
+        # ``serve.runner``). ``hidden`` keeps it off the panel's tiles.
+        self.alias_of = alias_of
+        self.hidden = hidden
         # A command whose form shows only these keys, each as a top-level
         # field with the given overrides (label, help, required). Every other
         # field keeps its default, or comes from the shared settings the
@@ -358,14 +373,14 @@ def _waypoints_run() -> Callable[..., Any]:
     return _run
 
 
-def _jog() -> type:
-    from ..cli.jog import JogCmdConfig
+def _sensors() -> type:
+    from ..cli.sensors import SensorsCmdConfig
 
-    return JogCmdConfig
+    return SensorsCmdConfig
 
 
-def _jog_run() -> Callable[..., Any]:
-    from ..cli.jog import _run
+def _sensors_run() -> Callable[..., Any]:
+    from ..cli.sensors import _run
 
     return _run
 
@@ -450,11 +465,11 @@ COMMANDS: dict[str, CommandDef] = {
     "teleop": CommandDef(
         "teleop",
         "teleop",
-        "Teleoperation",
-        "Drive Axol from a VR headset, along with Jelly's wheels and lift when Jelly "
-        "is attached. Turn on sim to preview in the browser without hardware. "
-        "With Mantis, the triggers open and close the grippers, and nothing is "
-        "tracked.",
+        "Teleop",
+        "Drive Axol from the control panel, the agent page or a VR headset, along with Jelly's "
+        "wheels and lift when Jelly is attached. Turn on sim to try it in the "
+        "browser without hardware. With Mantis, the triggers open and close the "
+        "grippers, and nothing is tracked.",
         "Operate",
         "draccus",
         _teleop,
@@ -512,29 +527,44 @@ COMMANDS: dict[str, CommandDef] = {
             "speed_scale": {"widget": "slider", "min": 0.1, "max": 1.0, "step": 0.05}
         },
     ),
+    # Jog's old id: Teleop drives from its page now. Starting ``jog`` starts
+    # ``teleop`` with the same args, so saved commands and older panels work.
     "jog": CommandDef(
         "jog",
         "jog",
-        "Jog",
-        "Move a gripper to a pose you drag in 3D, raise or lower the lift, and "
-        "drive Jelly, all from the Jog page. Turn on sim to jog a simulated Axol.",
+        "Teleop",
+        "Drive Axol from the control panel, the agent page or a VR headset.",
         "Operate",
         "draccus",
-        _jog,
+        _teleop,
         sim_capable=True,
-        entrypoint=_jog_run,
-        sim_flag="sim",
-        # The Jog page shows the cameras' live video, streamed like teleop's
-        # (from the camera settings' stream branch).
+        entrypoint=_teleop_run,
+        execution="async",
         camera_mode="teleop",
         streams_video=True,
-        # Arm gains and channels are the robot's shared settings, the same
-        # ones gravity compensation and waypoints use.
-        settings_like="gravity-comp",
-        # The Robot tab's "Axol arms" switch (settings ``robot.arms``), as for
-        # teleop: off jogs just Jelly, with no Axol connection needed.
+        sim_flag="sim",
+        settings_like="teleop",
         arms_flag="arms",
+        uses_headset=True,
         per_run_fields=("sim",),
+        alias_of="teleop",
+        hidden=True,
+    ),
+    "sensors": CommandDef(
+        "sensors",
+        "sensors",
+        "Sensors",
+        "Stream the cameras to the Sensors page, next to the lidar and the "
+        "live map. Nothing moves.",
+        "Operate",
+        "draccus",
+        _sensors,
+        entrypoint=_sensors_run,
+        # Opens only the cameras: the motors' idle telemetry keeps streaming
+        # and no motor-fault gate applies.
+        uses_can_bus=False,
+        camera_mode="teleop",
+        streams_video=True,
     ),
     "collect-data": CommandDef(
         "collect-data",
@@ -784,11 +814,12 @@ COMMANDS: dict[str, CommandDef] = {
         "tune.factory",
         "Factory calibration",
         "Measure friction and gravity for all 14 joints, on both arms at the same "
-        "time, starting at the wrists. Takes about 50 minutes. Run it before Joint "
-        "Tracker calibration. On "
-        "Axol on Jelly, Jelly's wheels are held in place. The result is saved to "
-        "this robot's calibration, and uploaded to the cloud when an upload key is "
-        "set.",
+        "time, starting at the wrists. Then each arm holds a few poses and the "
+        "run reports how accurately it holds a pose. Last, it checks the shoulder "
+        "motors and corrects any that push unevenly. Takes about 1 hour. Run "
+        "it before Joint Tracker calibration. On Axol on Jelly, Jelly's wheels are "
+        "held in place until the motor check. The result is saved to this robot's "
+        "calibration, and uploaded to the cloud when an upload key is set.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..cli.tune.factory"),
@@ -798,6 +829,16 @@ COMMANDS: dict[str, CommandDef] = {
         section="calibration",
         form_fields={
             "arms": {"label": "Arms"},
+            "joints": {
+                "label": "Joints",
+                "help": "Calibrate only these joints, for example to finish a run "
+                "that stopped: shoulder_2 shoulder_1. Leave empty for all seven.",
+            },
+            "held_poses_only": {
+                "label": "Held poses only",
+                "help": "Skip the joint sweeps. Each arm holds a few poses and "
+                "the run fits its gravity model. Takes about 5 minutes.",
+            },
             "velocities": {
                 "label": "Velocities (°/s)",
                 "help": "Fewer velocities make the run faster and the friction "
@@ -809,6 +850,89 @@ COMMANDS: dict[str, CommandDef] = {
                 "attached hub's serial.",
             },
         },
+    ),
+    "tune.gravity-refit": CommandDef(
+        "tune.gravity-refit",
+        "tune.gravity-refit",
+        "Refit gravity",
+        "Improve how well the arms hold a pose, from the moves you made since the "
+        "last calibration. Nothing moves. Needs at least 20 moves per arm.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.tune.gravity_refit"),
+        requires_hardware=False,
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="calibration",
+        form_fields={
+            "arms": {"label": "Arms"},
+            "save": {
+                "label": "Save the result",
+                "help": "Saves the new fit if it is better than the current one. "
+                "Off, the run only reports.",
+            },
+        },
+    ),
+    "calibration.lidar": CommandDef(
+        "calibration.lidar",
+        "calibration.lidar",
+        "Calibrate lidar",
+        "Measure which way the lidar faces and where the upper body sits on Jelly, "
+        "so the lidar and the cameras show things in the same place. Start Teleop "
+        "first, then drive Jelly when the run asks. The arms don't move. Takes "
+        "about 5 minutes.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.lidar.align"),
+        requires_hardware=False,
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="calibration",
+        beside_teleop=True,
+        needs_lidar=True,
+        form_fields={
+            "dry_run": {
+                "label": "Report only",
+                "help": "Measures and shows the result, but saves nothing.",
+            },
+            "reset": {
+                "label": "Reset the upper body",
+                "help": "Puts the upper body back where the robot model has it, "
+                "without a drive.",
+            },
+        },
+    ),
+    "diag.sensor-align": CommandDef(
+        "diag.sensor-align",
+        "diag.sensor-align",
+        "Sensor alignment check",
+        "Measure how far apart the lidar, the head camera and the wrist cameras put "
+        "the same surfaces. Start Teleop first, with each camera looking at shelves "
+        "or boxes. Nothing moves.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..diagnostics.sensor_align"),
+        requires_hardware=False,
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="test",
+        beside_teleop=True,
+        form_fields={},
+    ),
+    "tune.motor": CommandDef(
+        "tune.motor",
+        "tune.motor",
+        "Motor correction",
+        "Check a shoulder motor that pushes unevenly and makes the arm vibrate. If it "
+        "needs a correction, measure it, test it and save it to this robot's "
+        "calibration. Takes 2 minutes if the motor is fine, about 25 if it isn't.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.tune.motor"),
+        requires_hardware=True,
+        drives_motors=True,
+        hardware_profiles=("axol",),
+        section="tuning",
     ),
     "calibration.pull": CommandDef(
         "calibration.pull",
@@ -828,8 +952,8 @@ COMMANDS: dict[str, CommandDef] = {
         "calibration.push",
         "Upload local calibration",
         "Upload this robot's local calibration file to the cloud under the hub's "
-        "serial number. Joints in the file replace their stored values, and other "
-        "joints are kept. Needs the upload key.",
+        "serial number. Values in the file replace the stored ones, and every other "
+        "stored value is kept. Needs the upload key.",
         "Calibrate",
         "argparse",
         _argparse_loader("..cli.calibration"),
@@ -966,6 +1090,16 @@ COMMANDS: dict[str, CommandDef] = {
                 "help": "One marker's side, measured on the board.",
                 "showWhen": _OTHER_BOARD,
             },
+            "wall": {
+                "label": "Wall step",
+                "help": "Adds a step with the board taped flat on a wall or shelf "
+                "front, for arms that work reaching forward.",
+            },
+            "gripper": {
+                "label": "Gripper step",
+                "help": "Adds a step with the board in each parallel gripper, to line "
+                "up both arms with the head camera.",
+            },
             # Form-only: shows the limits below. The command never sees it.
             "pass_limits": {
                 "formOnly": True,
@@ -1006,6 +1140,18 @@ COMMANDS: dict[str, CommandDef] = {
                 "than this means the joint needs zeroing again.",
                 "showWhen": _CUSTOM_LIMITS,
             },
+            "checks.max_arm_mount_deg": {
+                "label": "Arm mount turn (degrees)",
+                "help": "How far each arm may sit turned on the shoulder bar. More "
+                "than this means a loose or bent arm mount.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.head_level_deg": {
+                "label": "Head camera level (degrees)",
+                "help": "How far the head camera may tilt from level by its own "
+                "motion sensor.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
             "checks.median_px": {
                 "label": "Reprojection median (px)",
                 "help": "The typical error of each camera's view of the board.",
@@ -1042,8 +1188,8 @@ COMMANDS: dict[str, CommandDef] = {
         "reforge.calibrate",
         "Joint Tracker calibration",
         "Move both arms to measure them, then save a Joint Tracker model and tuned "
-        "PD gains for each arm and turn Joint Tracker on. Run Joint Tracker license first. Keep the "
-        "space around both arms clear. On Axol on Jelly, Jelly's wheels are held "
+        "PD gains for each arm and turn Joint Tracker on. Run Joint Tracker license "
+        "first. Keep the space around both arms clear. On Axol on Jelly, Jelly's wheels are held "
         "in place during the run.",
         "Diagnostics",
         "argparse",
@@ -1134,7 +1280,8 @@ COMMANDS: dict[str, CommandDef] = {
         "motor.set-zero-pos",
         "motor.set-zero-pos",
         "Set zero position",
-        "Set a motor's zero, or walk every joint with guided end-stop zeroing.",
+        "Set a motor's zero, or walk every joint of an arm or the head with guided "
+        "end-stop zeroing.",
         "Calibrate",
         "argparse",
         _argparse_loader("..cli.motor.set_zero_pos"),
@@ -1391,10 +1538,18 @@ def check_strict_fields(command_id: str, args: Mapping[str, Any]) -> None:
             )
 
 
+def _lidar_set_up() -> bool:
+    from .lidar_link import lidar_configured
+
+    return lidar_configured()
+
+
 def command_specs() -> list[dict[str, Any]]:
     """Serializable specs (including the full form schema) for every command."""
     specs: list[dict[str, Any]] = []
     for cmd in COMMANDS.values():
+        if cmd.needs_lidar and not _lidar_set_up():
+            continue
         spec: dict[str, Any] = {
             "id": cmd.id,
             "cli": cmd.cli,
@@ -1423,6 +1578,9 @@ def command_specs() -> list[dict[str, Any]]:
             "usesHeadset": cmd.uses_headset,
             "streamsVideo": cmd.streams_video,
             "section": cmd.section,
+            "aliasOf": cmd.alias_of,
+            "hidden": cmd.hidden,
+            "besideTeleop": cmd.beside_teleop,
         }
         try:
             schema = get_schema(cmd.id)

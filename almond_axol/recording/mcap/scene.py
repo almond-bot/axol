@@ -32,6 +32,7 @@ from typing import Any
 import numpy as np
 
 from ...constants import GRIPPER_TIP_OFFSET, PARCEL_GRIPPERS, urdf_arm_joint_names
+from ...robot.head import JOINT_NAMES as HEAD_JOINT_NAMES
 from .rings import JOINT_NAMES, SIDES
 from .urdf_tree import UrdfTree, rpy_from_matrix
 from .zed_conf import (
@@ -257,6 +258,8 @@ class Scene:
     arm_joints: dict[str, list[str]] = field(default_factory=dict)
     finger: tuple[float, float] | None = None
     lift_travel: float = 0.0
+    # The motorized head is recorded, on a model that has its joints.
+    head: bool = False
     stereo: np.ndarray | None = None
     stereo_source: str = ""
     # Where each gripper's fingers close, in its mount link (None: no
@@ -265,6 +268,8 @@ class Scene:
     # URL prefix that /robot_description puts before each relative mesh
     # path ("" keeps the paths relative).
     mesh_base: str = ""
+    # Where the upper body sits on Jelly against the model (m, x and y).
+    body_on_jelly_m: tuple[float, float] = (0.0, 0.0)
 
     @classmethod
     def build(
@@ -278,10 +283,21 @@ class Scene:
         calibration_dir: Path,
         gripper: str | None = None,
         software_version: str = "",
+        head: bool = False,
+        robot_serial: str | None = None,
     ) -> Scene:
+        """``robot_serial`` puts the upper body where ``axol
+        calibration.lidar`` measured it on this robot, as in Teleop's model."""
+        from ...kinematics.calibrated import patch_urdf
+        from ...lidar.alignment import body_origins, body_shift
+
         urdf_path = Path(urdf_path)
         raw = urdf_path.read_bytes()
         tree = UrdfTree(raw.decode())
+        shift = body_shift(robot_serial)
+        origins = body_origins(tree, shift)
+        if origins:
+            tree = UrdfTree(patch_urdf(tree.xml, origins))
         scene = cls(
             tree=tree,
             urdf_name=urdf_path.name,
@@ -289,8 +305,10 @@ class Scene:
             has_gripper=has_gripper,
             jelly_wheels=jelly_wheels and all(j in tree.joints for j in BASE_JOINTS),
             jelly_lift=jelly_lift and LIFT_JOINT in tree.joints,
+            head=head and all(j in tree.joints for j in HEAD_JOINT_NAMES.values()),
             cameras=cameras,
             mesh_base=mesh_base_url(urdf_path, software_version),
+            body_on_jelly_m=shift if origins else (0.0, 0.0),
         )
         scene.arm_joints = {
             side: urdf_arm_joint_names(is_left=side == "left") for side in SIDES
@@ -405,6 +423,8 @@ class Scene:
             names.update(self.driven_by(LIFT_JOINT))
         if self.jelly_wheels:
             names.update(BASE_JOINTS)
+        if self.head:
+            names.update(HEAD_JOINT_NAMES.values())
         return names
 
     def assumed_joints(self) -> list[str]:

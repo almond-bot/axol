@@ -36,6 +36,8 @@ import { CanAdapterDialog } from "@/components/diagnostics/can-adapter-dialog"
 import { ControlHealth } from "@/components/diagnostics/control-health"
 import { HardwareOverview } from "@/components/diagnostics/hardware-overview"
 import { TuningWorkbench } from "@/components/diagnostics/tuning-workbench"
+import { IdleTeleopNotice } from "@/components/diagnostics/idle-teleop-notice"
+import { useTeleopRunning } from "@/components/diagnostics/use-teleop-running"
 import {
   TelemetryChart,
   type ChartSeries,
@@ -48,6 +50,7 @@ import {
   autoConnectSignature,
   canDiscoveryAttemptSignature,
   canDiscoveryBlocksAutoConnect,
+  jellyDiscoveryBlocksAutoConnect,
   canServerEpoch,
   chooseDiagnosticsAutoConnectProfile,
   claimCanInventoryPollResponse,
@@ -917,25 +920,19 @@ export default function Diagnostics() {
   ])
 
   // Bring up each detected Jelly device once per (device, interface, server
-  // epoch), like the control panel does: only from an idle page, only after
-  // CAN discovery has settled, and never for a device the operator
+  // epoch), like the control panel does: only from an idle page, only once
+  // discovery no longer holds that device, and never for a device the operator
   // disconnected by hand (the server refuses those, and this tab stops
   // asking). Absence is not latched — a replug gets a fresh attempt.
   useEffect(() => {
     if (!serverOk || !jelly || !jellySupported || !canDevices || !sessionInventoryReady) return
-    if (
-      canDiscoveryBlocksAutoConnect(canDiscovery) ||
-      activeRun ||
-      hardwareSessionBusy ||
-      launchBusy ||
-      !autoRobotPollStateKnown()
-    )
-      return
+    if (activeRun || hardwareSessionBusy || launchBusy || !autoRobotPollStateKnown()) return
     const serverEpoch = currentCanServerEpoch()
     for (const device of JELLY_DEVICES) {
       const presence = canDevices[device]
       const status = jelly[device]
       if (!presence?.present || presence.automaticConnectSuppressed) continue
+      if (jellyDiscoveryBlocksAutoConnect(canDiscovery, presence)) continue
       if (status.state !== "disconnected" && status.state !== "error") continue
       if (jellyBusy[device] || manualJellyOverrideRef.current.has(device)) continue
       const signature = `${device}:${presence.channel}:host-${serverEpoch}`
@@ -999,6 +996,15 @@ export default function Diagnostics() {
   const busyElsewhere =
     activeRun == null && (linkState === "busy" || hardwareSessionBusy || launchBusy)
 
+  // Some commands listen to a running Teleop: they need it, and nothing stops for them.
+  const teleopRunning = useTeleopRunning(serverOk)
+  const besideTeleop =
+    !serverOk || activeRun != null || launchBusy
+      ? "blocked"
+      : teleopRunning
+        ? "ready"
+        : "needs-teleop"
+
   const diagCommands = useMemo(
     () =>
       commands.filter(
@@ -1018,7 +1024,8 @@ export default function Diagnostics() {
     [diagCommands]
   )
   const calibrationCommands = useMemo(
-    () => diagCommands.filter((c) => c.section === "calibration"),
+    // An older host files factory calibration under tuning.
+    () => diagCommands.filter((c) => c.section === "calibration" || c.id === "tune.factory"),
     [diagCommands]
   )
   // The safety board helper only makes sense on a Jelly that has one.
@@ -1152,7 +1159,7 @@ export default function Diagnostics() {
           description:
             "Set one motor's zero to its current position and save it to flash. " +
             "Damiao motors need a power cycle afterwards.",
-          hideKeys: ["guided", "joints"],
+          hideKeys: ["guided", "joints", "head"],
         },
         {
           key: "guided",
@@ -1164,7 +1171,17 @@ export default function Diagnostics() {
             "for Continue. On Jelly with a safety board, after the last joint it asks you " +
             "to press Power-cycle Axol so the new wrist zeros take effect.",
           presetArgs: { guided: true },
-          hideKeys: ["id", "type"],
+          hideKeys: ["id", "type", "head"],
+        },
+        {
+          key: "head",
+          label: "Head",
+          description:
+            "Zero the motorized head against two of its end stops: left for pan and " +
+            "down for tilt. Each step shows instructions and waits for Continue. Turn " +
+            "Axol's power off and on afterwards so the new zeros take effect.",
+          presetArgs: { head: true, guided: true },
+          hideKeys: ["arm", "channel", "id", "type", "joints"],
         },
       ],
     },
@@ -1302,6 +1319,9 @@ export default function Diagnostics() {
         }}
         notices={
           <>
+            {/* An idle Teleop (arm motors off) holds the robot: say so, and
+                offer to stop it, instead of leaving every launch disabled. */}
+            <IdleTeleopNotice enabled={serverOk && activeRun === null} />
             {serverOk && canDiscoveryNeedsRetry && hardwareNotice && (
               <div className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.05] p-3">
                 <p
@@ -1630,6 +1650,7 @@ export default function Diagnostics() {
               activeSince={activeRun?.session.startedAt ?? null}
               busy={launchBusy}
               disabled={!serverOk || busyElsewhere}
+              besideTeleop={besideTeleop}
               hiddenKeys={configHiddenKeys}
               pickerJoints={joints}
               onLaunch={launch}
@@ -1648,6 +1669,7 @@ export default function Diagnostics() {
               activeSince={activeRun?.session.startedAt ?? null}
               busy={launchBusy}
               disabled={!serverOk || busyElsewhere}
+              besideTeleop={besideTeleop}
               hiddenKeys={configHiddenKeys}
               pickerJoints={joints}
               onLaunch={launch}
@@ -1656,7 +1678,7 @@ export default function Diagnostics() {
           </section>
         )}
 
-        {/* Calibration: Factory, camera and Joint Tracker calibration cards, above the
+        {/* Calibration: Factory, camera, lidar and Joint Tracker calibration cards, above the
             tuning workbench on the same tab. */}
         {tab === "calibration" && calibrationCommands.length > 0 && (
           <section className="flex flex-col gap-3">
@@ -1667,6 +1689,7 @@ export default function Diagnostics() {
               activeSince={activeRun?.session.startedAt ?? null}
               busy={launchBusy}
               disabled={!serverOk || busyElsewhere}
+              besideTeleop={besideTeleop}
               hiddenKeys={configHiddenKeys}
               pickerJoints={joints}
               onLaunch={launch}

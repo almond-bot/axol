@@ -99,6 +99,14 @@ class ApplyGraspPayloadTest(unittest.TestCase):
 class _Robot:
     """Enough of ``rt.Axol`` for a run whose soak is stubbed out."""
 
+    corrected_motors: set = set()
+
+    def add_state_listener(self, _listener) -> None:
+        pass
+
+    def remove_state_listener(self, _listener) -> None:
+        pass
+
     def __init__(self) -> None:
         self.limp = None
         self.payloads: list[tuple[str, float]] = []
@@ -177,7 +185,7 @@ class GraspAnySelectionTest(unittest.IsolatedAsyncioTestCase):
                 present=present,
                 capture=False,
                 payload_kg=payload_kg,
-                duration_min=1e-6,
+                duration_min=0.005,
             )
         return robot, prompts, seen
 

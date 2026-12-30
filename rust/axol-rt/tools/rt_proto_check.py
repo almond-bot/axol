@@ -15,7 +15,24 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+from almond_axol.robot.motor_correction import (  # noqa: E402
+    MotorCorrection,
+    MotorIdentity,
+)
 from almond_axol.rt.link import CONFIG_PROTO  # noqa: E402
+
+_row = (0.5 + 0.25j, 1 - 2j)
+MESSAGE = MotorCorrection(
+    motor=MotorIdentity(1, 1),
+    cycles_per_turn=196.1,
+    delay_s=0.0055,
+    speeds_deg=(25.0, 50.0),
+    loads_nm=(0.0, 20.0),
+    push=(((_row, _row),) * 2,) * 2,
+    reading_start=-1.0,
+    reading_step=0.1,
+    reading_error=(0.0, 0.001, 0.0),
+).message(0, 1, 0.3)
 
 BIN = os.environ.get(
     "AXOL_RT_BIN",
@@ -84,6 +101,19 @@ async def clean(send, recv, w):
     return "config-ok received"
 
 
+async def corrections(send, recv, w):
+    # Before arm the core takes a motor correction, and refuses a bad one.
+    send(cfg)
+    await recv()
+    send(b"M" + MESSAGE.encode())
+    good = await recv()
+    assert good == (b"S", "corrections-ok"), good
+    send(b"Mmotor 0 1\npush nonsense\n")
+    tag, body = await recv()
+    assert body.startswith("fault:"), (tag, body)
+    return "motor correction accepted, a bad one refused"
+
+
 async def stale_client(send, recv, w):
     # A config from a package that predates the `proto` line (list-order
     # slots): the core must refuse it and exit rather than arm a layout it
@@ -121,9 +151,9 @@ def check_feedback_parse():
     # Applied trailer: valid, seq, age_us of the newest target sent.
     payload += struct.pack("<BII", 1, 0xDEADBEEF, 700)
     # The packet's CLOCK_MONOTONIC build time: built now, read at once.
+    before = time.time() - 50e-6  # the two clocks are read apart
     payload += struct.pack("<d", time.monotonic())
 
-    before = time.time()
     side, slots = RtLink._parse_feedback(payload)
     applied = RtLink._parse_applied(payload)
     after = time.time()
@@ -143,6 +173,9 @@ check_feedback_parse()
 rc, out, msg = asyncio.run(session("clean", clean))
 print(f"clean disconnect: rc={rc} ({msg})")
 assert rc == 0, out
+
+rc, out, msg = asyncio.run(session("corrections", corrections))
+print(f"corrections:      rc={rc} ({msg})")
 
 rc, out, msg = asyncio.run(session("skewed", skewed))
 print(f"skewed target:    rc={rc} ({msg})")

@@ -1,0 +1,33 @@
+---
+title: "zed.sdk"
+description: "Update the ZED SDK to the release Axol is tested with."
+---
+
+Updates the ZED SDK to the release pinned for the Jetson's L4T version.
+
+| L4T | JetPack | Computers | Pinned release |
+|-----|---------|-----------|----------------|
+| 36.4 | 6.1 and 6.2 | ZED Box (Orin NX) | 5.6.1 |
+| 39.2 | 7.2 | Jetson AGX Orin, Jetson Thor | 5.6.1 |
+
+```bash
+axol zed.sdk
+```
+
+`zed.sdk` downloads the Stereolabs installer and runs it as root. It takes several minutes. Run it as yourself and it asks for your `sudo` password.
+
+The SDK needs a matching camera driver, so `zed.sdk` updates the SDK only when the driver is at its pinned release. If the driver is older, it stops with a warning. Run [`zed.driver`](/cli/zed-driver), reboot, then run `zed.sdk` again.
+
+[`provision`](/cli/provision) runs this for you after `zed.driver`. It then installs the matching pyzed package and rebuilds the ZED GStreamer plugins.
+
+## When it does nothing
+
+- The computer has no ZED SDK and no GMSL camera driver.
+- The installed SDK is already at the pinned release or newer. `zed.sdk` never downgrades.
+- The Jetson's L4T version is not in the table.
+
+The downloaded installer must match a pinned SHA-256 checksum. If Stereolabs changes the file, `zed.sdk` rejects it.
+
+<Note>
+  The Jetson needs internet access to download the installer, about 160 MB.
+</Note>

@@ -58,6 +58,18 @@ class JointsBroadcastTest(unittest.TestCase):
         self.assertEqual(value["lift"], 0.4)
         self.assertTrue(value["urdf"].endswith(".urdf"))
 
+    def test_carries_the_gripper_joints_for_the_openings(self) -> None:
+        from almond_axol.constants import URDF_DIR
+        from almond_axol.kinematics.gripper_joints import gripper_joints
+
+        sent: list = []
+        _core(sent).maybe_broadcast_joints(np.zeros(16), _Robot())
+        value = sent[0]["value"]
+        expected = gripper_joints(URDF_DIR / value["urdf"]).values(0.5, -0.5)
+        self.assertEqual(set(value["grip_joints"]), set(expected))
+        for name, v in expected.items():
+            self.assertAlmostEqual(value["grip_joints"][name], v, places=4)
+
     def test_no_lift_is_null(self) -> None:
         for lift in (None, float("nan")):
             sent: list = []

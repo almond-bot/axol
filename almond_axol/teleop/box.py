@@ -48,6 +48,7 @@ Pose = tuple[np.ndarray, np.ndarray]
 
 _UP = np.array((0.0, 0.0, 1.0), dtype=np.float32)
 _LEFT = np.array((0.0, 1.0, 0.0), dtype=np.float32)
+_FORWARD = np.array((1.0, 0.0, 0.0), dtype=np.float32)
 # Below this horizontal separation the lateral axis is undefined; fall back
 # to world +y (the grippers are stacked vertically or coincident).
 _MIN_LATERAL_M = 1e-3
@@ -144,39 +145,42 @@ class ToolGeometry:
 # separation is the width and a flat side faces the box at tilt 0.
 URDF_TOOL = ToolGeometry()
 
-# Parcel gripper, measured off its CAD (Parcel_Gripper.step), in metres as
+# Parcel gripper (v2), measured off its CAD and checked against the meshes of
+# Jelly v2's parcel model (tests/test_parcel_nano.py), in metres as
 # ``(forward, in, up)`` from the URDF gripper mount (on the flange axis, 3 mm
 # behind the flange face). The hinged plate stays at its open stop in every
-# mode, folded back along the wrist on the box side, 41.5 mm out, from beside
+# mode, folded back along the wrist on the box side, 41.6 mm out, from beside
 # the wrist to just past the hinge, full height behind the hinge and cut
-# down to 12.5 mm above the axis ahead of it. Nothing else on the gripper
+# down to 8.4 mm above the axis ahead of it. Nothing else on the gripper
 # reaches that far toward the box.
-PARCEL_PLATE_IN_M = 0.0415
+PARCEL_PLATE_IN_M = 0.0416
 PARCEL_PLATE_HALF_HEIGHT_M = 0.0305
-PARCEL_PLATE_FRONT_TOP_M = 0.0125
+PARCEL_PLATE_FRONT_TOP_M = 0.0084
 # The plate's front corner is chamfered at 39.2° to its face: turned in by
 # that much, the chamfer facet lies flat on the box side together with the
 # fixed blade's tip (within 0.4 mm). The facet's centre, and its height (the
 # plate's front section, bottom flush with the face's).
 PARCEL_FACET_DEG = 39.2
-PARCEL_FACET_FWD_M = 0.0609
-PARCEL_FACET_IN_M = 0.0360
+PARCEL_FACET_FWD_M = 0.0611
+PARCEL_FACET_IN_M = 0.0358
 # The edge where the face meets the facet: on the box side in both grasps,
 # so it is the foot either grasp is placed and turned about — the angled
 # grasp rolls the gripper from its face onto the facet about this edge.
-PARCEL_EDGE_FWD_M = 0.0542
+PARCEL_EDGE_FWD_M = 0.0540
 # The fixed blade's tip, across the mount axis from the box side: the edge
-# the angled grasp touches with, ±14.5 mm about the axis.
-PARCEL_TIP_FWD_M = 0.1350
-PARCEL_TIP_IN_M = -0.0240
-PARCEL_TIP_HALF_HEIGHT_M = 0.0145
-# The fixed blade's flat face on the box side, ahead of the jaw body and the
-# open plate (both proud of it, toward the box, up to 66 mm ahead of the
-# mount): 20.5 mm across the mount axis from the box side, flat from 75 mm
-# to 125 mm ahead of the mount, ±30 mm high at its rear and ±18 mm near the
-# rounded tip. The straight grasp holds the box on these faces alone, the
-# box in front of the gripper bodies.
-PARCEL_BLADE_IN_M = -0.0205
+# the angled grasp touches with, ±12.2 mm about the axis.
+PARCEL_TIP_FWD_M = 0.1357
+PARCEL_TIP_IN_M = -0.0246
+PARCEL_TIP_HALF_HEIGHT_M = 0.0122
+# The fixed blade's face on the box side, ahead of the jaw body and the open
+# plate (both proud of it, toward the box, up to 69 mm ahead of the mount),
+# from 75 mm to 125 mm ahead of the mount, ±30 mm high at its rear and ±18 mm
+# near the rounded tip. The straight grasp holds the box on these faces alone,
+# the box in front of the gripper bodies. The face is slightly hollow: across
+# the mount axis from the box side it is 24.4 mm at the rear, 24.8 mm at
+# 95 mm and 21.9 mm at the ridge behind the tip (128 mm ahead). A flat box
+# meets the ridge first, so the contact plane is the ridge's.
+PARCEL_BLADE_IN_M = -0.0219
 PARCEL_BLADE_REAR_M = 0.075
 PARCEL_BLADE_FRONT_M = 0.125
 PARCEL_BLADE_REAR_HALF_HEIGHT_M = 0.030
@@ -187,7 +191,7 @@ def parcel_tool(flush_deg: float, grasp: str = "flush") -> ToolGeometry:
     """Contact geometry of the parcel gripper, its plate at the open stop.
 
     ``grasp`` ``"straight"``: the fingers straight along the box, the fixed
-    blade's flat face on it ahead of the gripper body (its four corners),
+    blade's face on it ahead of the gripper body (its four corners),
     so the box sits in front of the bodies, held by the blades' front ends.
     The open plate and the jaw body behind the blade face reach
     ``PARCEL_PLATE_IN_M - PARCEL_BLADE_IN_M`` further toward the other
@@ -865,6 +869,7 @@ def elbow_swivel_hint(
     wrist: np.ndarray,
     side_sign: float,
     out_angle: float,
+    back: float = 0.0,
 ) -> np.ndarray:
     """Where the elbow should be for an "elbows out" carry of the box.
 
@@ -886,6 +891,13 @@ def elbow_swivel_hint(
     the arm's real swivel bends off this circle as the wrist turns, and
     :func:`swivel_step` keeps only the reachable part of the hint.
 
+    ``back`` leans "down" toward the back by that much (``-back`` along +x
+    per unit down) before it is projected. With the box pulled in to the
+    chest the wrist hangs almost under the shoulder: down is then nearly
+    along the axis, what is left of it points wherever the axis leans
+    (outboard, for a wrist a little inboard of its shoulder), and the elbow
+    would swing out to the side. Leaning it back sends the elbow behind.
+
     Degenerate cases return the current elbow: a wrist at the shoulder, a
     perfectly straight arm (no swivel to speak of), or an axis parallel to the
     wanted direction (no outboard component to project).
@@ -903,7 +915,10 @@ def elbow_swivel_hint(
     r = float(np.linalg.norm(radial))
     if r < 1e-6:
         return elbow.astype(np.float32)
-    want = math.cos(out_angle) * -_UP + math.sin(out_angle) * side_sign * _LEFT
+    want = (
+        math.cos(out_angle) * (-_UP - back * _FORWARD)
+        + math.sin(out_angle) * side_sign * _LEFT
+    )
     want = want - float(want @ a) * a
     w = float(np.linalg.norm(want))
     if w < 1e-6:

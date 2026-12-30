@@ -70,6 +70,18 @@ def _make_readable(path: Path) -> bool:
     return True
 
 
+def share_tree(root: Path) -> int:
+    """``chmod -R a+rX`` ``root`` (as root only); how many entries changed."""
+    if os.geteuid() != 0 or not root.is_dir():
+        return 0
+    changed = int(_make_readable(root))
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            changed += _make_readable(base / name)
+    return changed
+
+
 def share() -> None:
     """Make the shared uv tool env + managed Python readable by every user."""
     if os.geteuid() != 0:
@@ -79,11 +91,7 @@ def share() -> None:
         _logger.info("shared install: not a hosted /opt install; nothing to share")
         return
     for root in roots:
-        changed = int(_make_readable(root))
-        for dirpath, dirnames, filenames in os.walk(root):
-            base = Path(dirpath)
-            for name in (*dirnames, *filenames):
-                changed += _make_readable(base / name)
+        changed = share_tree(root)
         if changed:
             _logger.info(
                 "shared install: made %d entries under %s readable by all users",

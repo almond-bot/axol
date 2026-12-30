@@ -36,7 +36,9 @@ run without the robot (it writes nothing unless ``--save_from_report true``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -82,6 +84,10 @@ class CameraCalibrationCmdConfig:
     """Check Recording A and B again from the folder a run saved them in,
     without the robot. Saves the calibration file if it passes, as the run
     does. Give the same board settings as the run."""
+    stance_from_lidar: bool = False
+    """With recordings: for recordings saved without how the robot stood,
+    read it from the lidar now. Use it only when the robot hasn't moved since
+    the run."""
     output: str = str(DEFAULT_PATH)
     """Where to save the camera calibration file."""
     sim: bool = False
@@ -92,6 +98,16 @@ class CameraCalibrationCmdConfig:
     """Folder for the evidence packages (one per calibration ID)."""
     checks: ProcedureLimits = field(default_factory=ProcedureLimits)
     """The procedure's pass/fail limits."""
+    wall: bool = False
+    """Add the wall step to each recording: tape the board flat on a wall or
+    the front of a shelf in front of the robot, and the wrist cameras look at
+    it with the arms reaching forward. Use it when the arms work reaching
+    forward, at shelves. Adds about 10 minutes."""
+    gripper: bool = False
+    """Add the gripper step to each recording: clamp the board in each gripper
+    in turn, and the arm moves it in front of the head camera. It measures
+    each arm against the head camera, with the head camera at its place in the
+    robot model. Adds about 10 minutes."""
     valid_days: float = VALID_DAYS
     """Days until a calibration expires (0: never)."""
     sim_workers: int = 4
@@ -207,7 +223,7 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
 
@@ -226,7 +242,14 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
         )
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    tree = UrdfTree.load(camera_urdf_path(model, gripper=gripper))
+    tree = UrdfTree.load(
+        camera_urdf_path(
+            model,
+            gripper=gripper,
+            jelly=resolve_jelly_design(cfg.kinematics.jelly_design),
+            wrist_camera=cfg.axol.wrist_camera,
+        )
+    )
     stereo = stereo_serials()
     specs, problems = camera_specs(tree, dict(cfg.cameras), stereo, SETTINGS_DIR)
     for problem in problems:
@@ -362,13 +385,51 @@ def _run_sim(cfg: CameraCalibrationCmdConfig) -> None:
     result = run_session(
         Path(cfg.packages).expanduser() / "sim",
         board,
-        options=SimOptions(workers=max(1, cfg.sim_workers)),
+        options=SimOptions(
+            workers=max(1, cfg.sim_workers), wall=cfg.wall, held=cfg.gripper
+        ),
         limits=cfg.checks,
         calibration_path=None,
         valid_days=cfg.valid_days,
     )
     for line in report(result):
         print(line)
+
+
+def _refuse_motorized_head() -> None:
+    """The full procedure measures the board on a table 40 cm away, which the
+    head camera can't see with the head straight ahead, and the file has no
+    place for another angle. Say so before anything moves."""
+    from ..robot.head_presence import attached
+
+    if attached():
+        raise SystemExit(
+            "Camera calibration doesn't support the motorized head yet. Looking "
+            "straight ahead, its camera can't see the board on the table. The "
+            "calibration already on this robot stays in use."
+        )
+
+
+@contextlib.contextmanager
+def _head_held_straight() -> Iterator[None]:
+    """Hold the motorized head straight ahead for the quick check by hand, so
+    its camera is where the model has it. Does nothing on a robot without one.
+    """
+    from ..robot.head import HeadConfig, hold_straight_ahead, release
+    from ..robot.head_presence import attached
+
+    head = None
+    if attached():
+        head = hold_straight_ahead(HeadConfig())
+        if head is None:
+            raise SystemExit(
+                "The head can't be held still, so its camera can't be checked. "
+                "Check the message above, then try again."
+            )
+    try:
+        yield
+    finally:
+        release(head)
 
 
 def main(argv: list[str]) -> None:
@@ -402,8 +463,10 @@ def main(argv: list[str]) -> None:
         )
     try:
         if cfg.hand_guided:
-            _run(cfg)
+            with _head_held_straight():
+                _run(cfg)
         else:
+            _refuse_motorized_head()
             _run_procedure(cfg)
     except KeyboardInterrupt:
         print("\nStopped. Nothing was saved.")

@@ -50,6 +50,7 @@ export function DiagnosticActions({
   activeSince,
   busy,
   disabled,
+  besideTeleop = "blocked",
   hiddenKeys,
   pickerJoints,
   onLaunch,
@@ -62,6 +63,8 @@ export function DiagnosticActions({
   activeSince: number | null
   busy: boolean
   disabled: boolean
+  /** Whether the commands that listen to a running Teleop can start. */
+  besideTeleop?: "ready" | "needs-teleop" | "blocked"
   /**
    * Field keys the page decides for every dialog (e.g. the CAN channel
    * arguments, injected from the configured adapter mapping at launch).
@@ -114,7 +117,10 @@ export function DiagnosticActions({
           running={activeCommand === open.id}
           blocked={activeCommand != null && activeCommand !== open.id}
           busy={busy}
-          disabled={disabled}
+          disabled={open.besideTeleop ? besideTeleop !== "ready" : disabled}
+          disabledReason={
+            open.besideTeleop && besideTeleop === "needs-teleop" ? "Start Teleop first." : undefined
+          }
           onLaunch={(args) => {
             onLaunch(open.id, args)
             setOpenId(null)
@@ -450,6 +456,7 @@ export function ActionDialog({
   blocked,
   busy,
   disabled,
+  disabledReason,
   onLaunch,
   onStop,
   onClose,
@@ -471,6 +478,8 @@ export function ActionDialog({
   blocked: boolean
   busy: boolean
   disabled: boolean
+  /** Why it can't start, when it isn't the robot host. */
+  disabledReason?: string
   onLaunch: (args: Record<string, FormValue>) => void
   onStop: () => void
   onClose: () => void
@@ -481,7 +490,9 @@ export function ActionDialog({
   const mode = modes?.find((m) => m.key === modeKey) ?? null
 
   const allFields = useMemo(() => flattenFields(spec.schema), [spec])
-  const busMode = busOptions != null && allFields.some((f) => f.key === "arm")
+  // A mode that hides the arm (the head) knows its own bus, so it has no picker.
+  const armHidden = Boolean(mode?.hideKeys?.includes("arm"))
+  const busMode = busOptions != null && !armHidden && allFields.some((f) => f.key === "arm")
   // An arm-only mode (guided zeroing walks a whole arm) offers just the arms.
   const armOnly = Boolean(mode?.armOnly)
   const shownBusOptions = useMemo(
@@ -499,9 +510,9 @@ export function ActionDialog({
       ...(mode?.presetArgs ?? {}),
     }
     // The bus picker decides the arm (or replaces it with an interface).
-    if (busMode) delete merged.arm
+    if (busMode || armHidden) delete merged.arm
     return merged
-  }, [presetArgs, mode, busMode])
+  }, [presetArgs, mode, busMode, armHidden])
   const hidden = useMemo(
     () =>
       new Set([
@@ -643,7 +654,9 @@ export function ActionDialog({
 
         {!spec.available && <p className="text-xs text-red-300">Unavailable: {spec.error}</p>}
         {disabled && !running && (
-          <p className="text-xs text-amber-200/70">Connect to the robot host first.</p>
+          <p className="text-xs text-amber-200/70">
+            {disabledReason ?? "Connect to the robot host first."}
+          </p>
         )}
         {blocked && (
           <p className="text-xs text-amber-200/70">

@@ -1,8 +1,9 @@
 # What was tried, what won, what shipped (jelly, 2026-09-22 → 10-08)
 
-Two weeks of tuning Almond's jelly robot (right arm mostly), plus a robot
-in the field. Read this before proposing a change: most obvious ideas were already
-tried, with numbers. Gains below are the shipped defaults unless marked.
+Two weeks of tuning Almond's jelly robot (right arm mostly), plus later work
+on robots in the field, on -150 shoulders and on uneven shoulder motors (own
+sections at the end). Read this before proposing a change: most obvious
+ideas were already tried, with numbers. Gains below are the shipped defaults unless marked.
 
 ## The problem and what causes it
 
@@ -117,7 +118,9 @@ All of this was with the stock gripper and camera on the wrist.
   3–15 Hz (waterbed). Removed.
 - **Cogging cancellation:** helped only an elbow-only creep; nothing on
   slow_osc (2.84 vs 2.95 mm, inside noise); per-motor maps made robots tune
-  differently. Removed.
+  differently. Removed. (An uneven motor is a different fault: its error
+  repeats at 196 and 392 cycles per turn, and a map of it does work. Last
+  section.)
 - **Command notch** (2.1 / 5.5 Hz): no effect on slow_osc.
 - **Learned corrections** (`--learn`, `--learn-imu`): joint error −94%, IMU
   −28…−45% — but ~85% motion-specific; a model predicting them from the
@@ -139,10 +142,35 @@ All of this was with the stock gripper and camera on the wrist.
   of 1°/s friction on Stribeck joints, 11–21% where Stribeck is 0.
 - Gravity: 7/14 CoM fits rejected by the 60 mm cap — the one-link,
   fixed-mass fit can't absorb a distributed ~5% load error. Harmless with
-  `Fo` (≤ 0.3 Nm; left s1 0.74). Proper fix (not built): a joint mass + CoM
-  regression over all of an arm's sweeps.
+  `Fo` (≤ 0.3 Nm; left s1 0.74). Fix (built Dec 21, not yet run on a
+  robot): `tune.factory`'s last step holds 18 sweep poses per arm, each
+  reached from above and below, and fits all 7 links' mass and m·c at
+  once (`tuning/arm_gravity.py`), saved only when it predicts held-out
+  pose groups ≥ 10% better. In sim (wrist +0.12 kg, forearm +8% with its
+  CoM off 13 mm) it cut random-pose torque error 0.36 → 0.05 Nm on s1 and
+  predicted gripper error 3.6 → 0.4 mm. Not the rejected wrist-mass fit
+  below: that fitted one mass from motion.
 - Old vs new calibration on creeps: elbow new better (−10%), s3 new worse
   (+28%, fixed by Stribeck), others equal.
+
+## Resting accuracy on Jelly v2 (Dec 19–21, uncalibrated robot)
+
+- **Symptom:** the left arm stopped 0.3–0.75° short of jog targets at rest,
+  mostly the elbow (fingertip ~6 mm low); right within 0.2°.
+- **Cause:** never factory-calibrated (empty `factory_calibration.json`,
+  no `calibration.json`): coded gravity model and the uncalibrated gains
+  (elbow kp 130), so gravity error became sag.
+- **Settle** (`jog/settle.py`): after a plan's move it closes each joint
+  onto its target on the encoders (0.03°, 4 rounds, offset ≤ 1°). Tips
+  ended 0.3 mm apart by encoder FK; tape agreed within ~2 mm.
+- **Right shoulder_2 stick-slip in the settle:** −0.24° became +0.17°.
+  Halving the correction after a sign change was simulated with static
+  0.15–0.4° / kinetic 0.02–0.1° bands: no better, often worse (it winds
+  the offset up while stuck). The landing spread is set by the static
+  band, not the step: don't re-propose step halving; calibrated Stribeck
+  is the lever.
+- **Settle log** (`~/.almond/settle_samples.jsonl`): each corrected settle
+  logs target and offset; `axol tune.gravity-refit` fits gravity from it.
 
 ## A robot in the field (Oct 6–8)
 
@@ -228,3 +256,199 @@ All of this was with the stock gripper and camera on the wrist.
 - **Not tested:** whether the position and speed gains, which also differ
   by firmware, matter anywhere outside the 0xA4 loop. They are left as the
   motor holds them.
+
+## RMD-X8-P20-120 on firmware 2026051001: uneven push (Dec 28–29, one legacy Axol)
+
+**Status: open.** `tune.motor` fixes each joint moving alone. Both shoulder_1s
+still fail the arm cycle when the arms move together. One robot, three bad
+motors (both shoulder_1s, right shoulder_2; factory date 2026-05-16), against
+its own -150 left shoulder_2 and jelly's -120s on firmware 2026042402. As of
+Dec 29 it is not in a release, and the corrections saved on that robot do
+nothing until it runs software with `tune.motor`.
+
+### What is wrong with these motors
+
+- **Symptom:** more jitter than normal in the arm cycle; the operator felt
+  "steps when moving instead of it being smooth".
+- **Fault 1, the push (the buzz).** The real torque differs from the reported
+  torque once and twice per electrical cycle: 10 pole pairs × 19.61 gearing =
+  **196.1 cycles per joint turn**, and 392. Measured peaks: 196.0 and 392.1.
+  - The twice-per-cycle part grows with load, roughly 13–15% of it (about
+    2.7 Nm on the right shoulder_1), and has nearly the same size and
+    phase in both directions, at all speeds and in separate runs. It is a
+    fixed property of the motor.
+  - The motor's own torque reading is smooth, so it can't correct itself.
+  - The arm has a mode near 27 Hz. The buzz lands on it at 50°/s (once per
+    cycle) and at 25°/s (twice), so those are the worst speeds.
+  - On the way up at 50°/s and the same gains, the once-per-cycle buzz was at
+    least 15× jelly's and the twice-per-cycle one about 8×.
+- **Fault 2, the reading (the steps).** The output position is wrong by a
+  pattern fixed to the angle: up to 0.21° in front and 0.36° over the full
+  range on the right shoulder_1, 0.42° and 0.50° on the left. Up and down
+  sweeps fitted separately agree (r = 0.98). The controller chases it.
+- **Different hardware under the same model name:** position sensor 131,072
+  counts per turn (jelly's 16,384), current sample resistor 1 mΩ (jelly's 2),
+  current read in steps twice as coarse with about 2.5× the noise.
+- **Cause inside the motor: not proven.** Current sensors that don't read
+  equally would explain the part that grows with load. The once-per-cycle
+  part isn't explained. MyActuator has not been asked yet.
+- These motors hold current-loop gains 0.8 / 0.08, like the older -120s. This
+  firmware has no entry in `_MA_STOCK_CURRENT_GAINS`, because its right set
+  isn't known.
+- X6 wrist_1 of the November robot (section above) has the same 196-cycle
+  signature and the same factory date. `tune.motor` covers X8-P20 shoulders only.
+
+### What did not fix it
+
+| Tried | Result |
+|---|---|
+| Current sample resistor 2 → 1 | a real fault (reported torque 0.54–0.56x of gravity → 0.89–1.12x), but the jitter stayed |
+| Current-loop ki 0.08 → 0.02 (in RAM, the -150's value) | no change at any speed, by the numbers and by feel |
+| -150 damping (host damper 40 / 35 → 10) | buzz −9% at the joint; slow wobble at the elbow −36% |
+| the same with kd 3.5 → 5 | buzz −31% at the joint, −24% at wrist_3. 5 is the most the motor accepts |
+| host damping aimed at 27 Hz | not run: with the loop delay it pushes the buzz along instead of braking it |
+| the same, sign flipped | −25…−28% (predicted 50%), slow sway +28–30% |
+| online canceller that learns while moving | buzz −67% at 50°/s on one joint, but no single tuning held at 25, 37 and 50°/s: two retunes took 50 up from 0.027–0.030° to 0.054° and 0.065° at the wrist. Dropped: it treated the symptom |
+| standing slow damper beside the canceller | slow sway 0.73 → 0.37 mm at the hand, but the elbow and motor worked harder and the operator liked it less |
+| blaming the gearbox | wrong. At the same move and gains jelly's shoulder_1 read 2.6°/s of speed ripple against 14°/s, and most of the 14 turned out to be the false reading |
+
+Factory calibration alone is no fix either. It moves a -120 shoulder to the
+stiff calibrated set (kp 450, host damper 110), which on -150s passed two to
+four times more ripple into the arm. Not run on this batch.
+
+### What works: `tune.motor`
+
+A map of the reading error by angle, and a table of the missing push fed
+forward in phase with the electrical cycle. Both are measured per motor and
+off unless that motor needs it. With it go kd 5, host damper 10 at Q 3 and a
+27 Hz notch on the host damper.
+
+| Joint (full range, alone) | Vibration | Unevenness |
+|---|---|---|
+| right shoulder_1 | −68%, rerun −69% | 0.33 → 0.09 |
+| left shoulder_1 | −69%, rerun −66% | 0.34 → 0.115 |
+| right shoulder_2 | −72% | 0.19 → 0.03 |
+| left shoulder_2 (-150) | healthy, nothing saved | 0.03 |
+
+No safety stop in any run. What it took to get there:
+
+- **One table for all speeds, by signed load, one per direction.** The first
+  version was fitted per speed and in front of the body only. It read −53 to
+  −72% on its own swings and still failed the arm cycle (0.22 and 0.23):
+  behind the body gravity pulls the other way, and its 50°/s table was poor.
+- **Measure how the arm answers a push while it is quiet.** The answer was
+  about 5× stronger once the buzz was small. Swings with a small remaining
+  buzz count most in the fit.
+- **Refine on the robot.** The first fitted table takes most of it; two to
+  five more swings take the rest.
+- **Test pushes of 0.4–1.0 Nm** in three phases are enough to see the answer.
+
+### The two arms together (the open problem)
+
+| Arm cycle unevenness, limit 0.15 | left s1 | right s1 | right s2 | left s2 |
+|---|---|---|---|---|
+| no correction | 0.27 | 0.31 | 0.13 | 0.05 |
+| first corrections (front only) | 0.22–0.23 | 0.23–0.24 | 0.05 | 0.03 |
+| full-range corrections | 0.26 | 0.17 | 0.03 | 0.03 |
+| the same, one arm at a time | **0.13** | **0.13** | — | — |
+| the same, shoulder_1 sweep, both arms | 0.19 | 0.21 | — | — |
+| after one more refinement each | 0.17 | 0.22 | 0.03 | 0.03 |
+
+- With both arms moving, each shoulder_1 shakes more than it does alone. The
+  excess is mostly the once-per-cycle part near 50°/s (24–28 Hz): two to four
+  times what the same joint shows alone. Two runs of the same corrections
+  differ by 0.04–0.07.
+- **More one-arm fitting has run out.** At 50°/s two runs of the same motor
+  disagree (0.034–0.043) by about as much as is left to remove (0.05–0.07).
+- **Fitting both corrections together did not help** (both arms in mirror, 5
+  test pushes, 2 tries, 3 interleaved rounds): left 0.185 → 0.184, right
+  0.160 → 0.168. A simulated pair had gone from 0.31 to 0.02.
+- **Why: what is left is not the same every time.** With identical settings
+  the once-per-cycle shake at 50°/s changes from swing to swing by as much as
+  its own size, while the twice-per-cycle part mostly repeats. A fixed table
+  can't remove that, so more fitting is pointless until the change is
+  understood.
+- **The change is per swing, not per start.** Two swings within one start
+  differed by 0.157 (left) in one start and 0.039 in another; different
+  starts differ by 0.05-0.21. So a small adjustment after each start would
+  not fix it. Within a swing the moves agree: five predict 48-83% of the
+  change in the sixth.
+- **It needs both shoulder_1s turning, with or without a correction.** Five
+  identical 37 deg/s moves per start, once-per-cycle shake (left / right)
+  and its change between repeats:
+
+  | Arms moving | shake | change |
+  |---|---|---|
+  | one, corrected | 0.06 / 0.04 | 0.02 / 0.02 |
+  | both, corrected | 0.12 / 0.11 | 0.12 / 0.11 |
+  | both, not corrected | 0.18 / 0.18 | 0.15 / 0.16 |
+
+  So the one-arm correction works and repeats; the rest comes from the pair.
+- **It swells and fades on a slow cycle of about 0.13-0.14 Hz (7-7.5 s)**,
+  the same in both arms, mostly in two stretches of the move. The phase
+  differs from start to start. In the core only the shake and the loop's
+  reaction to it follow it, not the loop timing or the feedback age.
+- **At different speeds (37 and 25 deg/s) it stays.** Each motor's own
+  once-per-cycle line at 37 deg/s is 0.11-0.12 / 0.11 against 0.05 / 0.03
+  with the other arm still. The other motor's lines reach only 0.01-0.04, so
+  it is not simply shake passing through the body.
+- **The rate is the same in both arms, measured separately, in every start**
+  and crept from 0.130 to 0.145 Hz over one session (0.130 again after an
+  hour's rest).
+- **Only while lifting.** Change between repeats 0.12-0.21 when the motor
+  puts out 5-15 W, 0.02-0.03 when it lowers or carries little. With one arm
+  moving, lifting makes no difference (0.01-0.02).
+- **Not the supply voltage, as far as the motors can report it** (0x9A, 0.1 V
+  steps, read every tick by a test-only core through the `AXOL_RT_ENC2`
+  lane): 24.0-24.3 V at any load, no sag when both lift. A turning motor
+  shows a 0.08-0.09 V line at its own frequency; 0.005-0.007 V of it reaches
+  the other motor. Faster ripple than the reading can show is not excluded.
+- **The cause is still open.** One slow 1.1-1.3 Nm vector per motor, through
+  the response measured place by place, explains 45-60% of the change.
+- **Adjusting two slowly changing numbers per motor does not work.** Replayed
+  on seven two-arm recordings per arm it left the shake the same (about 5%
+  less with the response measured place by place), and a 30% / 30 deg error
+  in the response made most of them worse. Not flown.
+- An uncorrected swing at 50 deg/s with both arms tripped the vibration guard
+  (left shoulder_1, 0.30 deg RMS) 4 s in. Use 37 deg/s for such tests.
+- **Checked and not the cause:** the arms out of step (within 1 ms, one swing
+  3 ms); one constant extra push per motor (explains 19%, shuffled data 13%).
+- **Tried, not kept: predicting the shake across the push delay,** on the
+  theory that the 54 Hz push pumps the 27 Hz mode. 4 interleaved rounds: left
+  0.197 → 0.171 (3 of 4 rounds), right 0.161 → 0.160. The swing-to-swing
+  change stayed. Reading the table at the commanded angle instead looked
+  worse in simulation and was not flown.
+- **Also possible, not built:** let the table depend on angle as well as
+  load. Fitted on one run it predicts the other run 19–25% better.
+- **Not worth it so far:** a slow once-per-turn reading error of about 0.2° on
+  each shoulder_1. It is real, but correcting it did not lower the predicted
+  leftover.
+
+### Lessons
+
+- **Compare with a good robot early.** The same move at the same gains on
+  jelly settled in one run what a day of theory had not.
+- **The operator was right each time the numbers said otherwise:** the
+  resistor, the gearbox, the retuned canceller, the current loop. When they
+  say no better, look for what the metric misses.
+- **Find the source before tuning a cure.** Slow sweeps and the 196-cycle
+  arithmetic pointed at the motor; the canceller was tuned before that was done.
+- **Sweep at constant speed** to see a pattern that repeats by angle. In the
+  arm cycle's changing speed the buzz looked like a fixed 25–29 Hz mode, and
+  was reported as one.
+- **Simulation chose badly.** All 210 simulated cases improved with a
+  canceller tuning that made the arm worse. Use it to reject ideas and to
+  find sign errors, not to pick settings.
+- **A joint fixed alone is not a robot fixed.** Finish with the arm cycle,
+  both arms, full range.
+- **For an A/B "without",** `without_motor_corrections()` in
+  `robot/config.py` only drops the damping. The tables load separately
+  (`load_motor_corrections`), so a true "without" needs both off.
+
+### Not tested
+
+A payload (the push fault grows with load, and the correction only knows the
+load from the gravity model, so an undeclared item in the gripper is not
+seen), a power cycle and a hot motor, a joint that already has slow-profile
+friction (it keeps its stiffer gains), the motor step inside `tune.factory` on
+a real arm, and jelly as the good robot that must save nothing.

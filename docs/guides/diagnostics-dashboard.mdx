@@ -1,5 +1,5 @@
 ---
-title: "Diagnostics Dashboard"
+title: "Diagnostics dashboard"
 description: "Check motor health, watch live telemetry, and run tests, calibration and tuning from the browser."
 ---
 
@@ -11,10 +11,12 @@ The dashboard has four pages, listed under **Diagnostics** in the sidebar:
 |---|---|
 | **Live** | The CAN devices, [motor status](#motor-status), [control loop timing](#control-loop-and-can-timing) and [live telemetry](#live-telemetry). |
 | **Tests and helpers** | [Tests](#tests) and [helpers](#helpers). |
-| **Calibration** | The [calibration](#calibration) cards and the [tuning](#tuning) workbench. |
+| **Calibration** | The [calibration](#calibration) cards and the [tuning workbench](#tuning-workbench). |
 | **Run history** | Past runs and their output. See [Run history](#run-history). |
 
-The **Hardware** section at the top of **Live** lists each device on CAN (Axol or Mantis, and Jelly's wheels and lift), and lets you connect or disconnect each one.
+If Teleop is running with the arm motors off, for example because the robot [keeps it ready](/guides/control-panel#keep-teleop-ready), a notice at the top says the page can't use the robot. Press **Stop Teleop** on the notice to run tests or change motor settings. Teleop stays stopped until you start it again.
+
+The **Hardware** section at the top of **Live** lists each device on CAN (Axol or Mantis, and Jelly's wheels and lift), and lets you connect or disconnect each one. When each arm has its own CAN adapter, press **Identify arms** here after you move a CAN cable or change the robot. See [Axol and Mantis](/guides/control-panel#axol-and-mantis).
 
 On Axol on Jelly, the **Battery packs** row shows the paired packs and their charge over Bluetooth. Press **Find packs** or **Details** to open the battery packs dialog. See [Battery packs](/hardware-setup/jelly#battery-packs).
 
@@ -44,7 +46,7 @@ The buttons above the motor cards run these commands:
 
 | Button | What it does |
 |---|---|
-| **CAN setup** | Finds and sets up the Axol or Mantis hub ([`can.setup`](/cli/can-setup)). |
+| **CAN setup** | Finds and sets up the Axol or Mantis hub, or separate arm adapters ([`can.setup`](/cli/can-setup)). |
 | **CAN enable** | Opens the CAN adapter picker. See [Choose CAN adapters](#choose-can-adapters). |
 | **Set CAN ID** | Changes a motor's CAN ID ([`motor.set-can-id`](/cli/motor-set-can-id)). |
 | **Set zero position** | Sets one motor's zero, or walks you through zeroing each joint against its end stop ([`motor.set-zero-pos`](/cli/motor-set-zero-pos)). Axol only. |
@@ -54,7 +56,7 @@ The buttons above the motor cards run these commands:
 
 In these tools, **Bus** picks the motor's arm. For a motor on a test stand, pick its CAN interface, such as `can0`, instead.
 
-**Set zero position** has two tabs. **Specific motor** zeroes one motor. **Guided** zeroes a whole arm, so it shows **Arm** in place of **Bus** and lists only the left and right arms. Pick one before you press **Run**. See [`motor.set-zero-pos`](/cli/motor-set-zero-pos#from-the-control-panel) for the steps.
+**Set zero position** has three tabs. **Specific motor** zeroes one motor. **Guided** zeroes a whole arm, so it shows **Arm** in place of **Bus** and lists only the left and right arms. **Head** zeroes the motorized head. Pick one before you press **Run**. See [`motor.set-zero-pos`](/cli/motor-set-zero-pos#from-the-control-panel) for the steps.
 
 Mantis grippers calibrate themselves, so Mantis has no zeroing. To restore a saved configuration file, run [`motor.restore-config`](/cli/motor-restore-config) in a terminal.
 
@@ -128,15 +130,16 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 | **Lift cycle** ([`diag.lift-cycle`](/cli/diag-lift-cycle)) | Runs the lift up and down on a mounted Axol. Axol only. |
 | **Base cycle** ([`diag.base-cycle`](/cli/diag-base-cycle)) | Drives Jelly up to 0.5 m in each direction, turns it both ways and runs the lift up and down. Jelly only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
+| **Sensor alignment check** ([`diag.sensor-align`](/cli/diag-sensor-align)) | Measures how far apart the lidar, the head camera and the wrist cameras put the same surfaces. Teleop must be running. Nothing moves. |
 | **Motor burn-in** ([`motor.burn-in`](/cli/motor-burn-in)) | Sets the IDs and zeros of loose motors on a test stand, then turns each one a full turn both ways for hours. Pick the CAN interface the motors are on. Never run it on an assembled arm. |
 
-While a test runs, a panel in the corner shows the elapsed time and the run's latest line. Press **Show output** to read every line the run printed so far. When the run ends, the panel says **Finished**, **Stopped** or **Failed** and keeps the output open until you press **Close**. The full log is also kept in [Run history](#run-history).
+While a test or a calibration runs, a panel in the corner shows the elapsed time and the run's latest line. Press **Show output** to read every line the run printed so far. When the run ends, the panel says **Finished**, **Stopped** or **Failed** and keeps the output open until you press **Close**. The full log is also kept in [Run history](#run-history).
 
 The arm, lift and base cycles run for 1 hour by default. Set **Duration** in the dialog to change it, in minutes. A cycle that is running when the time is up finishes first. Set **Duration** to `0` to run until you press **Stop**.
 
 These three tests take over the CAN bus while they run. They drive the arms and Jelly with the same controllers as teleop.
 
-To check Mantis triggers against their grippers, run [Teleoperation](/operations/teleop) with Mantis selected. It needs only CAN.
+To check Mantis triggers against their grippers, run [Teleop](/operations/teleop) with Mantis selected. It needs only CAN.
 
 ### Lift cycle
 
@@ -174,20 +177,28 @@ The lift helpers appear only on Axol on Jelly. **Update Mantis firmware** appear
 
 ## Calibration
 
-The **Calibration** page has the calibration cards at the top and the [tuning](#tuning) workbench below them. Click a card, set the options in the dialog, and press **Run**.
+The **Calibration** page has a card for each calibration, above the tuning workbench. Click a card, set the options in the dialog, and press **Run**. Each one needs the robot to itself, except **Calibrate lidar**.
 
 | Card | What it does |
 |---|---|
-| **Factory calibration** ([`tune.factory`](/cli/tune-factory)) | Measures friction and gravity for all 14 joints, on both arms at the same time. It takes about 50 minutes. Leave **Velocities** empty to use the default slow speeds (1, 2, 3, 5, 8, 15 and 30 °/s). On Axol on Jelly, it holds Jelly's wheels in place. See [Calibrating Axol](/guides/axol-calibration). |
-| **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID and pick the board. Each step you take shows a button on the run panel. You lift the arms at the start and lower them at the end. In between they move on their own. After a run stops, **Continue the last run** keeps its saved recordings. |
+| **Factory calibration** ([`tune.factory`](/cli/tune-factory)) | Measures friction and gravity for all 14 joints, on both arms at the same time, starting at the wrists. It ends with an accuracy check for each arm. Plan for about 1 hour. On Axol on Jelly, Jelly's wheels are held in place. See [Calibrating Axol](/guides/axol-calibration). |
+| **Calibrate cameras** ([`calibration.cameras`](/cli/calibration-cameras)) | Measures where the head and wrist cameras sit. Type the board's ID and pick the board. Turn on **Wall step** for arms that work reaching forward, such as at shelves. Turn on **Gripper step** to line up both arms with the head camera. You lift the arms at the start and lower them at the end. In between they move on their own. Plan for about 30 minutes, and 10 more for each of these steps. See [Calibrating the Cameras](/operations/camera-calibration). |
+| **Calibrate lidar** ([`calibration.lidar`](/cli/calibration-lidar)) | Measures which way the lidar faces and where the upper body sits on Jelly, so the lidar and the cameras show things in the same place. Teleop must be running, and you drive Jelly. Plan for about 5 minutes. Shown when a lidar is set up. |
+| **Refit gravity** ([`tune.gravity-refit`](/cli/tune-factory#refitting-gravity-from-normal-use)) | Improves how well the arms hold a pose, from the moves you made since the last calibration. Nothing moves. |
 | **Joint Tracker license** ([`reforge.setup`](/advanced/joint-tracker#calibrate)) | Installs Reforge's tools and registers both arms for a Joint Tracker license. The arms don't move. |
 | **Joint Tracker calibration** ([`reforge.calibrate`](/advanced/joint-tracker#calibrate)) | Moves both arms to measure them, then saves a Joint Tracker model and tuned PD gains for each arm and turns Joint Tracker on. On Axol on Jelly, it holds Jelly's wheels in place. |
 
-These cards appear on Axol only. Run **Factory calibration** before **Joint Tracker calibration**. If you run **Factory calibration** again later, run **Joint Tracker calibration** again too.
+On the **Factory calibration** card, leave **Velocities (°/s)** empty to use the default slow speeds (1, 2, 3, 5, 8, 15 and 30 °/s). Fewer velocities make the run faster and the friction fit coarser.
 
-## Tuning
+Each step you take shows a button on the run panel, such as **Continue**. The calibrations are Axol only.
 
-The tuning workbench is on the **Calibration** page, below the calibration cards. It runs the tuning commands with every option on the page. Pick a tab, set the values, and press **Run**. Sine and step runs chart live while they run, and the full charts and scores appear when the run finishes.
+Run **Factory calibration** before **Joint Tracker calibration**. If you run **Factory calibration** again later, run **Joint Tracker calibration** again too.
+
+<a id="tuning"></a>
+
+## Tuning workbench
+
+The tuning workbench is on the **Calibration** page, under the calibration cards. It runs the tuning commands with every option on the page. Pick a tab, set the values, and press **Run**. Sine and step runs chart live while they run, and the full charts and scores appear when the run finishes.
 
 Gain fields (kp, kd, kd_host, kd_host_hz, kd_host_q) start at the joint's current value: the defaults plus this robot's calibration. That is what runs if you leave a field empty. Angles are in degrees. Gains are in Nm/rad and Nm·s/rad.
 
@@ -198,6 +209,7 @@ Gain fields (kp, kd, kd_host, kd_host_hz, kd_host_q) start at the joint's curren
 | **Recorded motion** | [`tune.motion`](/cli/tune-motion): replays a reference motion and scores how well each joint follows it. |
 | **Friction** | [`tune.friction`](/cli/tune-friction): measures one joint's friction. Turn on **Save to calibration** to keep the result. |
 | **Gravity** | [`tune.gravity`](/cli/tune-gravity): measures one link's center of mass. Run it after friction, from the wrist to the shoulder. |
+| **Motor** | [`tune.motor`](/cli/tune-motor): checks a shoulder motor that makes the arm vibrate, and corrects it. |
 | **Build motion** | [`motion.build`](/cli/motion-build): turns a recorded session into a reference motion for **Recorded motion**. |
 | **IK** | [`diag.offline kinematics`](/cli/diag-offline): analyzes a teleop recording without hardware. |
 
@@ -211,7 +223,7 @@ Gain fields (kp, kd, kd_host, kd_host_hz, kd_host_q) start at the joint's curren
 
 Gravity fixes the sag a joint shows when it holds still under load, which gain tuning can't fix. Its chart shows measured torque against joint angle, with the model before and after the fit.
 
-On the **Friction** tab, leave **Velocities** empty to sweep 7.2 to 72 °/s.
+On the **Friction** tab, an empty field sweeps 7.2 to 72 °/s.
 
 ### Recorded motion
 

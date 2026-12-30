@@ -16,14 +16,17 @@ export { axolWsUrl, axolHttpsOrigin, resolveAuthority } from "./serverUrl"
 export { AxolConnectionStatus, AxolState, parseAxolAlert } from "./types"
 export type {
   AxolAlert,
+  AxolHeadNeutral,
   AxolPoseData,
   AxolJointState,
   AxolMode,
   AxolPoseMode,
   AxolPoseSourceKind,
   AxolReengage,
+  AxolSceneAnnounce,
   AxolSettingDef,
   AxolSettings,
+  AxolViewMode,
   ConfirmAction,
 } from "./types"
 export type { CameraStreams } from "./useAxolVideo"

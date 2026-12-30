@@ -194,6 +194,17 @@ class VRFrame(BaseModel):
             :meth:`almond_axol.teleop.worker.IKWorker._start_stow`. Outside
             it, with the parcel gripper, a press tucks both arms in as a
             pair (``arm_stow``).
+        head: The headset's own pose, in the same space as the controllers.
+            It turns the robot's motorized head when one is attached (see
+            :meth:`almond_axol.robot.head.Head.apply_vr_frame`) and is
+            recorded in MCAP episodes. ``None`` from an older web build.
+            Never interpolated: the head filters it.
+        head_neutral_yaw: The headset yaw (rad, positive left) that means
+            straight ahead for the robot's head: the way the operator's
+            camera screens face, which B re-anchors. ``None`` when the headset
+            has placed no screens.
+        head_neutral_pitch: The same for the pitch (rad, positive up), which
+            is a little below level because the screens are.
         box_stow: Server-internal: a request, set by the teleop core on the
             frames it forwards to the IK worker until the worker reports the
             stow under way, to start the box-mode stow. Headsets leave it
@@ -213,6 +224,10 @@ class VRFrame(BaseModel):
             by the core on the frame it forwards to the IK worker. Session
             modes are switched out of band with ``{"type": "set", ...}``
             messages, not through frames.
+        view:    ``"full"`` while the headset is worn, or ``"controllers"``
+            while it is off the head and only the controllers drive (the
+            Teleop page then shows the robot). Older headset apps leave it
+            unset.
     """
 
     l_ee: VRPose
@@ -250,7 +265,11 @@ class VRFrame(BaseModel):
     l_stick_click: bool = False
     r_stick_click: bool = False
     stow: bool = False
+    head: VRPose | None = None
+    head_neutral_yaw: FiniteFloat | None = None
+    head_neutral_pitch: FiniteFloat | None = None
     box_stow: bool = False
     arm_stow: bool = False
     box_leader: Literal["left", "right"] | None = None
     reengage: Literal["clutch", "ramp"] | None = None
+    view: Literal["full", "controllers"] = "full"

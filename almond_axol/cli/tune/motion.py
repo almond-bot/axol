@@ -2164,7 +2164,8 @@ async def _run(args: argparse.Namespace) -> list[GuardTrip]:
     traj_playback = [to_full(row) for row in sent]
 
     # Production playback always runs through the Rust core, matching teleop.
-    arm_channels: dict[str, None] = {}
+    # The bus tune.motor was told to use, if any; None leaves an arm out.
+    arm_channels: dict[str, str | None] = dict(getattr(args, "arm_channels", {}))
     if args.arms == "right":
         arm_channels["left_channel"] = None
     elif args.arms == "left":
@@ -2172,6 +2173,8 @@ async def _run(args: argparse.Namespace) -> list[GuardTrip]:
     robot = Axol(
         config=config, record=args.record, loop_hz=args.loop_hz, **arm_channels
     )
+    # tune.motor's trials; otherwise the robot's calibration, as in teleop.
+    robot.motor_corrections = getattr(args, "motor_corrections", None)
 
     # The wrist cameras' IMUs see what the encoders cannot (backlash, flex,
     # the gripper itself). Opened before bring-up, so a camera that is slow
@@ -2347,6 +2350,8 @@ async def _run(args: argparse.Namespace) -> list[GuardTrip]:
             )
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("\n  interrupted — returning to rest before disabling ...")
+        else:
+            args.finished = True  # for tune.motor: every pass played to its end
         finally:
             current = asyncio.current_task()
             if current is not None:

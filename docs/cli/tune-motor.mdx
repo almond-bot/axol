@@ -1,0 +1,66 @@
+---
+title: "tune.motor"
+description: "Check a shoulder motor that pushes unevenly and correct it, so the arm stops vibrating."
+---
+
+Some shoulder motors push unevenly as they turn, and the whole arm vibrates when the joint moves. This command checks one shoulder motor. If the motor needs a correction, the command measures it, tests it and saves it.
+
+Run it when the [arm cycle](/cli/diag-arm-cycle#push-check) says a shoulder pushes unevenly. [`tune.factory`](/cli/tune-factory) runs the same check on every shoulder motor. You can also run it from the **Motor** tab in the [diagnostics dashboard](/guides/diagnostics-dashboard).
+
+```bash
+axol tune.motor --r --joint shoulder_1
+axol tune.motor --l --joint shoulder_2
+axol tune.motor --r --joint shoulder_1 --check    # only say if it needs a correction
+```
+
+## Before you start
+
+- Clear the space in front of, behind, above and beside the arm. `shoulder_1` swings from 80° behind to 170° forward. `shoulder_2` swings out to 170°.
+- Empty the gripper, and let both arms hang at rest.
+- Keep the E-Stop within reach.
+- Stop any other operation that is using Axol.
+
+## What happens
+
+1. The joint swings through its range once at each of three speeds: 50, 37 and 25°/s. The other joints hold still.
+2. If the motor pushes evenly, the command says so and ends. This takes about 2 minutes, and nothing is saved.
+3. Otherwise the joint swings several more times while the command measures the correction.
+4. The command compares the joint with and without the correction, three times each. It prints the vibration of the arm at each speed.
+5. The correction is saved only if the arm vibrates less in every comparison and no move got worse.
+
+A motor that needs a correction takes about 25 minutes. To stop early, press Ctrl-C once. The arm returns to rest and nothing is saved.
+
+If the correction isn't saved because it didn't help enough, contact Almond.
+
+## What to expect
+
+The correction is measured with one arm moving, and it works best that way. When both arms lift at the same time, some vibration can remain. The [arm cycle](/cli/diag-arm-cycle#push-check) moves both arms, so a corrected motor can still fail its push check. If it does, contact Almond.
+
+## After it is saved
+
+Axol loads the correction every time it starts. It is stored in `~/.almond/calibration.json`, and [`calibration.push`](/cli/tune-factory#calibration-push) uploads it with the rest of the calibration.
+
+If Almond corrected a motor before delivery, Axol downloads the correction with the rest of its calibration the first time it starts on a computer. This works with any hub. It needs the internet once, and keeps the calibration for later starts.
+
+The correction belongs to one motor. Run the command again after you:
+
+- replace the motor,
+- take the motor off and mount it in another position,
+- update the motor's firmware,
+- calibrate the joint's friction for the first time with `tune.friction --profile slow`.
+
+Until you do, Axol runs that motor without a correction and prints a warning when it starts.
+
+You can zero the joint again without repeating the measurement. Axol adjusts the correction to the new zero.
+
+`tune.factory` measures the correction again by itself.
+
+You can run the command again at any time. It starts from the saved correction and replaces it only if the new one passes the same comparison.
+
+| Flag | Description |
+|---|---|
+| `--l` / `--r` | Arm side (required) |
+| `--joint JOINT` | `shoulder_1` or `shoulder_2` (required) |
+| `--check` | Only say whether the motor needs a correction |
+| `--channel IFACE` | SocketCAN interface override for setups without the Axol hub adapter |
+| `--raw-dir DIR` | Keep the recording of every swing in this folder |

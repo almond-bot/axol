@@ -24,6 +24,7 @@ import math
 
 from ..motor import ControlMode, Joint, Motor
 from ..motor.damiao import DamiaoMotor
+from ..motor.errors import MotorError
 from ..motor.myactuator import (
     _MA_KD_MAX,
     _MA_KP_MAX,
@@ -36,6 +37,9 @@ from ..robot.axol import (
     end_stop_offset_from_position,
     fixed_stop_wrap_correction,
 )
+
+#: Position reads tried before a motor counts as silent (0.1 s each).
+POSITION_READ_ATTEMPTS = 5
 
 
 class JointFrameMotor:
@@ -107,12 +111,31 @@ class JointFrameMotor:
     async def get_position(self) -> float:
         """Current position (rad, joint frame), re-deriving the boot wrap.
 
-        Raises ``MotorError`` (from :func:`fixed_stop_wrap_correction`) when
-        the reading fits no plausible band — the zero is unset or stale.
+        A missed reply is retried (:data:`POSITION_READ_ATTEMPTS` reads), so
+        one lost frame can't end an hour-long calibration.
+
+        Raises ``MotorError`` when the motor never answers, or (from
+        :func:`fixed_stop_wrap_correction`) when the reading fits no plausible
+        band — the zero is unset or stale.
         """
-        motor_pos = await self.motor.get_position()
+        motor_pos = await self._read_motor_position()
         self._refresh_wrap(motor_pos)
         return motor_pos + self.frame_offset
+
+    async def _read_motor_position(self) -> float:
+        arm = {True: "left ", False: "right ", None: ""}[self._is_left]
+        name = f"{arm}{self.joint.value}"
+        for attempt in range(1, POSITION_READ_ATTEMPTS + 1):
+            try:
+                return await self.motor.get_position()
+            except MotorError as exc:
+                if attempt == POSITION_READ_ATTEMPTS:
+                    raise MotorError(
+                        f"The {name} motor did not answer {attempt} position "
+                        f"reads in a row. Check its cable and power. ({exc})"
+                    ) from exc
+                print(f"  ! {name} missed a position read, trying again.")
+        raise AssertionError("unreachable")
 
     async def set_impedance(
         self, p_des: float, v_des: float, kp: float, kd: float, t_ff: float

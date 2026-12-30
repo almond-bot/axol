@@ -263,6 +263,8 @@ class BringUpScriptTest(unittest.TestCase):
             .replace(str(setup._GLOBAL_LOCK_FILE), str(lock))
             .replace(str(setup._AXOL_PROFILE.lock_file), str(lock))
         )
+        # The transceiver and direct-interface tails are host specific.
+        script = script.replace(str(setup.CAN_DIRECT_LIST), str(tmp / "none"))
         result = subprocess.run(
             ["bash", "-c", script],
             capture_output=True,
@@ -352,6 +354,8 @@ class RunWhileBridgedTest(unittest.TestCase):
             patch.object(setup, "_find_dual_serials", return_value=(None, None)),
             patch.object(setup, "_find_single_serials", return_value=roles),
             patch.object(setup, "_attached_supported_usb_serials", return_value=set()),
+            patch.object(setup, "_find_direct_buses", return_value=((None, None), [])),
+            patch.object(setup, "_release_direct_jelly"),
             patch.object(setup, "drop_bridged_usb_rules") as drop,
             patch.object(setup, "_apply_setup") as apply_setup,
             patch.object(setup, "_pull_factory_calibration"),

@@ -342,7 +342,7 @@ class WireTest(unittest.TestCase):
 
         # Proto 17 brought the 10-float target slot with the tau_cap field
         # (18 to 23 keep the target layout).
-        self.assertEqual(CONFIG_PROTO, 23)
+        self.assertEqual(CONFIG_PROTO, 24)
         for cls, robot in (
             (
                 Axol,
@@ -453,6 +453,8 @@ class TeleopLoopTest(unittest.TestCase):
         teleop._ik_loop_times_lock = threading.Lock()
         teleop._vr_frame_times = []
         teleop._vr_frame_times_lock = threading.Lock()
+        teleop._motors_lock = threading.Lock()
+        teleop._motors_waiters = []
         teleop.step = lambda: (np.zeros(8, np.float32), np.zeros(8, np.float32))
         return teleop
 

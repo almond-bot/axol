@@ -1,0 +1,267 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Small screens. `phone` is a narrow window: the controls and the chat are
+ * sheets at the bottom. `short` is a phone on its side: they are a column on
+ * the right. `compact` is either. Keep them in step with COMPACT_QUERY in
+ * lib/view-insets.ts. Touch sizes go with `pointer-coarse`, at any width.
+ */
+@custom-variant compact {
+  @media (width < 40rem), (height < 31.25rem) {
+    @slot;
+  }
+}
+@custom-variant phone {
+  @media (width < 40rem) {
+    @slot;
+  }
+}
+@custom-variant short {
+  @media (width >= 40rem) and (height < 31.25rem) {
+    @slot;
+  }
+}
+
+/*
+ * Teleop's toolbar between a phone and a wide desktop. It stays on one line by
+ * giving up its least useful text first, a step at a time:
+ *
+ * - `bar-trim`: no **View from** label, temperature, battery voltage or key hint.
+ * - `bar-icons`: Layers, the cameras, Settings and healthy motors are icons.
+ * - `bar-tight`: **View from** is an icon too, and menus lose their arrow.
+ * - `bar-flow`: one run of buttons from the left, the switch and the stop
+ *   buttons first, as on a phone. Long warnings take a second line.
+ *
+ * Each width is what the longest state needs (motors moving, a motor fault).
+ * Touch targets are bigger, so a touch screen takes each step sooner. `compact`
+ * screens have their own rules and none of these.
+ */
+@custom-variant bar-trim {
+  @media (width >= 40rem) and (height >= 31.25rem) and (width < 96rem),
+    (pointer: coarse) and (width >= 40rem) and (height >= 31.25rem) and (width < 100rem) {
+    @slot;
+  }
+}
+@custom-variant bar-icons {
+  @media (width >= 40rem) and (height >= 31.25rem) and (width < 85rem),
+    (pointer: coarse) and (width >= 40rem) and (height >= 31.25rem) and (width < 90rem) {
+    @slot;
+  }
+}
+@custom-variant bar-tight {
+  @media (width >= 40rem) and (height >= 31.25rem) and (width < 74rem),
+    (pointer: coarse) and (width >= 40rem) and (height >= 31.25rem) and (width < 78rem) {
+    @slot;
+  }
+}
+@custom-variant bar-flow {
+  @media (width >= 40rem) and (height >= 31.25rem) and (width < 61rem),
+    (pointer: coarse) and (width >= 40rem) and (height >= 31.25rem) and (width < 64rem) {
+    @slot;
+  }
+}
+
+/*
+ * Almond dark theme, mapped into shadcn token names so the ui/* primitives
+ * pick up the brand palette automatically. Canvas is near-black charcoal with
+ * a single lime-yellow accent (#eff483), matching the marketing site.
+ */
+:root {
+  --background: #121212;
+  --foreground: #ffffff;
+
+  --card: #161618;
+  --card-foreground: #ffffff;
+
+  --popover: #1a1a1a;
+  --popover-foreground: #ffffff;
+
+  --primary: #eff483;
+  --primary-foreground: #0a0a0a;
+
+  --secondary: #1f1f23;
+  --secondary-foreground: #ffffff;
+
+  --muted: #1f1f23;
+  --muted-foreground: #a1a1aa;
+
+  --accent: #1f1f23;
+  --accent-foreground: #ffffff;
+
+  --destructive: #f87171;
+  --destructive-foreground: #0a0a0a;
+
+  --border: rgba(255, 255, 255, 0.1);
+  --input: rgba(255, 255, 255, 0.14);
+  --ring: #eff483;
+
+  --radius: 0.625rem;
+
+  /* Teleop's layout: the gap to each edge of the window, clear of a notch
+     and the home bar. */
+  --edge: 0.75rem;
+  --edge-l: max(var(--edge), env(safe-area-inset-left));
+  --edge-r: max(var(--edge), env(safe-area-inset-right));
+  --edge-t: max(var(--edge), env(safe-area-inset-top));
+  --edge-b: max(var(--edge), env(safe-area-inset-bottom));
+  /* Where the view's own controls end on the right: at the edge, or at the
+     column of a phone on its side. */
+  --view-r: var(--edge-r);
+  /* Measured by lib/view-insets.ts; these hold until then. */
+  --bar-b: 3.5rem;
+  --dock-t: 0px;
+  --view-h: 100dvh;
+}
+
+@media (width < 40rem), (height < 31.25rem) {
+  :root {
+    --edge: 0.5rem;
+  }
+}
+
+@media (width >= 40rem) and (height < 31.25rem) {
+  :root {
+    --side-w: min(360px, 44vw);
+    --view-r: calc(var(--side-w) + var(--edge-r) + 0.5rem);
+  }
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-heading: "Geist Variable", "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+}
+
+* {
+  border-color: var(--border);
+}
+
+html {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+body {
+  margin: 0;
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  /* A drag that starts on a control never pulls the page or reloads it. */
+  overscroll-behavior: none;
+}
+
+/* Fingers need bigger targets than a mouse. A switch and a slider grow
+   theirs in their own components. */
+@layer base {
+  @media (pointer: coarse) {
+    button:not([role="switch"]) {
+      min-width: 2.75rem;
+      min-height: 2.75rem;
+    }
+    select,
+    textarea,
+    input:not([type="checkbox"], [type="radio"], [type="range"]) {
+      min-height: 2.75rem;
+    }
+    input:is([type="checkbox"], [type="radio"]) {
+      width: 1.25rem;
+      height: 1.25rem;
+    }
+  }
+}
+
+/* Horizontal page padding that also clears the notch in landscape
+   (viewport-fit=cover): the usual 1rem / 1.5rem gutters, grown to the
+   safe-area inset when the device reports a larger one. */
+@utility safe-x {
+  padding-left: max(1rem, env(safe-area-inset-left));
+  padding-right: max(1rem, env(safe-area-inset-right));
+
+  @media (min-width: 640px) {
+    padding-left: max(1.5rem, env(safe-area-inset-left));
+    padding-right: max(1.5rem, env(safe-area-inset-right));
+  }
+}
+
+/* Native selects draw their arrow flush against the right border; swap it for
+   a chevron inset like the text. Unlayered so it beats the px-* utilities,
+   which would otherwise run long option text under the arrow. */
+select:not([multiple]):not([size]) {
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='rgba(255,255,255,0.55)' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.75rem center;
+  background-size: 1rem;
+  padding-right: 2.25rem;
+}
+
+/* iOS zooms the page in on a focused field with smaller text, which pushes
+   the stop controls off the screen. Unlayered so it beats the text-* utilities. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select:not([multiple]):not([size]) {
+    font-size: 1rem;
+  }
+  select:not([multiple]):not([size]) {
+    background-position: right 0.5rem center;
+    padding-right: 1.75rem;
+  }
+}
+
+/* The R3F canvas in the VR route fills its (fixed, full-screen) parent. */
+canvas {
+  display: block;
+}
+
+/* Floating toast entrance (see components/ui/toast.tsx). */
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.animate-toast-in {
+  animation: toast-in 160ms ease-out;
+}

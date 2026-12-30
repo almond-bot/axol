@@ -55,6 +55,14 @@ const ARM_HUB_IFACES: [&str; 2] = ["can_alm_axol_l", "can_alm_axol_r"];
 /// same dual-channel hub as the arms, so the same no-ACK reports.
 const MANTIS_HUB_IFACES: [&str; 2] = ["can_mantis_l", "can_mantis_r"];
 
+/// The Jelly wheel and chest buses (`CAN_BASE` / `CAN_CHEST`).
+const SINGLE_BUS_IFACES: [&str; 2] = ["can_alm_axol_b", "can_alm_axol_c"];
+
+/// Arm buses on direct CAN interfaces — `almond_axol.constants.CAN_DIRECT_LIST`,
+/// one interface name per line. The bring-up script configures every name
+/// listed here, so a purge may flap them through it.
+const DIRECT_LIST: &str = "/etc/almond-axol/can/direct_interfaces";
+
 /// Whether `iface` is a dual-channel hub channel (arm or Mantis), whose
 /// no-ACK reports mean the motors lost power ([`CanSock::watch_ack_errors`]).
 /// The Jelly wheel and chest buses run on CANable (candleLight) adapters,
@@ -145,6 +153,24 @@ fn bringup_script_in(provisioned: &Path, home: Option<&Path>) -> Option<PathBuf>
         .filter(|p| p.is_file())
 }
 
+/// Whether running the bring-up script flaps `iface`.
+///
+/// The named profile interfaces keep the script as before. Any other name
+/// (a direct interface such as `can0`) only counts when it is listed in
+/// `direct_list`: the script never touches an unlisted interface, so running
+/// it would report a purge that left the queue full.
+fn script_flaps(iface: &str, direct_list: &Path) -> bool {
+    if ARM_HUB_IFACES.contains(&iface)
+        || MANTIS_HUB_IFACES.contains(&iface)
+        || SINGLE_BUS_IFACES.contains(&iface)
+    {
+        return true;
+    }
+    std::fs::read_to_string(direct_list)
+        .map(|text| text.lines().any(|line| line.trim() == iface))
+        .unwrap_or(false)
+}
+
 fn bringup_script() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     bringup_script_in(Path::new(BRINGUP_SCRIPT), home.as_deref())
@@ -157,7 +183,8 @@ fn bringup_script() -> Option<PathBuf> {
 /// holds, which it transmits on the next open. Otherwise, or when the reset
 /// cannot run, flap the interface — preferring the installed bring-up script
 /// because the dual-channel adapter is most reliable when both channels are
-/// flapped together. A purge performed
+/// flapped together. A direct interface the script does not configure is
+/// flapped on its own ([`script_flaps`]). A purge performed
 /// for the other arm within the last three seconds counts for this arm too.
 ///
 /// Returns false when the flap could not be run at all — most often because
@@ -169,7 +196,7 @@ fn bringup_script() -> Option<PathBuf> {
 pub fn purge_tx_queue(iface: &str) -> bool {
     let mut last = LAST_PURGE.lock().unwrap();
     let reset = reset_script_for(iface, Path::new(RESET_SCRIPT));
-    let script = bringup_script();
+    let script = bringup_script().filter(|_| script_flaps(iface, Path::new(DIRECT_LIST)));
     if (reset.is_some() || script.is_some()) && last.is_some_and(|t| t.elapsed() < PURGE_DEDUPE) {
         return true;
     }
@@ -275,6 +302,27 @@ mod tests {
         // the chest bus.
         assert!(!reports_no_ack("can_alm_axol_b"));
         assert!(!reports_no_ack("can_alm_axol_c"));
+    }
+
+    #[test]
+    fn script_flaps_profile_buses_and_listed_direct_interfaces_only() {
+        let dir = scratch("direct");
+        let list = dir.join("direct_interfaces");
+        for iface in ARM_HUB_IFACES
+            .into_iter()
+            .chain(MANTIS_HUB_IFACES)
+            .chain(SINGLE_BUS_IFACES)
+        {
+            assert!(script_flaps(iface, &list));
+        }
+        // No list: a direct interface is flapped on its own, never by a
+        // script that would leave its queue full and report success.
+        assert!(!script_flaps("can0", &list));
+        std::fs::write(&list, "# comment\ncan0\n  can1  \n").unwrap();
+        assert!(script_flaps("can0", &list));
+        assert!(script_flaps("can1", &list));
+        assert!(!script_flaps("can2", &list));
+        assert!(!script_flaps("can", &list));
     }
 
     #[test]

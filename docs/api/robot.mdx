@@ -8,7 +8,7 @@ description: "Hardware controllers for Axol and Jelly, simulation, configuration
 `Sim` has the same interface and renders the robot in a browser with viser. It requires the `sim` extra.
 
 ```python
-from almond_axol.robot import Axol, AxolConfig, ArmConfig, JointConfig, FrictionParams, Jelly, JellyConfig, Sim
+from almond_axol.robot import Axol, AxolConfig, ArmConfig, JointConfig, FrictionParams, Head, HeadConfig, Jelly, JellyConfig, Sim
 ```
 
 ## `Axol`
@@ -193,6 +193,51 @@ Individual arms are accessible via `axol.left` and `axol.right` (`AxolArm`), whi
 <Note>
 The Mantis rig (`almond_axol.robot.Mantis`) works the same way: `Mantis(config, left_channel, right_channel, *, defer_gripper_enable)`, with the same lifecycle. `motion_control` sends the gripper element of each target to the hardware.
 </Note>
+
+## `Head`
+
+`Head` controls the motorized head, which pans left and right and tilts up and down. [Zero the head](/cli/motor-set-zero-pos#motorized-head) before you use it.
+
+Angles are in radians. `0, 0` looks straight ahead, positive pan is to Axol's left and positive tilt is up. The head runs its own control loop, so you set a target and it moves there.
+
+```python
+import math
+from almond_axol.robot import Head, HeadConfig, detect_head
+
+cfg = detect_head(HeadConfig())          # None when no head answers
+if cfg is not None:
+    with Head(cfg) as head:              # turns to look straight ahead
+        head.set_target(math.radians(30), math.radians(-10))
+        print(head.position.pan, head.position.tilt)
+        head.look_forward()
+```
+
+`async with` works too. Without a config, `Head()` loads `head.*` from the shared settings file. `SimHead` has the same methods and needs no hardware.
+
+| Member | Description |
+|---|---|
+| `set_target(pan, tilt)` | Turn to these angles. Targets outside the limits stop at the limit. |
+| `look_forward()` | Turn to straight ahead. |
+| `jog(pan, tilt)` | Turn at a fraction of the jog speed, from `-1` to `1` per axis. Call it repeatedly. The head stops when the calls stop. |
+| `position`, `target` | Measured and requested angles, each with `pan` and `tilt`. |
+| `sample` | The latest reading: angles, velocities, torques and the time it was read. |
+| `follow`, `set_follow(follow)` | Whether the head follows the headset in teleop. |
+| `fault` | Why the head stopped, or `None`. |
+
+A head fault turns the head's motors off. It doesn't stop the arms.
+
+| `HeadConfig` field | Default | Description |
+|---|---|---|
+| `enabled` | `True` | Use the head when it is attached. |
+| `channel` | `can_alm_axol_h` | CAN interface of the head. |
+| `follow` | `True` | Follow the headset in teleop and data collection. |
+| `pan_min_deg`, `pan_max_deg` | `-75`, `75` | Pan limits. The end stops are at ±80°. |
+| `tilt_min_deg`, `tilt_max_deg` | `-55`, `35` | Tilt limits. The end stops are at about -60° and 40°. |
+| `max_speed` | `180` | Fastest turn toward a target, in deg/s. |
+| `return_speed` | `60` | Speed when it returns to straight ahead, in deg/s. |
+| `jog_speed` | `40` | Full jog speed, in deg/s. |
+| `max_torque` | `2.0` | Most torque each motor uses, in Nm. |
+| `simulate` | `False` | Add a simulated head to sim teleop and jog. |
 
 ## `Jelly`
 

@@ -275,6 +275,71 @@ class FileTest(unittest.TestCase):
                 )
             self.assertIn(message, str(ctx.exception))
 
+    def test_arm_mounts(self) -> None:
+        from unittest.mock import patch
+
+        from almond_axol.camera_calibration.procedure import arm_mount_entries
+
+        turn = Rotation.from_rotvec(np.radians([2.5, -0.5, 1.0])).as_matrix()
+        doc = self._doc(arm_mounts=arm_mount_entries({"left_s1_0": turn}))
+        doc["version"] = 2
+        loaded = calfile.parse(json.dumps(doc).encode(), Path("x.json"))
+        np.testing.assert_allclose(loaded.arm_mounts["left_s1_0"], turn, atol=1e-9)
+        # A file with arm mounts is version 2, one without stays version 1.
+        plain = calfile.document(
+            robot_serial="S",
+            calibration_id="c",
+            calibrated_at="2026-12-01T00:00:00Z",
+            status="pass",
+            transforms=doc["transforms"],
+        )
+        self.assertEqual(plain["version"], 1)
+        mounted = calfile.document(
+            robot_serial="S",
+            calibration_id="c",
+            calibrated_at="2026-12-01T00:00:00Z",
+            status="pass",
+            transforms=doc["transforms"],
+            arm_mounts=arm_mount_entries({"left_s1_0": turn}),
+        )
+        self.assertEqual(mounted["version"], 2)
+        # Software that reads version 1 only doesn't use a version 2 file.
+        with (
+            patch.object(calfile, "VERSION", 1),
+            self.assertRaises(calfile.CalibrationFileError),
+        ):
+            calfile.parse(json.dumps(mounted).encode(), Path("x.json"))
+        axes = calfile.parse(
+            json.dumps(self._doc(joint_axes={"left_s2_0": [0, 0.6, 0.8]})).encode(),
+            Path("x.json"),
+        ).joint_axes
+        np.testing.assert_allclose(axes["left_s2_0"], [0, 0.6, 0.8])
+        with_axes = calfile.document(
+            robot_serial="S",
+            calibration_id="c",
+            calibrated_at="2026-12-01T00:00:00Z",
+            status="pass",
+            transforms=doc["transforms"],
+            joint_axes={"left_s2_0": [0, 0.6, 0.8]},
+        )
+        self.assertEqual(with_axes["version"], 2)
+        for bad_axis in ({"left_s2_0": [0, 0, 2]}, {"left_s2_0": [1, 0]}, [1]):
+            with self.assertRaises(calfile.CalibrationFileError):
+                calfile.parse(
+                    json.dumps(self._doc(joint_axes=bad_axis)).encode(), Path("x.json")
+                )
+        far = Rotation.from_rotvec(np.radians([12.0, 0, 0])).as_matrix()
+        for bad in (
+            {"left_s1_0": {"rotation_xyzw": [0, 0, 0, 2]}},
+            {"left_s1_0": {"rotation_xyzw": [1, 2]}},
+            arm_mount_entries({"left_s1_0": far}),
+            [1, 2],
+        ):
+            with self.assertRaises(calfile.CalibrationFileError):
+                calfile.parse(
+                    json.dumps(self._doc(arm_mounts=bad)).encode(), Path("x.json")
+                )
+
     def test_failed_calibration_is_not_used(self) -> None:
         loaded = calfile.parse(
             json.dumps(self._doc(status="fail")).encode(), Path("x.json")
@@ -667,3 +732,34 @@ class CliTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImuUpTest(unittest.TestCase):
+    def test_up_comes_from_a_still_imu_in_the_optical_frame(self) -> None:
+        from almond_axol.camera_calibration.recording import _UpFinder
+
+        turn = Rotation.from_euler("x", 10, degrees=True).as_matrix()
+        up_imu = np.array([0.0, -0.6, -0.8])
+        t0 = 1_000_000_000
+        samples = [
+            (t0 + i * 5_000_000, *(9.8 * up_imu + 0.01 * np.sin(i)), 0.005)
+            for i in range(400)
+        ]
+        # The IMU turns at 0.3 rad/s for a while: no up then.
+        samples[200:260] = [(t, x, y, z, 0.3) for t, x, y, z, _ in samples[200:260]]
+        finder = _UpFinder(
+            samples,
+            {"cam_imu": ("cam_optical", turn)},
+            "cam_imu",
+            "cam_optical",
+        )
+        up = finder.at(t0 + 100 * 5_000_000)
+        assert up is not None
+        np.testing.assert_allclose(up, turn @ up_imu, atol=1e-3)
+        self.assertIsNone(finder.at(t0 + 230 * 5_000_000))
+        # No samples, or an IMU frame not hung from the camera: no up.
+        self.assertIsNone(finder.at(t0 + 10_000 * 5_000_000))
+        other = _UpFinder(
+            samples, {"cam_imu": ("elsewhere", turn)}, "cam_imu", "cam_optical"
+        )
+        self.assertIsNone(other.at(t0 + 100 * 5_000_000))

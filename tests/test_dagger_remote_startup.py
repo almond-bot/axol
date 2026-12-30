@@ -45,6 +45,7 @@ def test_remote_startup_uses_selected_rest_pose_and_waits_before_connect(
     config.teleop_config.vr_teleop_config.rest_pose_right = [-0.2] * 7
     events = []
     robot, reset, policy, teleop = Mock(), Mock(), Mock(), Mock()
+    teleop.head = None
     robot._left_pos_keys = [f"left_joint_{index}.pos" for index in range(8)]
     robot._right_pos_keys = [f"right_joint_{index}.pos" for index in range(8)]
     relay = Mock()
@@ -138,6 +139,7 @@ def remote_startup_session(tmp_path):
     config.robot_config.action_space = "cartesian"
     events = []
     robot, reset, policy, teleop, recorder, worker = (Mock() for _ in range(6))
+    teleop.head = None
     robot._left_pos_keys = ["left_joint.pos"]
     robot._right_pos_keys = ["right_joint.pos"]
     robot.positions = ([0.2], [-0.2])

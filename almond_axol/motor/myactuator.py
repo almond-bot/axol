@@ -45,6 +45,7 @@ _MA_READ_VERSION = 0xB2  # system software VersionDate (uint32, e.g. 2026042402)
 _MA_READ_MODEL = 0xB5  # motor model string (5 ASCII chars per index)
 _MA_MULTI_TURN_ANGLE = 0x92
 _MA_MOTOR_STATUS_2 = 0x9C  # temperature, current, velocity, encoder
+_MA_READ_ENCODER_ZERO = 0x62
 _MA_SET_ENCODER_ZERO = 0x64
 _MA_POS_CONTROL = 0xA4  # absolute position closed-loop control
 _MA_VELOCITY_CONTROL = 0xA2  # speed closed-loop control
@@ -466,6 +467,39 @@ class MyActuatorMotor(MotorDriver):
         """Read the firmware VersionDate (uint32, e.g. 2026042402) via 0xB2."""
         resp = await self._request(self._cmd(_MA_READ_VERSION))
         return int(struct.unpack_from("<I", resp, 4)[0])
+
+    async def get_encoder_zero(self) -> int:
+        """The stored zero position of the output encoder, in counts (0x62).
+
+        Set when the joint is zeroed (0x64), so it differs between motors and
+        changes when one is zeroed again.
+        """
+        resp = await self._request(self._cmd(_MA_READ_ENCODER_ZERO))
+        return int(struct.unpack_from("<i", resp, 4)[0])
+
+    async def get_factory_data(self) -> tuple[int, int, int, int]:
+        """``(build date, encoder calibration, direction, output counts)``.
+
+        The factory motor number is 0 on every motor seen, but the encoder
+        calibration differs between motors, and zeroing the joint (0x64) is
+        not documented to write any of these. ``output counts`` is one turn of
+        the encoder :meth:`get_encoder_zero` counts in.
+        """
+        built, calibration, direction, counts = [
+            round(await self._read_param(index))
+            for index in (
+                MyActuatorParam.FACTORY_TIME,
+                MyActuatorParam.ENCODER_CALIBRATION_VALUE,
+                MyActuatorParam.CHANGE_DIRECTION,
+                MyActuatorParam.SECOND_ENCODER_RESOLUTION,
+            )
+        ]
+        if counts < 1024:
+            raise MotorError(
+                f"MyActuator motor {self._motor_id:#04x}: output encoder of "
+                f"{counts} counts a turn"
+            )
+        return built, calibration, direction, counts
 
     async def _read_model(self) -> str:
         """Read the full motor model string via 0xB5 (e.g. ``"RMD-X6-P20-60"``).

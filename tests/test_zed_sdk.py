@@ -99,6 +99,7 @@ def _fake_sl(
     sl.TIME_REFERENCE = SimpleNamespace(IMAGE="IMAGE")
     sl.VIEW = SimpleNamespace(LEFT="LEFT", RIGHT="RIGHT")
     sl.DEPTH_MODE = SimpleNamespace(NONE="NONE")
+    sl.FLIP_MODE = SimpleNamespace(OFF="OFF", ON="ON", AUTO="AUTO")
     sl.Mat = _FakeMat
 
     def _params() -> Any:

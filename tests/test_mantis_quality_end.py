@@ -141,6 +141,7 @@ def _run_take(
         "mcap_mode": False,
         "keep_discards": keep_discards,
         "jelly_state": None,
+        "head_state": None,
         "teleop": teleop,
         "robot": robot,
         "recorder": recorder,

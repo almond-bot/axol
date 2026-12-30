@@ -159,6 +159,7 @@ class AtomicDownloadTests(unittest.TestCase):
 _DUO = driver._VARIANTS_BY_PACKAGE["stereolabs-zedbox-duo"]  # noqa: SLF001
 _MINI = driver._VARIANTS_BY_PACKAGE["stereolabs-zedbox-mini"]  # noqa: SLF001
 _ZEDLINK_DUO = driver._VARIANTS_BY_PACKAGE["stereolabs-zedlink-duo"]  # noqa: SLF001
+_MIC742 = driver._VARIANTS_BY_PACKAGE["stereolabs-advantech-mic742"]  # noqa: SLF001
 
 
 class DriverVariantTests(unittest.TestCase):
@@ -171,6 +172,7 @@ class DriverVariantTests(unittest.TestCase):
                 "stereolabs-zedbox-duo",
                 "stereolabs-zedbox-mini",
                 "stereolabs-zedlink-duo",
+                "stereolabs-advantech-mic742",
             },
         )
         for variant in driver._VARIANTS:  # noqa: SLF001
@@ -184,11 +186,74 @@ class DriverVariantTests(unittest.TestCase):
                 )
                 release, revision = variant.l4t
                 self.assertIn(f"L4T{release}.{revision}.", variant.deb_version)
-                self.assertIn(f"/R{release}.{revision}/", variant.url)
+                self.assertRegex(variant.url, rf"/R?{release}\.{revision}/")
+                self.assertTrue(variant.url.startswith("https://downloads.almond.bot/"))
+                self.assertTrue(
+                    variant.fallback_url.startswith("https://download.stereolabs.com/")
+                )
+                self.assertEqual(
+                    variant.url.split("/drivers/", 1)[1],
+                    variant.fallback_url.split("/drivers/", 1)[1],
+                )
 
     def test_zedlink_duo_pin_targets_the_agx_on_l4t_39_2(self) -> None:
         self.assertEqual(_ZEDLINK_DUO.l4t, ("39", "2"))
-        self.assertEqual(_ZEDLINK_DUO.deb_version, "1.4.4-LI-MAX96712-L4T39.2.0")
+        self.assertEqual(_ZEDLINK_DUO.deb_version, "1.5.1-LI-MAX96712-L4T39.2.0")
+
+    def test_mic742_pin_targets_the_thor_on_l4t_39_2(self) -> None:
+        self.assertEqual(_MIC742.l4t, ("39", "2"))
+        self.assertEqual(_MIC742.deb_version, "1.5.0-L4T39.2.0")
+        self.assertIn("/partners/advantech/MIC742/39.2/1.5.0/", _MIC742.url)
+
+    def test_mirror_miss_falls_back_to_stereolabs(self) -> None:
+        calls: list[str] = []
+
+        def fetch(url: str, destination: Path, **_: object) -> None:
+            calls.append(url)
+            if url == _MIC742.url:
+                raise RuntimeError("HTTP Error 404")
+            destination.write_bytes(b"deb")
+
+        with tempfile.TemporaryDirectory() as directory:
+            deb = Path(directory) / _MIC742.deb_name
+            with (
+                patch.object(driver, "atomic_https_download", side_effect=fetch),
+                patch.object(driver.sys, "stdout"),
+            ):
+                driver._download_pinned(_MIC742, deb)  # noqa: SLF001
+            self.assertEqual(deb.read_bytes(), b"deb")
+        self.assertEqual(calls, [_MIC742.url, _MIC742.fallback_url])
+
+    def test_both_servers_failing_names_each(self) -> None:
+        with (
+            patch.object(
+                driver, "atomic_https_download", side_effect=RuntimeError("down")
+            ),
+            patch.object(driver.sys, "stdout"),
+            self.assertRaisesRegex(RuntimeError, "downloads.almond.bot.*stereolabs"),
+        ):
+            driver._download_pinned(_DUO, Path("/nonexistent/x.deb"))  # noqa: SLF001
+
+    def test_drivers_current_needs_every_installed_driver_at_its_pin(self) -> None:
+        cases = {
+            "nothing installed": ({}, True),
+            "at pin": ({_MIC742.package: _MIC742.deb_version}, True),
+            "older": ({_MIC742.package: "1.4.3-L4T39.2.0"}, False),
+            "unpinned": ({"stereolabs-zedlink-quad": "1.5.1-X"}, False),
+        }
+        for name, (installed, expected) in cases.items():
+            with (
+                self.subTest(name),
+                patch.object(
+                    driver, "_installed_driver_packages", return_value=installed
+                ),
+                patch.object(
+                    driver,
+                    "_is_older",
+                    side_effect=lambda a, b: a.split("-")[0] < b,
+                ),
+            ):
+                self.assertEqual(driver.drivers_current(), expected)
 
     def test_l4t_check_uses_each_variants_own_release(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -217,7 +282,9 @@ class DriverVariantTests(unittest.TestCase):
             installed,
             {"stereolabs-zedbox-mini": "1.4.0-SL-MAX9296-ZEDBOX-MINI-L4T36.4.0"},
         )
-        self.assertEqual(run.call_args.args[0][-1], "stereolabs-zed*")
+        self.assertEqual(
+            run.call_args.args[0][-2:], ["stereolabs-zed*", "stereolabs-advantech-*"]
+        )
 
     def test_outdated_mini_driver_is_upgraded(self) -> None:
         # The customer case: a ZED Box Mini flashed with driver 1.4.0 running
@@ -241,9 +308,9 @@ class DriverVariantTests(unittest.TestCase):
 
         upgrade.assert_called_once_with(_MINI)
         # Recorded for provision (or the installer / updater) to reboot for.
-        request.assert_called_once_with("stereolabs-zedbox-mini 1.4.3 camera driver")
+        request.assert_called_once_with("stereolabs-zedbox-mini 1.5.1 camera driver")
         printed = "".join(c.args[0] for c in stdout.write.call_args_list)
-        self.assertIn("REBOOT REQUIRED: stereolabs-zedbox-mini 1.4.3", printed)
+        self.assertIn("REBOOT REQUIRED: stereolabs-zedbox-mini 1.5.1", printed)
 
     def test_current_duo_driver_is_left_alone(self) -> None:
         upgrade = Mock()

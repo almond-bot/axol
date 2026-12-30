@@ -12,6 +12,8 @@ It exits with an error on any failure. Dropped, garbled or frozen frames point a
 
 Run it with exactly one ZED camera connected, either a ZED X One (mono) or a ZED X (stereo). The command detects which one. Pass `--kind mono` or `--kind stereo` to choose. It doesn't touch the arms, so you can run it while the diagnostics dashboard shows live motor data.
 
+Teleop uses the cameras while it runs. If the service keeps Teleop ready, stop it before you run this from a terminal: press **Stop** on **Teleop** in the control panel. See [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
+
 ```bash
 axol diag.zed-cable
 axol diag.zed-cable --kind stereo                   # force the stereo (ZED X) pipeline

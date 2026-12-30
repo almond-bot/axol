@@ -1,9 +1,9 @@
 ---
 title: "serve"
-description: "Run the Axol web control panel to drive the robot from a browser."
+description: "Run the Axol web control panel and the agent page to drive the robot from a browser."
 ---
 
-Runs the **Axol web control panel**, a local server that lets you drive the robot from a browser instead of a terminal. From the panel you can start, watch and stop teleoperation, gravity compensation, data collection, dataset replay and policy inference.
+Runs the **Axol web control panel**, a local server that lets you drive the robot from a browser instead of a terminal. From the panel you can start, watch and stop teleoperation, gravity compensation, data collection, dataset replay and policy inference. The same server also serves the [agent page](/guides/agent-page), made for Axol on Jelly v2.
 
 With the [one-command install](/installation), this command already runs as a system service (`axol.service`). It starts at boot and restarts automatically, and the control panel offers an update when a newer [release](https://github.com/almond-bot/axol/releases) exists. You run it by hand only on a development install:
 
@@ -13,7 +13,17 @@ axol serve --port 9000
 axol serve --open             # also open a browser window on startup
 axol serve --host 127.0.0.1   # localhost only
 axol serve --no-tls           # plain HTTP instead of HTTPS
+axol serve --keep-ready       # keep Teleop running with the arm motors off
 sudo "$(command -v axol)" serve              # hardware development (CAN setup, ZED daemon)
+```
+
+On start it prints where the control panel is, and the agent page when it is built:
+
+```
+Axol control panel:
+  Local : https://localhost:8001
+  LAN   : https://192.168.1.50:8001
+  Agent page (Axol on Jelly v2): https://localhost:8001/agent/
 ```
 
 Run it with `sudo` so the panel can set up CAN and restart the ZED daemon.
@@ -22,7 +32,7 @@ When that folder is in a user's home, each recording is owned by that user
 after every episode save, as with the installed service.
 
 <Tip>
-  For a walkthrough of the control panel, from connecting to Axol and assigning cameras to running each operation, see the [Web Control Panel guide](/guides/control-panel).
+  For a walkthrough of the control panel, from connecting to Axol and assigning cameras to running each operation, see the [control panel guide](/guides/control-panel).
 </Tip>
 
 | Flag | Description |
@@ -31,33 +41,54 @@ after every episode save, as with the installed service.
 | `--port INT` | Port to listen on. Default `8001`. |
 | `--open` | Open a browser window on startup. Off by default. |
 | `--no-tls` | Serve plain HTTP instead of HTTPS. TLS is on by default. |
+| `--keep-ready`, `--no-keep-ready` | Keep Teleop running with no browser open, with the arm motors off. See [Keep Teleop ready](#keep-teleop-ready). Without either flag, the installed service follows the **Keep Teleop ready** setting, and a server you run by hand starts nothing until you ask. |
 
 <Warning>
   `axol serve` is a trusted-LAN control service, not a multi-user authenticated API. Keep ports 8000/8001 behind the robot network or a host firewall; do not expose them directly to the internet.
 </Warning>
 
+## Keep Teleop ready
+
+The installed service can keep Teleop running with no browser open. Set it with **Keep Teleop ready** under **General settings → System** in the [control panel](/guides/control-panel#keep-teleop-ready), or as `system.keep_teleop_ready` in the [settings file](/guides/control-panel-settings).
+
+| Value | What the service does |
+|---|---|
+| `off` | Starts nothing until you start an operation. This is the default. |
+| `on` | Keeps Teleop running with the arm motors off whenever nothing else runs. |
+
+A change applies the next time the robot computer starts.
+
+While Teleop is kept ready:
+
+- The service connects Axol, and Jelly when Jelly is attached.
+- Teleop starts with the arm motors off. The cameras, the 3D scene and the IK solver run all the time.
+- If the robot is off, or Teleop stops by itself, the service tries again until Teleop runs.
+- An operation you start from the control panel stops Teleop first while the arm motors are off. Teleop starts again when it ends.
+- Before an update or a run on the **Diagnostics** page, press **Stop** on **Teleop**, or **Stop Teleop** on the notice that page shows.
+
+The service never turns the arm motors on. Turn on **Motors** in the control panel or on the agent page to move the arms. To use the robot or the cameras from a terminal, stop Teleop first: press **Stop** on **Teleop** in the control panel, or **Stop Teleop** in the agent page's status menu. Teleop then stays stopped until you start it again.
+
 ## TLS
 
-TLS is **on by default**, so HTTPS pages such as the hosted VR app at `axol.almond.bot` can reach this machine. On first run a self-signed certificate is created in `~/.almond/vr/certs/`. VR teleop uses the same certificate, so accepting it once covers both.
+TLS is **on by default**, so HTTPS pages such as the hosted control panel at `axol.almond.bot` and the hosted agent page at `agent.almond.bot` can reach this machine. On first run a self-signed certificate is created in `~/.almond/vr/certs/`. VR teleop and the camera video on port 8000 use the same certificate, so accepting it once covers both.
 
 To connect from a browser on another machine, open the printed **LAN** URL once and accept the certificate warning. Pass `--no-tls` to disable TLS entirely (plain HTTP).
 
 ## The web UI
 
-With the [one-command install](/installation), the control panel and VR interface come with each release. Open `https://<host-ip>:8001` to use them, or use the hosted UI at [axol.almond.bot](https://axol.almond.bot).
+With the [one-command install](/installation), the control panel, the VR interface and the agent page come with each release. Open `https://<host-ip>:8001` to use the control panel, or use the hosted UI at [axol.almond.bot](https://axol.almond.bot). Open the agent page at `https://<host-ip>:8001/agent/`, or at [agent.almond.bot](https://agent.almond.bot).
 
-On the **Main** [channel](/guides/control-panel#channel), the computer builds the control panel itself during each update. See [`web.install`](/cli/web-install).
+On the **Main** or **Branch** [channel](/guides/control-panel#channel), the computer builds the web UI itself during each update. See [`web.install`](/cli/web-install).
 
 In a repo checkout, `axol serve` serves `web/app/dist` when you have built it. Without a build, `axol serve` still runs and serves the API only. Use the hosted UI at [axol.almond.bot](https://axol.almond.bot), or build the UI once:
 
 ```bash
 cd web
 npm install
-npm run build --workspace=packages/axol-vr-client
-npm run build --workspace=app
+npm run build
 ```
 
-For details, see [Build the web UI](/advanced/development-install#build-the-web-ui) in the development install guide.
+This builds the control panel, the VR interface and the agent page. For details, see [Build the web UI](/advanced/development-install#build-the-web-ui) in the development install guide.
 
 ## What it serves
 
@@ -66,9 +97,10 @@ For details, see [Build the web UI](/advanced/development-install#build-the-web-
 | `/control` | The control panel UI (operations, connections, settings). |
 | `/diagnostics` | The [diagnostics dashboard](/guides/diagnostics-dashboard): live motor data, health tiles and diagnostic scripts. |
 | `/vr` | The [VR teleop interface](/guides/vr-interface). |
+| `/agent/` | The [agent page](/guides/agent-page), for Axol on Jelly v2. |
 | `/` | Sends headset browsers to `/vr` and everything else to `/control`. |
 | `/api/*` | JSON + WebSocket API used by the UI. |
 
 <Note>
-  Operations launched from the panel run inside the `serve` process, the same way as the [`teleop`](/cli/teleop), [`gravity-comp`](/cli/gravity-comp), [`waypoints`](/cli/waypoints), [`jog`](/cli/jog), [`collect-data`](/cli/collect-data), [`replay-dataset`](/cli/replay-dataset) and [`run-policy`](/cli/run-policy) commands. Anything those commands need on the host is needed here too: CAN, the `lerobot`, `sim` and `tracker` extras, and ZED access.
+  Operations launched from the panel run inside the `serve` process, the same way as the [`teleop`](/cli/teleop), [`gravity-comp`](/cli/gravity-comp), [`waypoints`](/cli/waypoints), [`collect-data`](/cli/collect-data), [`replay-dataset`](/cli/replay-dataset) and [`run-policy`](/cli/run-policy) commands. Anything those commands need on the host is needed here too: CAN, the `lerobot`, `sim` and `tracker` extras, and ZED access.
 </Note>

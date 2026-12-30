@@ -33,6 +33,12 @@ Connections
     holds its paired packs the LiTime phone app cannot connect to them (and
     other robots cannot see them in a scan). Status is read on request: the
     pack answers a status query in about 0.25 s.
+
+    BlueZ keeps a connection up after the process that made it has gone (a
+    restart, an update, a crash), and a connected pack does not advertise.
+    The next process would search for the pack and never hear it, so
+    :meth:`PackClient.connect` first drops a link that no process is
+    listening on (:func:`drop_orphan_link`).
 """
 
 from __future__ import annotations
@@ -112,6 +118,113 @@ def _bluetooth_error(exc: BaseException) -> BaseException:
             "The Bluetooth service (bluetoothd) is not running on this computer."
         )
     return exc
+
+
+# -- a link nobody is using --------------------------------------------------
+
+_BLUEZ = "org.bluez"
+_DBUS_TIMEOUT_S = 5.0
+
+
+def _plain(value: Any) -> Any:
+    """A D-Bus property's value (dbus-fast wraps each one in a Variant)."""
+    return getattr(value, "value", value)
+
+
+def orphan_link(
+    objects: Mapping[str, Mapping[str, Mapping[str, Any]]], address: str
+) -> str | None:
+    """The BlueZ device holding a link to ``address`` that no process uses.
+
+    ``objects`` is BlueZ's ``GetManagedObjects`` reply. A link counts as
+    unused when the device is connected with its services resolved and
+    nobody is subscribed to the pack's notify characteristic: every
+    :class:`PackClient` subscribes as soon as it connects, and BlueZ ends a
+    subscription when its process leaves the bus. A link still being set up
+    (services not resolved) is left alone. Returns the device's object path,
+    or None.
+    """
+    address = address.upper()
+    for path, interfaces in objects.items():
+        device = interfaces.get("org.bluez.Device1")
+        if device is None:
+            continue
+        if str(_plain(device.get("Address", ""))).upper() != address:
+            continue
+        if not _plain(device.get("Connected", False)):
+            continue
+        if not _plain(device.get("ServicesResolved", False)):
+            continue
+        prefix = f"{path}/"
+        listening = any(
+            str(_plain(char.get("UUID", ""))).lower() == NOTIFY_UUID
+            and bool(_plain(char.get("Notifying", False)))
+            for char_path, char_interfaces in objects.items()
+            if char_path.startswith(prefix)
+            for char in [char_interfaces.get("org.bluez.GattCharacteristic1")]
+            if char is not None
+        )
+        if not listening:
+            return path
+    return None
+
+
+async def drop_orphan_link(address: str) -> bool:
+    """Disconnect a link to the pack at ``address`` that this computer's
+    Bluetooth holds and no process uses (see :func:`orphan_link`).
+
+    Returns True when a link was dropped; the pack advertises again a moment
+    later. BlueZ only: False on other systems, and on any failure, so the
+    caller carries on with its search.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        from dbus_fast import BusType, Message, MessageType
+        from dbus_fast.aio import MessageBus
+    except ImportError:
+        return False
+    bus = None
+    try:
+        bus = await asyncio.wait_for(
+            MessageBus(bus_type=BusType.SYSTEM).connect(), _DBUS_TIMEOUT_S
+        )
+        reply = await asyncio.wait_for(
+            bus.call(
+                Message(
+                    destination=_BLUEZ,
+                    path="/",
+                    interface="org.freedesktop.DBus.ObjectManager",
+                    member="GetManagedObjects",
+                )
+            ),
+            _DBUS_TIMEOUT_S,
+        )
+        if reply is None or reply.message_type != MessageType.METHOD_RETURN:
+            return False
+        path = orphan_link(reply.body[0], normalize_address(address))
+        if path is None:
+            return False
+        reply = await asyncio.wait_for(
+            bus.call(
+                Message(
+                    destination=_BLUEZ,
+                    path=path,
+                    interface="org.bluez.Device1",
+                    member="Disconnect",
+                )
+            ),
+            _DBUS_TIMEOUT_S,
+        )
+        return reply is not None and reply.message_type == MessageType.METHOD_RETURN
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the search goes ahead regardless
+        _logger.debug("looking for an unused link to %s: %s", address, exc)
+        return False
+    finally:
+        if bus is not None:
+            bus.disconnect()
 
 
 # -- scanning --------------------------------------------------------------
@@ -201,6 +314,10 @@ class PackClient:
         ``device`` is the pack's bleak device from :func:`scan_devices`; it
         skips the search on the first attempt. BlueZ runs one scan and one
         connection setup at a time, so connect packs one after another.
+
+        A link to the pack that this computer still holds from a process
+        that has gone is dropped first (:func:`drop_orphan_link`), since the
+        pack does not advertise while it is connected.
         """
         bleak = _bleak()
         last: BaseException | None = None
@@ -208,6 +325,13 @@ class PackClient:
             if attempt:
                 await asyncio.sleep(_CONNECT_RETRY_S)
             try:
+                if await drop_orphan_link(self.address):
+                    _logger.warning(
+                        "battery pack %s: dropped a Bluetooth link nobody was "
+                        "using, searching for the pack again",
+                        self.label,
+                    )
+                    device = None
                 if device is None or attempt:
                     device = await bleak.BleakScanner.find_device_by_filter(
                         self._matches, timeout=timeout

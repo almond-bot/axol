@@ -151,7 +151,7 @@ def test_sync_seeds_filters_and_replaces_old_playback_target():
     core.q = np.full(14, 99.0)
     core._segment = (core.q.copy(), core.q.copy(), 0.0, 1.0)
     with mock.patch(
-        "almond_axol.teleop.dagger.recv_with_timeout", return_value=("synced", q)
+        "almond_axol.teleop.core.recv_with_timeout", return_value=("synced", q)
     ):
         core.update_engage(frame(left=True))
     message = pipe.send.call_args.args[0]

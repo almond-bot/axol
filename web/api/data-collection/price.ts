@@ -1,7 +1,4 @@
-import {
-  DATA_REQUESTS_CLOSED,
-  type DataCollectionPrice,
-} from "../../app/src/lib/data-collection.js"
+import { DATA_REQUESTS_CLOSED, type DataCollectionPrice } from "../_lib/data-collection.js"
 import {
   PAYMENT_UNAVAILABLE,
   errorMessage,

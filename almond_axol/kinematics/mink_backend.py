@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 from collections.abc import Collection
 
 import mink
@@ -17,8 +18,9 @@ import mujoco
 import numpy as np
 
 from ..constants import Joint, urdf_body_name
-from ..policy.mink_ik import MinkIK, MinkIKConfig
+from ..policy.mink_ik import PINNED_URDF, MinkIK, MinkIKConfig
 from ..policy.mink_ik.frames import _ROOT_ORIGIN, _WORLD_TO_MODEL_R
+from .calibrated import derived_urdf
 from .config import KinematicsConfig
 
 _logger = logging.getLogger(__name__)
@@ -30,6 +32,36 @@ Pose = tuple[np.ndarray, np.ndarray]
 # rises from 0 to 1.
 _PROXIMITY_LEAD = 0.02
 _PROXIMITY_SPAN_MIN = 0.01
+
+
+_build_lock = threading.Lock()
+
+
+def _build_ik(config: MinkIKConfig, model_urdf: str | None) -> MinkIK:
+    """The Mink solver, on the bundled model or on the session's calibrated one.
+
+    A session's calibrated model (``KinematicsConfig.model_urdf``) carries the
+    arms' joint offsets; the same offsets are baked into a copy of the Mink
+    model (:func:`.calibrated.derived_urdf`), so its FK at the reported joints
+    is the true pose and its joint ranges stay in reported angles.
+
+    The tracker's source is pinned to its reference and always loads the
+    bundled file, so the copy is handed to it through its loader for the
+    length of the construction. Without a calibrated model nothing is
+    replaced.
+    """
+    path = derived_urdf(PINNED_URDF, model_urdf)
+    if path == PINNED_URDF:
+        return MinkIK(config)
+    from ..policy.mink_ik import ik_mink_backend as tracker
+
+    with _build_lock:
+        load = tracker.load_mj_model
+        tracker.load_mj_model = lambda _bundled=PINNED_URDF: load(path)
+        try:
+            return MinkIK(config)
+        finally:
+            tracker.load_mj_model = load
 
 
 def _world_position(position: np.ndarray) -> np.ndarray:
@@ -84,12 +116,13 @@ class MinkKinematicsSolver:
         self.config = config
         self.left_indices = list(range(7))
         self.right_indices = list(range(7, 14))
-        self._ik = MinkIK(
+        self._ik = _build_ik(
             MinkIKConfig(
                 mink_solve_hz=solve_hz,
                 max_joint_delta=config.max_joint_delta,
                 mink_max_joint_delta=config.max_joint_delta,
-            )
+            ),
+            config.model_urdf,
         )
         self._posture_pose = np.zeros(self.num_joints, dtype=np.float32)
         model = self._ik.model

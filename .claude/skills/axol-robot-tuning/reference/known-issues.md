@@ -42,6 +42,44 @@ calibration file and the panel settings carry no `kp` / `kd_host` /
 a new computer or after an arm swap runs the old set and logs a warning:
 start it again.
 
+**The whole arm buzzes, and the hand feels small steps, while shoulder_1 or
+shoulder_2 moves; `can_trace.py summary` says `quiet`.**
+Cause: an uneven RMD-X8-P20 shoulder motor (`SKILL.md`, "Uneven shoulder
+motor"). The buzz is loudest at wrist_3, but the wrist is only where it
+shows: wrist_3 shook 50–62 mdeg while shoulder_1 moved and 3 mdeg while
+shoulder_2 did. The buzz is strongest near 50 and 25°/s, where it lands on
+the arm's own mode at about 27 Hz. Fix: `axol tune.motor`. Don't replace
+wrist motors for it.
+
+**The arm cycle fails its push check on both shoulder_1s, but each passes
+moving alone.**
+Cause: not known yet. With both shoulder_1s turning, each motor shakes two to
+three times as much at its own once-per-cycle frequency as it does alone, only
+while lifting, swelling and fading over about 7 s (0.13 alone, 0.17-0.26
+together in the arm cycle). It happens with and without a correction and at
+different speeds. It is not simply shake through the body, and the supply
+voltage the motors report stays steady (`history.md`, "The two arms
+together"). Hand off. To see it, run the arm cycle with `--joints shoulder_1`,
+once with `--no-left`, once with `--no-right` and once with both.
+
+**A shoulder pushes nearly twice as hard as asked, or reads about 0.55x in
+the arm cycle's torque check.**
+Cause: the motor's `CURRENT_SAMPLE_RES` setting doesn't match the resistor
+it is built with. The model name doesn't tell which: RMD-X8-P20-120s on
+firmware 2026042402 have 2, a batch on 2026051001 has 1, and the -150 has 1.
+The motor's own torque reading looks normal, only gravity shows it. Older
+software refused to start and told people to write the "expected" value,
+which is how good motors got the wrong one. The arm cycle now measures it
+and corrects it. Power-cycle, then run it again. **Never write this setting
+from a table or from another robot.** It was a real fault on the robot with
+the uneven motors, but fixing it did not change the buzz.
+
+**The arm cycle's torque check is off on several joints of one arm.**
+Usually the payload: `--payload-kg` (the panel's **Payload kg per gripper**)
+doesn't match what the grippers hold, so every joint is off by the missing
+weight. Run it with empty grippers and 0. The test changes a motor only when
+the rest of its arm reads correctly.
+
 **One arm's wrist_1 (or another MyActuator joint) jitters with an item in
 the gripper and looks fine with the gripper empty; its motor torque is
 several times choppier than the same joint on the other arm.**
@@ -91,6 +129,10 @@ watchdog: something touched the arm or the gravity model is far off. Check
 the space, then the calibration — and on a robot with its own end-effector,
 that its gravity comp is loaded (`robot_report.py` → `effective_config`
 wrist_3 `mass` / `com` aren't the stock 0.75 kg defaults).
+It can also be a false alarm on a fast motion: the watchdog allows for
+gravity but not for the torque that speeds the arm up. `fast_swing` tripped
+it 1.3 s in on shoulder_2 (12 Nm, nothing touched). Check with the person
+that nothing was touched, then use a slower motion. Don't raise the limit.
 
 **`tune.motion` fails bringing up / calibrating a gripper on a gripperless
 robot.** Set the panel's `axol.has_gripper` to false (`tune.motion` follows
@@ -100,6 +142,12 @@ it); on an older checkout pass `--no-gripper`.
 bare calibrated defaults and ignored the panel settings (hand-tuned gains,
 link mass, stiffness). Update the checkout; the first output line says
 `Config: panel settings …`.
+
+**An elbow runs into its end stop in teleop, or the arms keep clear of the
+wrong body.**
+The panel's Axol model doesn't match the robot. Set to Ox Cart on a legacy
+Axol, it lets the elbows bend 24° past straight, which the legacy limits
+don't allow. Fix the model in the panel settings before anyone uses teleop.
 
 **A calibration run hit something / the arm went where it shouldn't.**
 The calibration tools have no tracking guard (only `tune.motion` does). Full
@@ -123,6 +171,8 @@ through zero (17% of `fc` at 1 °/s). Lever: `stribeck_gain` A/B (Phase 4).
 ## Calibration
 
 **`! Gravity fit rejected: fitted CoM shift N mm exceeds the 60 mm cap`.**
+(`tune.gravity`, and `tune.factory --no-held-poses`; otherwise the factory's
+whole-arm fit sets the gravity.)
 Benign. The data is fine (measured gravity matches the model to within ~5%
 scale); the fit can only move one link's CoM with its mass fixed, and light
 links (elbow / wrist_1, 0.25 kg) can't absorb a distributed load error. The
@@ -138,6 +188,18 @@ never runs (their heavier wrist_3 alone shifts proximal gravity ~1 Nm).
 The file is scoped to the Axol hub's serial; a file from another robot (or
 no hub attached) is ignored. `robot_report.py` →
 `calibration["calibration.json"].matches_this_hub`.
+Or it was saved for another user. Where `ALMOND_HOME` isn't set
+(`systemctl cat axol.service` shows it), the service and anything run with
+`sudo` use `/root/.almond`, and a tool run without `sudo` uses the login
+user's `~/.almond`. Compare both files, and run the report the same way as the
+thing you are checking.
+
+**A saved motor correction isn't used** (no `(corrected)` in the arm cycle,
+a warning at start-up).
+It is dropped on purpose when the motor or its firmware changed, when its zero
+moved more than 10° (a re-zero at the end stop is followed), when they can't be read, or when the joint got its first slow-profile
+friction calibration after the correction was measured. Run `tune.motor`
+again. Software without `tune.motor` ignores the field.
 
 **Settings keys under `axol.experiments.*`** (e.g. `friction_load_gain`,
 `integrator_hz`) no longer exist; they are dropped silently. Harmless.
@@ -189,6 +251,19 @@ Dependencies only change with `pyproject.toml` / `uv.lock`; on a Jetson
 never run a bare `uv sync` (AGENTS.md has the safe command).
 
 ## Measurement
+
+**A buzz "doesn't follow the motor's angle".**
+Check it on a constant-speed sweep before believing it. The arm cycle
+speeds up and slows down all the time, which smears a pattern that repeats
+by angle; the same buzz locked to 196 cycles per turn as soon as the speed
+was constant. Buzz frequency = joint speed (°/s) × 196.1 / 360, and twice
+that.
+
+**A joint's own encoder says it jerks, or says it is smooth.**
+On an uneven motor the position reading itself is wrong by up to 0.5°, so
+steps in it can be false, and a setting can look better there while the arm
+gets worse. Compare with the motor's own speed signal, a held light joint
+(wrist_2, wrist_3) or the elbow.
 
 **Results flip between runs.**
 Creep ripple drifts ±30% between sessions, and a joint can switch between

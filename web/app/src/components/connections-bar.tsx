@@ -30,7 +30,7 @@ import {
   type JellyStatus,
   type MotorHealth,
   type RobotStatus,
-  type UpdateChannel,
+  type UpdateTarget,
   type UpdateStatus,
 } from "@/lib/supervisor"
 import { Button } from "@/components/ui/button"
@@ -204,7 +204,7 @@ function SelectedBadge({ saving }: { saving: boolean }) {
  * The host tile also carries the host power controls (restart / shut down,
  * each behind a confirmation) — the Disconnect button only drops this
  * browser's view and never touches the machine — and, on a host that can
- * update itself, the software channel (latest release or main).
+ * update itself, the software channel (latest release, main or a branch).
  */
 export function ConnectionsBar({
   conn,
@@ -249,8 +249,8 @@ export function ConnectionsBar({
   update?: UpdateStatus | null
   /** An update or channel switch is applying. */
   updating?: boolean
-  /** Reinstalls the host software from the other channel. */
-  onSwitchChannel?: (channel: UpdateChannel) => void
+  /** Reinstalls the host software from another channel or branch. */
+  onSwitchChannel?: (target: UpdateTarget) => void
   /** Installs the uploaded offline bundle (Install from file). */
   onInstallBundle?: () => void
   /** Hands a fresh update status to the page (Install from file polls it). */
@@ -608,9 +608,12 @@ export function ConnectionsBar({
         {online && (host || version) ? (
           <div className="flex flex-col gap-2">
             {host && <Detail label="Address">{host}</Detail>}
-            {update?.channel === "main" ? (
+            {update?.channel === "main" || update?.channel === "branch" ? (
               <>
-                <Detail label="Software">Main, commit {shortCommit(update.commit)}</Detail>
+                <Detail label="Software">
+                  {update.channel === "main" ? "Main" : (update.branch ?? "Branch")}, commit{" "}
+                  {shortCommit(update.commit)}
+                </Detail>
                 {update.remoteVersion && (
                   <Detail label="Latest release">{releaseTag(update.remoteVersion)}</Detail>
                 )}

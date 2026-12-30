@@ -7,9 +7,13 @@ Axol ships with two IK solvers: JAX (Pyroki), the default, and Mink, which uses 
 
 ## Select the backend
 
-In the control panel, open **Settings → Kinematics → IK solver** and choose `mink`. Choose `jax` to switch back. The setting applies to every operation you start from the panel. It is stored as `kinematics.backend` in `~/.almond/settings.json`.
+In the [control panel](/guides/control-panel#settings), open **Axol settings → Kinematics → IK solver** and choose `mink`. Choose `jax` to switch back. The setting applies to every operation you start from the panel. A Teleop that is running uses it the next time it starts.
 
-On the CLI or in a `--config_path` file, set these fields yourself:
+On the [agent page](/guides/agent-page#robot), the same setting is **IK solver** on the **Robot** tab of **Settings**.
+
+The setting is saved as `kinematics.backend` in [`~/.almond/settings.json`](/guides/control-panel-settings). The `axol` commands below read it too.
+
+To set the solver for one run, pass these fields as flags or in a `--config_path` file:
 
 | Operation | Fields to set |
 | --- | --- |

@@ -33,6 +33,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -117,6 +119,10 @@ STATE_ERROR = "error"
 # disabled between tasks). Anything else — over-temp/voltage/current, stall,
 # encoder faults, lost comm — is a fault an operation must not start over.
 _HEALTHY_MOTOR_STATUSES = {"OK", "DISABLED", None}
+
+# How old the newest telemetry frame may be for ``status()`` to report joint
+# positions from it. Frames arrive at ``SAMPLE_HZ``.
+_MOTION_FRESH_S = 2.0
 
 
 def motor_faults(
@@ -807,14 +813,30 @@ class RobotLink:
             last_ping = self._last_ping
         motors: list[dict[str, Any]] = []
         joints = self._joints()
+        # Where each joint is: the newest telemetry frame, which the link's
+        # own sampling feeds while it is idle and the passive observers feed
+        # while a task owns the bus.
+        motion = self.hub.latest_motion(_MOTION_FRESH_S)
         for arm in self._arms:
+            # While a task owns the bus this link reads nothing itself, but
+            # the passive observer still decodes the task's own traffic. Its
+            # readings expire within seconds, so a motor that loses power
+            # mid-task stops being reported rather than keeping a stale one.
+            observed: dict[Joint, dict[str, Any]] = {}
+            if state == STATE_BUSY and arm.observer is not None:
+                try:
+                    observed = arm.observer.slow_snapshot()
+                except Exception as exc:  # noqa: BLE001 - a status poll must not fail
+                    _logger.debug("observer snapshot failed: %s", exc)
             for joint in joints:
-                h = arm.health.get(joint.name, {})
+                h = arm.health.get(joint.name) or observed.get(joint) or {}
                 # No health at all means nobody is reading this motor (a task
-                # owns the bus): unknown, reported as null rather than as a
-                # reachable/unreachable claim this link cannot make.
+                # owns the bus and sends it nothing): unknown, reported as
+                # null rather than as a reachable/unreachable claim this link
+                # cannot make.
                 reachable = h.get("reachable")
                 motor = arm.motors.get(joint)
+                live = motion.get(motor_key(arm.side, joint.name))
                 motors.append(
                     {
                         "arm": arm.side,
@@ -826,6 +848,8 @@ class RobotLink:
                         "status": h.get("status"),
                         "temperature": h.get("temperature"),
                         "voltage": h.get("voltage"),
+                        # Joint angle in radians, or None with no fresh reading.
+                        "position": float(live[0]) if live else None,
                     }
                 )
         reachable = sum(1 for m in motors if m["reachable"] is True)
@@ -1323,10 +1347,34 @@ class RobotLink:
         so the operator can pick another in the UI. Interfaces that are down
         are configured (bitrate, txqueuelen) and brought up; ones already up
         are left untouched. Shared with ``axol can.enable --channels``.
-        """
-        from ..cli.can.setup import bring_up_interfaces
 
-        bring_up_interfaces([arm.channel for arm in self._arms])
+        Arms on direct interfaces (the computer's own CAN controllers) are
+        also remembered for the boot bring-up, as ``can.setup --left/--right``
+        does, so a mapping chosen in the panel survives a reboot. That needs
+        root, which the hosted serve has; a manual serve skips it.
+        """
+        from ..cli.can.setup import (
+            _PROFILE_MANAGED_CHANNELS,
+            bring_up_interfaces,
+            remember_direct_channels,
+        )
+
+        channels = [arm.channel for arm in self._arms]
+        bring_up_interfaces(channels)
+        if (
+            self._profile == "axol"
+            and os.geteuid() == 0
+            and not set(channels) & _PROFILE_MANAGED_CHANNELS
+        ):
+            try:
+                remember_direct_channels(channels)
+            except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+                _logger.warning(
+                    "Could not save the direct CAN interfaces %s for boot; they "
+                    "are up for this session only.",
+                    ", ".join(channels),
+                    exc_info=True,
+                )
 
     def _enable_can(self) -> None:
         """Bring up the CAN interfaces.

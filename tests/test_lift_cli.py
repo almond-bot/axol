@@ -291,6 +291,29 @@ class LiftCliCommandInterlockTest(unittest.IsolatedAsyncioTestCase):
                 lift.close.assert_awaited_once_with()
 
 
+class LiftGotoAbortTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_move_the_lift_aborts_ends_with_an_error(self) -> None:
+        for ended, message in (
+            (_status(stall_fault=True), "leg stalled"),
+            (_status(stall_fault=True, uneven_fault=True), "legs moved apart"),
+            (_status(drift=127), "legs moved apart"),
+        ):
+            with self.subTest(message=message):
+                lift = FakeLift(_status())
+                lift.close = AsyncMock()
+                lift.set_position = AsyncMock()
+                with (
+                    patch.object(goto, "open_lift", AsyncMock(return_value=lift)),
+                    patch.object(goto, "watch_motion", AsyncMock(return_value=ended)),
+                    self.assertRaisesRegex(SystemExit, message),
+                ):
+                    await goto._run(  # noqa: SLF001
+                        SimpleNamespace(channel="can-test", percent=50.0, speed=0)
+                    )
+                lift.set_position.assert_awaited_once()
+                lift.close.assert_awaited_once_with()
+
+
 class LiftCliHomeModeTest(unittest.TestCase):
     def _parse(self, argv: list[str]):  # noqa: ANN202
         import argparse

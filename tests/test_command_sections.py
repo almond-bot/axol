@@ -18,6 +18,7 @@ _WORKBENCH_TABS = {
     "tune.pid",
     "tune.friction",
     "tune.gravity",
+    "tune.motor",
     "tune.motion",
     "motion.build",
     "diag.offline",
@@ -63,6 +64,7 @@ class DiagnosticsSectionsTest(unittest.TestCase):
                 "diag.lift-cycle",
                 "diag.base-cycle",
                 "diag.zed-cable",
+                "diag.sensor-align",
                 "motor.burn-in",
             },
         )
@@ -71,8 +73,10 @@ class DiagnosticsSectionsTest(unittest.TestCase):
             {
                 "tune.factory",
                 "calibration.cameras",
+                "calibration.lidar",
                 "reforge.setup",
                 "reforge.calibrate",
+                "tune.gravity-refit",
             },
         )
         self.assertEqual(

@@ -69,6 +69,20 @@ VR_BUTTONS = (
     "r_tracked",
 )
 WHEEL_IDS = (1, 2, 3, 4)
+# The motorized head: a reading (at ``t``) and the setpoint sent to it.
+HEAD_FIELDS = (
+    "t",
+    "pan",
+    "tilt",
+    "pan_vel",
+    "tilt_vel",
+    "pan_trq",
+    "tilt_trq",
+    "cmd_id",
+    "cmd_t",
+    "cmd_pan",
+    "cmd_tilt",
+)
 
 # How a device applies its commands, as recorded in each command message's
 # ``control_mode``. The ring stores the index.
@@ -110,6 +124,8 @@ def tick_ring_keys() -> list[str]:
         "jelly.cmd_wz",
         "jelly.cmd_lift",
     ]
+    keys += [f"vr.head.{axis}" for axis in POSE_AXES]
+    keys += [f"head.{name}" for name in HEAD_FIELDS]
     return keys
 
 
@@ -124,6 +140,12 @@ def _finite(value: Any) -> float:
     return out if math.isfinite(out) else NAN
 
 
+def _pose_values(pose: Any) -> tuple[float, ...]:
+    """A :class:`~almond_axol.vr.models.VRPose` in :data:`POSE_AXES` order."""
+    p, q = pose.position, pose.quaternion
+    return (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
+
+
 def pack_tick(
     command: Mapping[str, Any] | None,
     frame: Any = None,
@@ -134,6 +156,7 @@ def pack_tick(
     issue_t: float | None = None,
     arm_mode: str = "impedance",
     target_seqs: tuple[int | None, int | None] | None = None,
+    head: Any = None,
 ) -> dict[str, float]:
     """One tick-ring row from the control loop's live values.
 
@@ -146,7 +169,8 @@ def pack_tick(
     :class:`~almond_axol.vr.models.VRFrame` (or ``None``). ``jelly`` is the
     running :class:`~almond_axol.robot.jelly.Jelly` (or ``None``); its times
     are on :func:`time.monotonic`, moved onto ``perf_counter`` by
-    ``perf_minus_monotonic``.
+    ``perf_minus_monotonic``. ``head`` is the running
+    :class:`~almond_axol.robot.head.Head` (or ``None``), on the same clock.
     """
     row: dict[str, float] = {
         "cmd.id": NAN if command_id is None else float(command_id),
@@ -176,16 +200,7 @@ def pack_tick(
         row["vr.seq"] = _finite(getattr(frame, "seq", None))
         row["vr.t_host"] = _finite(getattr(frame, "t_host", None))
         for side, pose in (("l", frame.l_ee), ("r", frame.r_ee)):
-            values = (
-                pose.position.x,
-                pose.position.y,
-                pose.position.z,
-                pose.quaternion.x,
-                pose.quaternion.y,
-                pose.quaternion.z,
-                pose.quaternion.w,
-            )
-            for axis, value in zip(POSE_AXES, values, strict=True):
+            for axis, value in zip(POSE_AXES, _pose_values(pose), strict=True):
                 row[f"vr.{side}.{axis}"] = _finite(value)
         for name in VR_AXES:
             row[f"vr.{name}"] = _finite(getattr(frame, name, None))
@@ -227,6 +242,32 @@ def pack_tick(
             row["jelly.cmd_vy"] = _finite(vy)
             row["jelly.cmd_wz"] = _finite(wz)
             row["jelly.cmd_lift"] = _finite(lift)
+
+    for axis in POSE_AXES:
+        row[f"vr.head.{axis}"] = NAN
+    gaze = getattr(frame, "head", None)
+    if gaze is not None:
+        for axis, value in zip(POSE_AXES, _pose_values(gaze), strict=True):
+            row[f"vr.head.{axis}"] = _finite(value)
+    for name in HEAD_FIELDS:
+        row[f"head.{name}"] = NAN
+    if head is not None:
+        reading = head.sample
+        # A head that stopped has no fresh readings: write none.
+        if reading.at > 0 and head.running:
+            row["head.t"] = float(reading.at) + perf_minus_monotonic
+            row["head.pan"] = _finite(reading.pan)
+            row["head.tilt"] = _finite(reading.tilt)
+            row["head.pan_vel"] = _finite(reading.pan_velocity)
+            row["head.tilt_vel"] = _finite(reading.tilt_velocity)
+            row["head.pan_trq"] = _finite(reading.pan_torque)
+            row["head.tilt_trq"] = _finite(reading.tilt_torque)
+        setpoint = head.latest_command
+        if setpoint is not None:
+            row["head.cmd_id"] = float(setpoint.id)
+            row["head.cmd_t"] = float(setpoint.at) + perf_minus_monotonic
+            row["head.cmd_pan"] = _finite(setpoint.pan)
+            row["head.cmd_tilt"] = _finite(setpoint.tilt)
     return row
 
 
