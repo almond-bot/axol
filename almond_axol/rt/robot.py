@@ -711,10 +711,11 @@ class Axol(RobotBase):
     async def _send_motor_corrections(self) -> None:
         """Give the core the correction of each motor that has one.
 
-        Only to the motor it was measured on: a replaced, re-zeroed or
-        reflashed one runs without, and the operator is told. A motor this
-        robot has no measurement of gets the correction stored for it
-        (:mod:`~almond_axol.robot.known_corrections`), whatever hub is fitted.
+        Only to the motor it was measured on: a replaced, moved or
+        reflashed one runs without, and the operator is told. The hub's own
+        calibration comes first. A motor it has no correction for gets the one
+        stored under the motor (:mod:`~almond_axol.robot.known_corrections`),
+        whatever hub is fitted.
         """
         corrections = getattr(self, "motor_corrections", None)
         self.corrected_motors = set()
@@ -724,7 +725,7 @@ class Axol(RobotBase):
             except (OSError, RuntimeError):
                 hub = None  # no single hub: the calibration isn't loaded either
             corrections = load_motor_corrections(hub)
-            corrections = {**await self._known_corrections(hub), **corrections}
+            corrections |= await self._known_corrections(hub, corrections)
         text = ""
         for side, arm in self._arms():
             name = "left" if side == 0 else "right"
@@ -767,9 +768,10 @@ class Axol(RobotBase):
             await self._link.correct(text)
 
     async def _known_corrections(
-        self, hub: str | None
+        self, hub: str | None, by_hub: dict[tuple[str, str], MotorCorrection]
     ) -> dict[tuple[str, str], MotorCorrection]:
-        """The corrections stored for the motors fitted here, with the damping
+        """The corrections stored under the motors fitted here, where the hub's
+        calibration has none or has that of another motor, with the damping
         they were measured with put on their joints. Runs while the bus is
         still in Python's hands and nothing has been armed."""
 
@@ -781,6 +783,13 @@ class Axol(RobotBase):
                 return None
             try:
                 motor = await read_motor_identity(driver)
+                own = by_hub.get((name, joint.value))
+                if (
+                    own
+                    and motor == own.motor
+                    and motor.zero_moved(own.motor) is not None
+                ):
+                    return None
                 return await asyncio.wait_for(
                     asyncio.to_thread(known_correction, name, joint.value, motor),
                     LOOKUP_TIMEOUT_S + 1.0,
@@ -794,8 +803,8 @@ class Axol(RobotBase):
             name = "left" if side == 0 else "right"
             for joint in (Joint.SHOULDER_1, Joint.SHOULDER_2):
                 entry = joint_calibration(name, joint.value, hub)
-                # Measured on this robot, also when it needs none: that wins.
-                if joint in arm.motors and "motor_correction" not in entry:
+                # None there: measured on this robot, and it needs none.
+                if joint in arm.motors and entry.get("motor_correction", 0) is not None:
                     calibrated = slow_friction_calibrated(entry)
                     wanted.append((name, arm, joint, calibrated))
         found = await asyncio.gather(*(look_up(n, a, j) for n, a, j, _ in wanted))
@@ -815,7 +824,10 @@ class Axol(RobotBase):
                     joint.value,
                 )
                 continue
-            plain = getattr(getattr(AxolConfig(), name), joint.value)
+            if own := by_hub.get((name, joint.value)):
+                self._drop_correction_gains(arm, name, joint, own)
+            with without_motor_corrections():
+                plain = getattr(getattr(AxolConfig(), name), joint.value)
             gains = getattr(arm._arm_config, joint.value)
             for field, value in correction.gains.items():
                 # A value set by hand stays.
