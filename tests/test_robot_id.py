@@ -214,6 +214,33 @@ def test_a_missing_motor_changes_nothing(computer) -> None:
     assert robot_id.note_robot(some, "other hub") is None
 
 
+def test_one_arm_of_another_robot_does_not_get_the_last_ones(computer) -> None:
+    ax = robot_id.note_robot(motors("a"), "hub")
+    calibrate("hub")
+    one_arm = {k: v for k, v in motors("b").items() if k.startswith("left")}
+    assert robot_id.note_robot(one_arm, "hub") is None
+    assert calibration.joint_calibration("left", "elbow", "hub") == {}
+    # What is saved now starts a file of its own.
+    calibration.update_joint_calibration(
+        "left", "shoulder_2", motor_correction=correction(), hub_serial="hub"
+    )
+    document = json.loads(calibration.CALIBRATION_PATH.read_text())
+    assert list(document["left"]) == ["shoulder_2"]
+    assert "robot_id" not in document and "right" not in document
+    # With both arms on, that file is its robot's.
+    bx = robot_id.note_robot(motors("b"), "hub")
+    assert bx not in (None, ax)
+    assert calibration.joint_calibration("left", "shoulder_2", "hub")
+
+
+def test_one_arm_of_the_same_robot_keeps_it(computer) -> None:
+    ax = robot_id.note_robot(motors("a"), "hub")
+    calibrate("hub")
+    one_arm = {k: v for k, v in motors("a").items() if k.startswith("left")}
+    assert robot_id.note_robot(one_arm, "hub") == ax
+    assert calibration.joint_calibration("left", "elbow", "hub")
+
+
 def test_the_cloud_is_asked_until_it_answers(computer, bucket, monkeypatch) -> None:
     offline = mock.Mock(side_effect=OSError("offline"))
     with mock.patch.object(cloud.urllib.request, "urlopen", offline):

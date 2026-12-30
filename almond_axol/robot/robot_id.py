@@ -86,6 +86,15 @@ def known_robot_id(hub_serial: str | None) -> str | None:
     return record.get("robot_id") or None
 
 
+def another_robot_on(hub_serial: str | None) -> bool:
+    """Whether the hub was last seen with a robot that isn't the recorded one
+    and whose ID could not be read, because only one arm was started."""
+    record = _load()
+    return bool(hub_serial) and (
+        record.get("hub_serial") == hub_serial and record.get("robot_id") == ""
+    )
+
+
 def _write(path: Path, document: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
@@ -97,12 +106,18 @@ def note_robot(motors: Mapping[str, str], hub_serial: str) -> str | None:
     """Record the robot on ``hub_serial`` from its motors' IDs; returns its ID.
 
     With some motors replaced it is still the same robot, so its calibration
-    on this computer moves to the new ID.
+    on this computer moves to the new ID. One arm alone gives no ID, but tells
+    when the recorded robot is no longer the one on the hub.
     """
     found = robot_id(motors)
-    if not found:
-        return known_robot_id(hub_serial)
     record = _load()
+    if not found:
+        known = record.get("motors")
+        if known_robot_id(hub_serial) and motors and isinstance(known, dict):
+            same = sum(known.get(slot) == motor for slot, motor in motors.items())
+            if 2 * same < len(motors):
+                _write(ROBOT_PATH, {"hub_serial": hub_serial, "robot_id": ""})
+        return known_robot_id(hub_serial)
     old = record.get("robot_id")
     if (old, record.get("hub_serial")) == (found, hub_serial):
         return found

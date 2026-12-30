@@ -59,6 +59,7 @@ from ...robot.calibration import (
 from ...robot.calibration_cloud import supabase_credentials
 from ...robot.config import without_motor_corrections
 from ...robot.identity import hub_serial
+from ...robot.robot_id import identify_attached
 from ..calibration import push_local
 from ...robot.motor_correction import (
     MAX_READING_ERROR_RAD,
@@ -535,6 +536,9 @@ def run(args: argparse.Namespace) -> None:
     quiet_noisy_loggers()
     joint = Joint(args.joint)
     side = "left" if args.l else "right"
+    if hub := hub_serial():
+        # The swing starts one arm, and the robot's ID needs both.
+        asyncio.run(identify_attached(hub))
     outcome = tune_joint(
         joint, args.l, resolve_channel(args), check_only=args.check, folder=args.raw_dir
     )

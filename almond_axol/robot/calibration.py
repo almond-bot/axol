@@ -70,7 +70,7 @@ from typing import Any
 
 from .identity import hub_serial as current_hub_serial
 from .motor_correction import MotorCorrection
-from .robot_id import known_robot_id
+from .robot_id import another_robot_on, known_robot_id
 
 _logger = logging.getLogger(__name__)
 
@@ -167,14 +167,16 @@ def _belongs(document: dict[str, Any], hub_serial: str) -> bool:
     """Whether a document is of the robot on this hub: by the robot's ID, or
     by the hub when one of the two has no ID (older files)."""
     mine, theirs = known_robot_id(hub_serial), document.get("robot_id")
-    if mine and theirs:
+    if theirs and (mine or another_robot_on(hub_serial)):
         return mine == theirs
     return document.get("hub_serial") == hub_serial
 
 
 def _stamp(document: dict[str, Any], hub_serial: str) -> dict[str, Any]:
     """The document with the identity of the robot on this hub."""
-    mine = known_robot_id(hub_serial) or document.get("robot_id")
+    mine = known_robot_id(hub_serial)
+    if mine is None and not another_robot_on(hub_serial):
+        mine = document.get("robot_id")
     return {
         **document,
         "hub_serial": hub_serial,
