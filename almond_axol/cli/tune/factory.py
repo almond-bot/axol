@@ -95,6 +95,12 @@ import numpy as np
 
 from ...constants import ARM_JOINTS, CAN_LEFT, CAN_RIGHT
 from ...motor import CanBus, ControlMode, Joint, Motor
+from ...robot.axol import (
+    _GRIPPER_CALIB_KD,
+    _GRIPPER_CALIB_KP,
+    _gripper_nominal_stroke,
+    seek_gripper_stop,
+)
 from ...robot.calibration import (
     CALIBRATION_PATH,
     load_calibration,
@@ -107,28 +113,20 @@ from ...robot.calibration_cloud import (
     push_calibration,
     supabase_credentials,
 )
-from ...robot.axol import (
-    _GRIPPER_CALIB_KD,
-    _GRIPPER_CALIB_KP,
-    _gripper_nominal_stroke,
-    seek_gripper_stop,
-)
 from ...robot.config import AxolConfig, gripper_close_direction
 from ...robot.jelly_hold import WheelsNotStarted, held_wheels, wheels_config
 from ...robot.motor_models import note_motor_models
+from ...robot.robot_id import identify_attached
 from ...tuning import (
     JointFrameMotor,
     joint_frame_motors,
     ramp_stages,
     sweep_safety,
 )
-from ...robot.robot_id import identify_attached
 from ..can.setup import hub_serial
 from .friction import (
     _SWEEP_MARGIN,
     CAL_GAINS,
-    _send_holds,
-    rest_target,
     DEFAULT_VELOCITIES_DEG,
     SLOW_VELOCITIES_DEG,
     _compare_to_gravity_model,
@@ -140,8 +138,10 @@ from .friction import (
     _motor_model,
     _ramp_verified,
     _safe_torque_off,
+    _send_holds,
     _stribeck_gain,
     fit_and_report,
+    rest_target,
     slow_profile_seconds,
     stribeck_fields,
     sweep_load,

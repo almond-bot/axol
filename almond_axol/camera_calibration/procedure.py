@@ -35,8 +35,8 @@ from typing import Any
 import numpy as np
 
 from ..constants import GRIPPER_TIP_OFFSET, is_parcel_gripper
-from .board import Board
 from ..zed import stereo_fit
+from .board import Board
 from .checks import (
     Outcome,
     ProcedureLimits,
@@ -57,8 +57,8 @@ from .checks import (
     view_counts,
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
-from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
 from .held import HELD, MIN_VIEWS, agreement, held_views
+from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
 from .recording import PLACED, Frame, Recording, read
 from .solve import CameraSpec, JointFit, Limits, View, solve
 from .stance import describe as describe_stance

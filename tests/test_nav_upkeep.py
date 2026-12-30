@@ -21,11 +21,11 @@ from almond_axol.lidar.config import pose_matrix
 from almond_axol.nav.geometry import Pose2D, planar_matrix, pose2d
 from almond_axol.nav.localization import OK, WEAK, Fix, Localizer
 from almond_axol.nav.mapping import (
-    map_path,
     OCCUPIED,
     Map,
     MapBuilder,
     MapChanges,
+    map_path,
 )
 from almond_axol.nav.odometry import LidarOdometry
 from almond_axol.nav.session import IDLE, NavSession

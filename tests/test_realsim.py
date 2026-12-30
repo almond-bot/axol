@@ -11,18 +11,21 @@ agent's loop runs the twin tools with a scripted model. Rendering the twin
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import unittest
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
-pytest.importorskip("open3d")
+# Not pytest.importorskip: ``unittest discover`` reports that as an error.
+if importlib.util.find_spec("open3d") is None:
+    raise unittest.SkipTest("the realsim extra (open3d) is not installed")
 
 from almond_axol.realsim import build as _build
 from almond_axol.realsim import capture, infer, register, texture
-
 from almond_axol.realsim.model import Capture, View
 from almond_axol.realsim.twin import Work
 
@@ -150,7 +153,7 @@ def test_the_fused_mesh_has_the_items_where_they_are(work: Work) -> None:
 
 def test_the_texture_has_each_item_s_colour(work: Work) -> None:
     s = work.segment("red box")
-    from almond_axol.realsim.build import submesh, _face_labels
+    from almond_axol.realsim.build import _face_labels, submesh
 
     v, f = submesh(work.fused.vertices, work.fused.faces, _face_labels(work) == s.id)
     v, f = texture.clean(v, f)

@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import math
 import os
-from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 import numpy as np
 
 from almond_axol.lidar.config import pose_matrix
+from almond_axol.nav import planner as nav_planner
 from almond_axol.nav.controller import DriveConfig, PathFollower
+from almond_axol.nav.explore import ExploreConfig, LocalView, choose_move, clear_along
 from almond_axol.nav.geometry import (
     Pose2D,
     planar_matrix,
@@ -32,7 +34,6 @@ from almond_axol.nav.localization import (
     save_last_pose,
     wall_scores,
 )
-from almond_axol.nav.explore import ExploreConfig, LocalView, choose_move, clear_along
 from almond_axol.nav.loops import close_loops
 from almond_axol.nav.mapping import (
     FREE,
@@ -47,10 +48,8 @@ from almond_axol.nav.mapping import (
 )
 from almond_axol.nav.obstacles import ObstacleLayer
 from almond_axol.nav.odometry import LidarOdometry, crop_box
-from almond_axol.nav import planner as nav_planner
 from almond_axol.nav.planner import NoPath, Planner, PlannerConfig, path_length
 from almond_axol.nav.safety import ObstacleMonitor, SafetyConfig, WallField
-from almond_axol.nav.stale import StaleCells
 from almond_axol.nav.session import (
     ARRIVED,
     BLOCKED,
@@ -61,6 +60,7 @@ from almond_axol.nav.session import (
     NavSession,
 )
 from almond_axol.nav.sim import SimBase, SimLidar, Wall, office_route, office_world
+from almond_axol.nav.stale import StaleCells
 from almond_axol.nav.waypoints import NavWaypoints
 
 MOUNT = pose_matrix(0.2, 0.0, 0.9, 0.0, 0.0, 0.0)

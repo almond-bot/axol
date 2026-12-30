@@ -99,8 +99,9 @@ def _desk(top: float) -> Obstacles:
 def _lined_up(planner: Any) -> tuple[np.ndarray, np.ndarray]:
     """The gripper lined up 10 cm above the point on the desk, fingers
     down, turned as the left gripper hangs at rest."""
-    from almond_axol.agent.grasp import orient_along, quat_axes
     from scipy.spatial.transform import Rotation
+
+    from almond_axol.agent.grasp import orient_along, quat_axes
 
     planner.kinematics.set_lift(LIFT)
     tip = planner.kinematics.tip(rest_q().astype(np.float64), "left")

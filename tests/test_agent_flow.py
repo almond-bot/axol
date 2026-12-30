@@ -23,9 +23,9 @@ import pytest
 from almond_axol.agent import flow
 from almond_axol.agent import workspace as ws
 from almond_axol.agent.chat import SYSTEM_PROMPT, AgentChat, server_tools
+from almond_axol.agent.grasp import axes_quat, quat_axes
 from almond_axol.agent.memory import AgentMemory
 from almond_axol.agent.robot import STANDOFF_M, AgentError, RobotTools
-from almond_axol.agent.grasp import axes_quat, quat_axes
 from almond_axol.scene import clouds as live_clouds
 from almond_axol.servo.control import ServoConfig
 from almond_axol.servo.geometry import rodrigues

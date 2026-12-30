@@ -33,7 +33,6 @@ from typing import Any
 
 import numpy as np
 
-
 JOINTS = (
     "shoulder_1",
     "shoulder_2",

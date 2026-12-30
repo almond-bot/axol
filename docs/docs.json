@@ -244,9 +244,11 @@
                 ]
               },
               {
-                "group": "Taught stations",
+                "group": "Agent",
                 "pages": [
-                  "cli/station-marker"
+                  "cli/agent-script",
+                  "cli/station-marker",
+                  "cli/realsim"
                 ]
               },
               {

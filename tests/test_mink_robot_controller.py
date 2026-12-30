@@ -13,11 +13,10 @@ from unittest import mock
 
 import numpy as np
 
-from almond_axol.utils import threadsafe
-
 from almond_axol.cli import run_policy
 from almond_axol.lerobot.robot.config_axol import AxolRobotConfig
 from almond_axol.lerobot.robot.robot_axol import AxolRobot
+from almond_axol.utils import threadsafe
 
 
 class MinkRobotControllerTest(unittest.TestCase):

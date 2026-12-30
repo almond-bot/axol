@@ -7,6 +7,7 @@ import time
 import unittest
 from typing import Any
 
+from almond_axol.constants import Joint
 from almond_axol.serve.robot_link import (
     STATE_BUSY,
     STATE_CONNECTED,
@@ -14,7 +15,6 @@ from almond_axol.serve.robot_link import (
     motor_key,
 )
 from almond_axol.serve.telemetry import TelemetryHub
-from almond_axol.constants import Joint
 
 _JOINTS = [Joint.SHOULDER_1, Joint.WRIST_2]
 

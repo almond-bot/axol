@@ -1,0 +1,30 @@
+---
+title: "agent.script"
+description: "List the agent's scripts and run an approved one from a terminal."
+---
+
+Runs a [script](/guides/agent#scripts) the agent wrote, without the AI model. Approve the script on the agent page's **Memory** view first.
+
+<Warning>
+  The robot moves as soon as the script starts. Stay near it and keep the E-Stop within reach.
+</Warning>
+
+Start Teleop and turn on **Motors** before you run a script that moves the robot. Then:
+
+```bash
+axol agent.script --list
+axol agent.script take_box --input label="spare parts" --input pull_cm=6
+axol agent.script take_box --url https://192.168.1.50:8001
+```
+
+`--list` shows each script with its status and its inputs. The status is `draft`, `approved` or `changed`. Only an `approved` script runs.
+
+The steps show in the agent chat. The command waits until the script ends, then says whether it finished or why it stopped. Press Ctrl-C to stop the script and the robot.
+
+| Argument | Default | What it does |
+|---|---|---|
+| `NAME` | | The script to run. Without a name, the command lists the scripts. |
+| `--input KEY=VALUE` | | A value for one of the script's inputs. Repeat it for each input. |
+| `--list` | | List the scripts and run nothing. |
+| `--url URL` | `https://localhost:8001` | The address of the robot computer's `axol serve`. |
+| `--no-wait` | | Start the script and return. Stop it with **Stop** in the agent chat. |

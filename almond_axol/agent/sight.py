@@ -53,8 +53,8 @@ from typing import Any
 
 import numpy as np
 
-from ..servo.tracker import _overlap
 from ..servo.things import Thing, ThingsRequest, look_distance, spot_contrast
+from ..servo.tracker import _overlap
 from . import workspace as ws
 from .grasp import quat_axes
 from .match import (
