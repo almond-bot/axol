@@ -54,7 +54,7 @@ Each recording has two parts. First you move the board in front of the head came
 
 The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. In between, every part of each arm keeps at least 10 cm from the table and from the robot's head. Between views, an arm goes up, across and down. The run doesn't know about other objects, so keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
-1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session. On Jelly, the run holds the wheels in place from start to finish. If Jelly's wheels don't start, the run stops before the arms move.
+1. Set the lift or the Ox Cart so the arms reach over the table with room to spare. With the table too close under the arms, or too far below them, an arm can't reach its views. Then park the base, and leave the height where it is for the whole session. On Jelly, the run holds the wheels in place from start to finish. If Jelly's wheels don't start, the run stops before the arms move.
 2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**.
 3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
    - If the board measures a little off its size, the run asks you to measure it. Measure across the long side with a ruler. If it matches the board picked in **Board**, press **Keep 30 mm** (the button shows the square size you picked). If it doesn't, press **Stop** and pick the right board. The result notes the size the head camera measured.
@@ -88,6 +88,7 @@ The arms only move on their own above the table. You lift them above it by hand 
 
    The board's outline turns green when every item has a check. Press **Continue**. If an item still fails, the run says what to change and asks again. Then:
    - The run plans the poses for both arms. If an arm can reach fewer than half of them, the run asks you to move the board toward the middle of the table, and plans again. It asks up to twice.
+   - If an arm still reaches too few, the arms float and the run says whether the table is too high or too low. See [Change the height](#change-the-height).
    - The left arm, then the right arm, moves through its poses. It holds each pose for about a second.
    - The run counts what each wrist camera sees as it goes. At the last spot of a recording, an arm adds poses until its wrist camera has enough different views, tilted views and parts of the image.
    - If an arm still can't reach enough views at the last spot, the run asks you to guide its wrist camera by hand. See [Guide a wrist camera by hand](#guide-a-wrist-camera-by-hand).
@@ -112,17 +113,29 @@ A run that stops before it saves Recording A keeps nothing. A run that stops lat
 
 On the command line, run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
 
+### Change the height
+
+When an arm can't reach enough views wherever the board lies, the run offers to stop so you can change the height. Changing the height is better than guiding the arm by hand: the arms then take every view on their own.
+
+To change the height:
+
+1. Lower both arms to the rest pose by hand, then press **Stop**.
+2. If the table is too high, raise the lift or the Ox Cart. If it is too low, lower them. On a fixed mount, raise or lower the table instead.
+3. Run **Calibrate cameras** again. If Recording A is saved, turn on **Continue the last run** to record only Recording B. The two recordings can be made at different heights.
+
+To go on at the same height, leave the arms and the board where they are and press **Go on**. You may then have to guide a wrist camera by hand.
+
 ### Guide a wrist camera by hand
 
 When an arm can't reach enough views on its own, the run asks you to guide its wrist camera by hand at the end of the recording. Leave the board where it is.
 
 1. Press **Start**. The arms float.
-2. Point the wrist camera at the whole board from a new angle, then let go. The arm stays where you leave it.
-3. Wait about a second. The control panel shows the camera's view of the board, and its outline turns green when the view is added.
+2. Point the wrist camera at the whole board from a new angle, and hold the arm still. After about a second the motors lock it in place, and the control panel shows **Arm locked. You can let go.**
+3. Take your hands off the arm. A hand on it can bend it a little, which makes the calibration less accurate. After about two seconds the board's outline turns green in the control panel, and the arm floats again. Stay close so you can catch it if it drifts.
 4. Repeat from new angles until **Views**, **Tilted views** and **Grid squares** all have a check. Aim so the board lands in the amber areas, and point the camera at the board from each side for the tilted views.
 5. Lift the arm at least 20 cm above the table, clear of the board, and press **Continue**.
 
-There is no time limit. If the panel shows **Board not seen** from every angle, check that the wrist camera's lens is clean and the board is well lit. To end the run, press **Stop**.
+There is no time limit. If the view isn't added, the arm floats again after about 6 seconds. Hold it still until it locks again, then take your hands off. If the panel shows **Board not seen** from every angle, check that the wrist camera's lens is clean and the board is well lit. To end the run, press **Stop**.
 
 ## Continue a stopped run
 
