@@ -23,7 +23,7 @@ flags. **A4** = uses the MyActuator 0xA4 firmware position loop: avoid
 
 | Tool | Use it for | Persists |
 |---|---|---|
-| `axol tune.factory [--arms left\|right] [--keep-gravity] [--mass/--com] [--raw-dir D]` | Friction + Stribeck + gravity, all joints (~1 h 40 both arms) | calibration.json (+ cloud with `AXOL_SUPABASE_KEY`) |
+| `axol tune.factory [--arms left\|right] [--keep-gravity] [--mass/--com] [--raw-dir D]` | Friction + Stribeck + gravity, all joints, both arms at the same time (~1 h; `--one-arm-at-a-time` ~1 h 40) | calibration.json (+ cloud with `AXOL_SUPABASE_KEY`) |
 | `axol tune.friction --l\|--r --joint J --profile slow [--raw-csv F] [--save]` | One joint's friction; `--fit-csv F` re-fits without moving | `--save` → calibration.json |
 | `axol tune.gravity --l\|--r --joint J [--save]` | One link's CoM (run distal → proximal) | `--save` |
 | `axol tune.breakaway --l\|--r --joint J --poses …` | Static vs sliding friction; ceiling for `stiction_gain` | CSV only |
@@ -32,6 +32,39 @@ flags. **A4** = uses the MyActuator 0xA4 firmware position loop: avoid
 All calibration tools are impedance-only: they hold every joint at fixed
 calibration gains with gravity fed forward before anything moves. They
 have **no tracking guard** — stay at the e-stop; Ctrl-C **once**.
+`tune.motor` is the exception: it runs on the realtime core with
+`tune.motion`'s guards.
+
+**`axol tune.motor --l|--r --joint shoulder_1|shoulder_2`** — checks one
+RMD-X8-P20 shoulder motor for uneven push and corrects it. With the
+upload key it uploads the robot's whole calibration, as `calibration.push`
+does. That is one document per robot, stored under an ID made from its 14 arm
+motors (`almond_axol/robot/robot_id.py`; the last one seen is in
+`~/.almond/robot.json`). Bring-up on any hub or computer downloads it once.
+Re-zeroing the joint keeps the correction: it is moved with the zero.
+- Swings that joint through its range at 50, 37 and 25°/s: shoulder_1 −80
+  to 170°, shoulder_2 10 to 170°, both arms held 20° out. Closest gap in the
+  collision model: 37 mm (shoulder_1), 22 mm (shoulder_2).
+- A healthy motor takes 2 swings (about 2 minutes) and nothing is saved.
+  Otherwise 3 test pushes, up to 7 tries and 3 rounds of without / with: up
+  to 19 swings, about 25 minutes.
+- Saves `motor_correction` in calibration.json only if the arm vibrates at
+  least 25% less, in every round, and no move got worse (buzz, slow sway or
+  the stop). A rerun starts from the saved one.
+- `--check` only judges. `--raw-dir D` keeps every swing's 240 Hz recording.
+- Its vibration guard is 0.30° instead of 0.15°, because a bad motor reaches
+  0.23° before it is corrected. That is no reason to loosen it elsewhere.
+- `tune.factory` runs it on both shoulders of each arm at the end.
+- Needs the core built from the same checkout: a stale core refuses it.
+
+**`axol diag.arm-cycle`** — the ROM test, both arms, joint by joint. After
+the first cycle it prints `TORQUE CHECK` (reported torque against gravity,
+shoulder_1, shoulder_2 and elbow; 0.75–1.25x passes) and `PUSH CHECK`
+(unevenness of the shoulders; 0.15 fails). Run it with empty grippers and
+`--payload-kg 0`, and first thing after any motor swap. It is the final
+check after `tune.motor`, because it moves both arms together. `--joints
+shoulder_1` runs one sweep, `--no-left` / `--no-right` one arm. It has no
+tracking guard and can't try temporary gains: use `tune.motion` for that.
 
 ## Evaluation and A/B (moves)
 
@@ -129,3 +162,13 @@ coded defaults (`robot/config.py`) → `factory_calibration.json` (pulled
 from the cloud) → `calibration.json` (this machine, scoped to the hub
 serial) → panel settings `settings.json` (Advanced → Axol) → a `--gain` for
 one run. Persist a tuning decision in the panel settings.
+
+These files live in `$ALMOND_HOME`, or `~/.almond` of the user that runs the
+tool when it isn't set. Under `sudo`, and for an `axol.service` without
+`ALMOND_HOME`, that is `/root/.almond`. Pointing `ALMOND_HOME` at another
+folder for one run is a safe way to try a calibration.
+
+A motor correction (`motor_correction` in a joint's calibration entry) also
+sets that joint's damping: kd 5 and host damper 10 at Q 3 on a joint without
+slow-profile friction, its calibrated gains otherwise, and in both cases a
+27 Hz notch on the host damper.

@@ -24,6 +24,7 @@
 mod bench;
 mod bringup;
 mod can;
+mod correction;
 mod experiment;
 mod filter;
 mod hold;

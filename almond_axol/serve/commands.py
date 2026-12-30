@@ -783,12 +783,28 @@ COMMANDS: dict[str, CommandDef] = {
         "tune.factory",
         "tune.factory",
         "Factory calibration (all joints)",
-        "Measure friction and gravity for all 14 joints of both arms, starting at the "
-        "wrists. Takes about 1.5 hours. The result is saved to this robot's "
+        "Measure friction and gravity for all 14 joints, on both arms at the same "
+        "time, starting at the wrists, then check the shoulder motors and correct any "
+        "that push unevenly. Takes about 1 hour. The result is saved to this robot's "
         "calibration, and uploaded to the cloud when an upload key is set.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..cli.tune.factory"),
+        requires_hardware=True,
+        drives_motors=True,
+        hardware_profiles=("axol",),
+        section="tuning",
+    ),
+    "tune.motor": CommandDef(
+        "tune.motor",
+        "tune.motor",
+        "Motor correction",
+        "Check a shoulder motor that pushes unevenly and makes the arm vibrate. If it "
+        "needs a correction, measure it, test it and save it to this robot's "
+        "calibration. Takes 2 minutes if the motor is fine, about 25 if it isn't.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.tune.motor"),
         requires_hardware=True,
         drives_motors=True,
         hardware_profiles=("axol",),
@@ -812,8 +828,8 @@ COMMANDS: dict[str, CommandDef] = {
         "calibration.push",
         "Upload local calibration",
         "Upload this robot's local calibration file to the cloud under the hub's "
-        "serial number. Joints in the file replace their stored values, and other "
-        "joints are kept. Needs the upload key.",
+        "serial number. Values in the file replace the stored ones, and every other "
+        "stored value is kept. Needs the upload key.",
         "Calibrate",
         "argparse",
         _argparse_loader("..cli.calibration"),

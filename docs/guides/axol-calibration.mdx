@@ -12,7 +12,7 @@ Until you calibrate, Axol uses default values that work on any unit. Slow, preci
 - Clear the space around both arms.
 - Keep the E-Stop within reach.
 - Stop any other operation that is using Axol.
-- Plan for about 1.5 hours. Each joint takes about 6 minutes.
+- Plan for about 1 hour. Each joint takes about 6 minutes, and both arms calibrate at the same time.
 
 ## Run the calibration
 
@@ -24,7 +24,9 @@ axol tune.factory
 
 You can also press **Factory calibration (all joints)** in the [diagnostics dashboard](/guides/diagnostics-dashboard).
 
-Axol moves each joint of both arms back and forth at slow and moderate speeds, starting at the wrists. From these sweeps it measures each joint's friction and the weight of the links it carries. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
+Axol moves each joint back and forth at slow and moderate speeds, starting at the wrists. Both arms move at the same time, except for `shoulder_3`, which each arm calibrates while the other waits at rest. From these sweeps it measures each joint's friction and the weight of the links it carries. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
+
+At the end, each shoulder swings through its range by itself while Axol checks that its motor pushes evenly. If a motor needs a correction, Axol measures it, tests it and saves it. This adds about 25 minutes for that motor. See [`tune.motor`](/cli/tune-motor).
 
 The new calibration takes effect on this computer as soon as the run finishes. It is saved to `~/.almond/calibration.json`.
 
@@ -73,7 +75,7 @@ Each run starts from the last saved values, so a second run can show larger shif
 
 ## Share the calibration with other computers
 
-The calibration is stored under the serial number of Axol's hub, which stays with the arms. If the computer has an upload key, the run uploads the calibration when it finishes. Add the key to `.env` on the computer you calibrate from:
+The calibration is stored under the robot's ID, which Axol makes from its arm motors. It stays the same when you swap the computer or the hub. If the computer has an upload key, the run uploads the calibration when it finishes. Add the key to `.env` on the computer you calibrate from:
 
 ```bash
 AXOL_SUPABASE_KEY=<service key with storage write access>
@@ -81,7 +83,7 @@ AXOL_SUPABASE_KEY=<service key with storage write access>
 
 Without a key, the calibration is saved on this computer only, and the run tells you so. To upload it later, run [`axol calibration.push`](/cli/tune-factory#calibration-push). Add `--dry-run` to see what would be uploaded first.
 
-Any computer connected to Axol downloads its calibration when you run [`axol can.setup`](/cli/can-setup). To download it at any other time, run `axol calibration.pull`. Downloading needs no key.
+Any computer downloads the calibration the first time Axol starts on it. Start Axol again after that to use all of it. To download it at any other time, run `axol calibration.pull`. Downloading needs no key.
 
 If a value is set in more than one place, a calibration file on the computer overrides the uploaded calibration, and the uploaded calibration overrides the defaults.
 

@@ -1,6 +1,6 @@
 ---
 name: axol-robot-tuning
-description: Guide an operator through diagnosing and tuning an Almond Axol robot's arms — oscillation, shake, wobble, "the left arm still oscillates", factory calibration, friction/gravity, gains. Safety gates, read-only intake, bus recordings that say whether the input or the controller oscillates, guarded interleaved A/B runs, and when to hand off to Almond.
+description: Guide an operator through diagnosing and tuning an Almond Axol robot's arms — oscillation, shake, wobble, buzz or jitter while a shoulder moves, "the left arm still oscillates", a failed arm cycle (ROM test) torque or push check, uneven shoulder motors, factory calibration, friction/gravity, gains. Safety gates, read-only intake, bus recordings that say whether the input or the controller oscillates, guarded interleaved A/B runs, and when to hand off to Almond.
 ---
 
 # Axol robot tuning playbook
@@ -45,7 +45,11 @@ before Phase 2.
    at rest. Calibration tools reset the motors at start-up: ~2.5 s with no
    torque on any joint, then every joint is held.
 3. **Stopping:** Ctrl-C makes the tools return home and disable at rest. If
-   something is swinging or buzzing, the **e-stop**, not Ctrl-C.
+   something is swinging or buzzing, the **e-stop**, not Ctrl-C. A run
+   started in the background on the robot keeps going when you, the chat or
+   the SSH connection is interrupted: tell the person that, and how to stop
+   it, before it starts. The e-stop drops a raised arm. If the person may
+   have stepped away since the last run, ask again before the next one.
 4. **Guards stay on.** Never pass `--no-guard`. The `tune.motion` tracking
    guard aborts a replay that leaves its path, oscillates or buzzes.
 5. **One change at a time, always A/B.** Slow-motion ripple drifts ±30%
@@ -227,9 +231,14 @@ python scripts/can_trace.py summary ~/issue.log      # 🔍 JSON verdict per joi
 
 Read `flagged` and each joint's `verdict`:
 
+**The summary only looks at 1.5–15 Hz.** A fast buzz is invisible to it: an
+arm with a badly uneven shoulder motor (27 and 54 Hz) reads `quiet` on every
+joint. If the person feels or hears a buzz while a shoulder moves, go to
+"Uneven shoulder motor" below whatever the verdict says.
+
 | Verdict | Meaning | Next |
 |---|---|---|
-| `quiet` everywhere | nothing oscillates on the bus while recorded | it didn't reproduce, or it's mechanical / visual (cable, loose mount, camera shake). Ask exactly when; record again |
+| `quiet` everywhere | nothing oscillates at 1.5–15 Hz while recorded | a buzz while a shoulder moves: "Uneven shoulder motor" below. Otherwise it didn't reproduce, or it's mechanical / visual (cable, loose mount, camera shake). Ask exactly when; record again |
 | `command jitter at ~f Hz` | the **target** itself oscillates and the arm follows it | input side, not tuning: tracker / glove line of sight, a loose tracker mount, IK near a singularity, a script's command stream. Swap the gloves between hands; keep the tracker in clear view; check the SDK loop |
 | `control ringing at ~f Hz` | the joint oscillates around a smooth command | tuning: Phases 2–4 on that joint |
 | `transient: command jump(s) at [t] s` | a step in the target, sometimes with ringing that decays | expected at engage, after a hold, or on Ctrl-C. A problem only if it happens during normal teleop |
@@ -240,13 +249,49 @@ Read `flagged` and each joint's `verdict`:
 with what the person saw. `decode` writes per-joint CSVs (commanded and
 measured position, velocity, gains, torque feedforward) if you need detail.
 
+## Uneven shoulder motor (the arm buzzes while a shoulder moves)
+
+Some RMD-X8-P20 shoulder motors (found on RMD-X8-P20-120, firmware
+2026051001) push unevenly in step with their own electrical cycle, and
+misread their own position by a few tenths of a degree. The whole arm
+buzzes, and the hand feels small steps. **It shows at the wrist but comes
+from the shoulder that is moving.** Gains, damping and the motor's
+current-loop gain didn't fix it, so don't start there. `tune.factory` without
+its motor step isn't expected to either (not tried on these motors).
+
+1. **Find it.** Run the arm cycle (`axol diag.arm-cycle`) with empty grippers
+   and `--payload-kg 0`. After the first cycle (about 2 minutes):
+   - `TORQUE CHECK`: a shoulder far from `1.00x` has the wrong current sample
+     resistor setting. Follow its instructions first (known-issues).
+   - `PUSH CHECK`: unevenness per shoulder. About 0.05 is healthy, 0.15 or
+     more fails. **0.10–0.15 is suspect, not healthy:** a bad shoulder_2 has
+     passed at 0.13. Run `axol tune.motor --l|--r --joint J --check` on it.
+2. **Fix it:** `axol tune.motor --l|--r --joint shoulder_1`, one joint at a
+   time (2 minutes on a good motor, about 25 on a bad one). It measures,
+   compares without / with three times, and saves only if the arm vibrates
+   at least 25% less, in every round, with no move worse. The joint swings
+   from 80° behind the robot to 170° forward (shoulder_2: out to 170°), so
+   clear the space **behind** too.
+3. **Confirm it** with the arm cycle again: the line ends in `(corrected)`.
+
+**Known limit:** with the correction, each shoulder_1 is about 70% smoother
+moving alone, but on the one robot measured both still failed the arm cycle
+(0.17 and 0.22) when the two arms moved together. If a corrected motor
+fails, hand off; don't run `tune.motor` over and over, another run lands on
+about the same result. Numbers and what was tried: `reference/history.md`,
+"RMD-X8-P20-120 on firmware 2026051001".
+
+If `axol tune.motor` doesn't exist, the checkout is too old. A correction is
+tied to one motor, its zero and its firmware: run it again after changing
+any of them.
+
 ## Phase 2 — Calibrate (when needed)
 
 Calibrate when the robot was never calibrated, the calibration doesn't match
 its hub, a motor/gearbox/end-effector changed, or friction looks wrong.
 
 ```bash
-axol tune.factory                    # both arms, ~1.5 h
+axol tune.factory                    # both arms at the same time, ~1 h
 axol tune.factory --keep-gravity     # if the panel settings hold link mass/CoM
 axol tune.factory --arms left        # one arm (~45 min)
 ```
@@ -269,7 +314,7 @@ Output to expect and how to read it:
   load error. The gravity model plus `Fo` stays within ~0.3 Nm.
 - Stop and investigate on: `! return to rest did not complete`, a joint
   that moves differently from its neighbours, any guard/limit message.
-- The calibration tools have **no tracking guard** and sweep to the joint
+- The friction and gravity sweeps have **no tracking guard** and go to the joint
   limits: clear space, e-stop in hand, Ctrl-C **once** (a second one aborts
   the return home and leaves the arm holding).
 
@@ -336,7 +381,10 @@ Levers, in the order to try, with what they did on jelly:
 **Don't re-propose** (rejected with numbers in `history.md`): camera-IMU or
 encoder/gyro damping, a disturbance observer, cogging maps, a command notch,
 dither, stiction, higher `fc`, 480 Hz, learned or inverted corrections as a
-fix, friction-law changes, 0xA4 / firmware gains, backlash compensation.
+fix, friction-law changes, 0xA4 / firmware gains, backlash compensation, an
+online buzz canceller, damping aimed at 27 Hz. The one map that did win is
+`tune.motor`'s: it repeats with the motor's electrical cycle and is only for
+a motor that fails its check.
 
 A/B with temporary overrides (nothing is written), deciding on `slow_osc`:
 
@@ -389,6 +437,8 @@ the person whether it *feels* better.
 ## Hand off to Almond when
 
 - The summary shows `control ringing` and none of the levers wins.
+- A shoulder still fails the push check with its correction, or
+  `tune.motor` saves nothing on a motor that is uneven.
 - A motor reports faults, `no status reply`, or zero / wrap errors
   ("neither it nor a ±360° single-turn wrap …").
 - Anything involving firmware, motor replacement, or the realtime core.

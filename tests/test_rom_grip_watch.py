@@ -159,6 +159,14 @@ class GripperTypeFromSettingsTest(unittest.IsolatedAsyncioTestCase):
 class _SoakRobot:
     """Enough of ``rt.Axol`` for a grasp soak, with a gripper that cuts out."""
 
+    corrected_motors: set = set()
+
+    def add_state_listener(self, _listener) -> None:
+        pass
+
+    def remove_state_listener(self, _listener) -> None:
+        pass
+
     def __init__(self) -> None:
         self.limp = None
         self.gripper_nm = {"left": 2.3, "right": 2.3}

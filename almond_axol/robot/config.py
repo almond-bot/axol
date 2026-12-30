@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal
 
@@ -47,8 +48,10 @@ from .calibration import (
     FACTORY_CALIBRATION_PATH,
     load_calibration,
     load_factory_calibration,
+    slow_friction_calibrated,
 )
 from .identity import hub_serial
+from .motor_correction import MotorCorrection
 from .motor_models import (
     MOTOR_MODELS_PATH,
     X8_150,
@@ -58,6 +61,19 @@ from .motor_models import (
 
 _logger = logging.getLogger(__name__)
 _warned_calibration_identity = False
+_ignore_motor_corrections = False
+
+
+@contextmanager
+def without_motor_corrections() -> Iterator[None]:
+    """Build configs as if no motor had a correction (``tune.motor``'s baseline)."""
+    global _ignore_motor_corrections
+    before = _ignore_motor_corrections
+    _ignore_motor_corrections = True
+    try:
+        yield
+    finally:
+        _ignore_motor_corrections = before
 
 
 @dataclass
@@ -1009,17 +1025,6 @@ _SLOW_FRICTION_GAINS: dict[str, dict[str, float]] = {
 }
 
 
-def slow_friction_calibrated(entry: dict[str, Any]) -> bool:
-    """Whether a joint's calibration entry holds a slow-profile friction fit.
-
-    ``tune.factory`` (slow profile, the default) and ``tune.friction
-    --profile slow --save`` write the fitted Stribeck curve next to the
-    friction; the standard-profile sweep and pre-#317 factory runs do not.
-    A joint with it runs :data:`_SLOW_FRICTION_GAINS`.
-    """
-    return "stribeck_dfs" in entry
-
-
 def _calibrated_joint(jc: JointConfig, entry: dict[str, Any]) -> JointConfig:
     """Overlay one joint's calibration-file entry onto its config."""
     overrides: dict[str, Any] = {
@@ -1146,6 +1151,12 @@ def _build_arm(friction: _ArmFriction, *, is_left: bool) -> ArmConfig:
         # itself carries (tune.pid --save, its stribeck_gain) still win.
         if slow_friction_calibrated(entry) and joint.value in slow_gains:
             jc = replace(jc, **slow_gains[joint.value])
+        # A corrected motor runs the damping it was measured with.
+        correction = entry.get("motor_correction")
+        if correction is not None and not _ignore_motor_corrections:
+            correction = MotorCorrection.from_json(correction)
+            if correction.suits(slow_friction_calibrated(entry)):
+                jc = replace(jc, **correction.gains)
         overrides[joint.value] = _calibrated_joint(jc, entry)
     return replace(arm, **overrides)
 
