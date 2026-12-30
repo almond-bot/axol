@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import signal
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -45,6 +47,20 @@ def _give_memory_back() -> Iterator[None]:
     trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
     if trim is not None:
         trim(0)
+
+
+@pytest.fixture(autouse=True)
+def _ctrl_c_as_it_was() -> Iterator[None]:
+    """Put Ctrl-C's handler back. Some commands leave it at the system's
+    default when they end, and the next test that sends itself a Ctrl-C then
+    kills the whole test process."""
+    before = signal.getsignal(signal.SIGINT)
+    yield
+    if (
+        threading.current_thread() is threading.main_thread()
+        and signal.getsignal(signal.SIGINT) is not before
+    ):
+        signal.signal(signal.SIGINT, before)
 
 
 @pytest.fixture(autouse=True)
