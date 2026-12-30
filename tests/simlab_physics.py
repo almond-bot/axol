@@ -364,7 +364,7 @@ def test_a_twin_of_a_scan_stands_still(tmp_path: Path) -> None:
         f"{x} {y} {z}"
         for x in (0.55, 0.70)
         for y in (-0.08, 0.08)
-        for z in (0.6701, 0.73)
+        for z in (0.6501, 0.71)
     )
     (folder / "twin.xml").write_text(f"""<mujoco model="twin t">
   <asset>
@@ -377,7 +377,7 @@ def test_a_twin_of_a_scan_stands_still(tmp_path: Path) -> None:
     </body>
     <body name="box">
       <freejoint name="box/free"/>
-      <inertial pos="0.625 0 0.70" mass="0.3" diaginertia="0.001 0.001 0.001"/>
+      <inertial pos="0.625 0 0.68" mass="0.3" diaginertia="0.001 0.001 0.001"/>
       <geom name="collision:item_0/0" type="mesh" mesh="box" mass="0"/>
     </body>
   </worldbody>
