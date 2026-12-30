@@ -419,6 +419,22 @@ The agent tries a draft's routine once before it asks you to approve the skill. 
 
 The **Memory** view shows how many times each routine ran and how many runs finished. When the last run stopped, it shows the step and the reason.
 
+### Scripts
+
+A script is a Python program the agent writes for a task that worked. The robot runs it without the AI model, so it repeats the same steps every time. A script can still look for objects through the cameras.
+
+1. Ask for one after a task worked, for example "Save that as a script".
+2. On the agent page, open **Memory** and find the script under **Scripts**.
+3. Press **Show code** and read it.
+4. Press **Approve script**. The robot runs a script only after you approve it.
+5. Fill in the script's inputs, if it has any, and press **Run script**.
+
+The steps show in the chat, and the robot guards each move as when the agent makes it. Press **Stop** in the chat window to end the script. A script also ends at the first step that fails, unless it handles the failure itself. A script you start this way can run for up to 10 minutes.
+
+A script that changed after you approved it shows **Changed**. Read it and approve it again before you run it.
+
+To run an approved script from a terminal, use [`axol agent.script`](/cli/agent-script).
+
 ## Taught stations
 
 A station is something that stays put and has exact places the robot comes back to: a soldering fixture, a wire machine, a printer, a shelf. You show Axol each place once. From then on it returns to it as often as needed, without working it out again.

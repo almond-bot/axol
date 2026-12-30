@@ -25,8 +25,8 @@ from almond_axol.cli.run_policy import (
 )
 from almond_axol.lerobot import action_schema as action_schema_module
 from almond_axol.lerobot.rollout import IKResetController
-from almond_axol.robot.head import HeadConfig
 from almond_axol.robot.base import HardwareCleanupError
+from almond_axol.robot.head import HeadConfig
 
 
 @dataclass

@@ -235,6 +235,10 @@ class FactoryBothArmsTest(unittest.TestCase):
         self.assertIs(sys.stdout, stdout)
 
     def test_a_stop_turns_off_the_arm_that_is_slower_to_rest(self) -> None:
+        # asyncio turns Ctrl-C into KeyboardInterrupt only from Python's own
+        # handler, and a test run before this one may have replaced it.
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
         with self.assertRaises(KeyboardInterrupt):
             self._run(_args(), stop=True)
         self.assertEqual(sorted(self.torque_off), ["left", "right"])

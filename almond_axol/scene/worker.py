@@ -184,16 +184,16 @@ from .live import LivePublisher
 from .live import frame_setup as live_frame_setup
 from .live import message_kind as live_kind
 from .posing import (
+    CURRENT_FIX,
     HEAD_SLOT,
     MASK_MARGIN_M,
     ROBOT_AWAY_M,
-    WRIST_CLOUD_MARGIN_M,
     SIM_WRIST_LINKS,
     STALE_S,
     STEADY_MPS,
     STEADY_RADPS,
-    CURRENT_FIX,
     TORSO_LINK,
+    WRIST_CLOUD_MARGIN_M,
     RobotPoser,
     camera_link,
     pose_at,

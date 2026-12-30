@@ -13,7 +13,6 @@ import pytest
 from almond_axol.vr.models import VRFrame, VRPose, VRPosition, VRQuaternion
 from tests.safety_isolation import NoSafetyBoard
 
-
 # A test process above this (MB) after a module drops its compiled solvers.
 _MEMORY_LIMIT_MB = 2000
 

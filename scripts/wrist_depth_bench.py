@@ -201,7 +201,10 @@ def main(argv: list[str] | None = None) -> int:
                 (args.save / f"{slot}_{i:02d}.bin").write_bytes(msg)
     urdf = args.urdf
     if urdf is None:
-        from almond_axol.kinematics.calibrated import live_urdf, settings_urdf  # noqa: PLC0415
+        from almond_axol.kinematics.calibrated import (  # noqa: PLC0415
+            live_urdf,
+            settings_urdf,
+        )
 
         urdf = live_urdf(settings_urdf())
     print(f"model: {urdf}")

@@ -7,10 +7,9 @@ import sys
 from ..rt import install as rt_install
 from ..teleop import warm as ik_warm
 from ..utils.dotenv import load_local_env
+from . import agent_script as agent_script_cmd
 from . import battery as battery_cmd
 from . import calibration as calibration_cmd
-from . import realsim as realsim_cmd
-from . import agent_script as agent_script_cmd
 from . import hub as hub_cmd
 from . import (
     mantis_latency,
@@ -27,6 +26,7 @@ from . import mcap_check as mcap_check_cmd
 from . import mcap_synthetic as mcap_synthetic_cmd
 from . import migrate_dataset as migrate_dataset_cmd
 from . import provision as provision_cmd
+from . import realsim as realsim_cmd
 from . import safety as safety_cmd
 from . import safety_update as safety_update_cmd
 from . import serve as serve_cmd
@@ -39,9 +39,9 @@ from .can import setup as can_setup
 from .gst import build_zed as gst_build_zed
 from .gst import install as gst_install
 from .jetson import setup as jetson_setup
+from .lidar import align as lidar_align
 from .lidar import info as lidar_info
 from .lidar import record as lidar_record
-from .lidar import align as lidar_align
 from .lidar import setup as lidar_setup
 from .lidar import view as lidar_view
 from .lift import goto as lift_goto

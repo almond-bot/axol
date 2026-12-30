@@ -71,7 +71,13 @@ def _fit_box(
 ) -> tuple[np.ndarray, list[float], float, float, float]:
     """Centre (x, y), footprint size, yaw, bottom and top of the box that
     fits a segment's surface (bottom on its support when it has one)."""
-    from .reconstruct import Cloud, _robust_rect, _support, bounds, find_planes  # noqa: PLC0415
+    from .reconstruct import (  # noqa: PLC0415
+        Cloud,
+        _robust_rect,
+        _support,
+        bounds,
+        find_planes,
+    )
 
     p = work.fused.vertices[work.vertices_of(seg)]
     if len(p) < 20:

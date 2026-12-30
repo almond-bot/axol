@@ -882,10 +882,10 @@ class ProcedureTest(unittest.TestCase):
         camera together, which the board can't see. Leveled on the wrist
         IMUs alone, the head camera took that turn (about a degree here). The
         head camera's IMU holds it, and each wrist IMU's turn is fitted."""
+        import dataclasses
+
         from almond_axol.camera_calibration.checks import change
         from almond_axol.camera_calibration.procedure import fit
-
-        import dataclasses
 
         recording = self.head_imu_recording
         # Without the head camera's IMU, the wrist IMUs' turn tilts it.

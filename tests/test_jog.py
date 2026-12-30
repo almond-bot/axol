@@ -27,7 +27,6 @@ from almond_axol.jog.session import (
     JogSession,
     active_session,
 )
-
 from almond_axol.jog.sim import (
     LIFT_FULL_TRAVEL_S,
     LIFT_RAMP_S,

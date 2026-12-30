@@ -43,9 +43,9 @@ from typing import Any
 import numpy as np
 
 from .board import Board
+from .held import HELD
 from .optics import Lens
 from .poses import Coverage, distinct, in_edge, tilted_views
-from .held import HELD
 from .recording import PLACED, Frame, Recording
 
 # The cameras on the arms: their views are predicted through the joints.

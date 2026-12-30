@@ -1,0 +1,42 @@
+---
+title: "realsim.*"
+description: "Turn a scan of a work area into a simulator twin you can load in MuJoCo."
+---
+
+The `axol realsim.*` commands build a **twin** of a real work area: a textured MuJoCo scene with the movable items separated from the shelves, tables and walls. Nothing moves when you run them.
+
+These commands are for software development. They need the `realsim` extra on a [development install](/advanced/development-install#optional-extras):
+
+```bash
+uv sync --extra lerobot --extra sim --extra realsim
+```
+
+## Take a scan
+
+The [agent](/guides/agent) takes the scan from the agent page. Ask it, for example, "Scan the shelf in front of you and name the scan shelf". The arms move to look at the area from several sides.
+
+## Build a twin
+
+```bash
+axol realsim.agent shelf --twin shelf-twin
+axol realsim.check shelf-twin
+axol realsim.info shelf-twin
+```
+
+| Command | What it does |
+|---|---|
+| `realsim.agent SCAN` | The agent builds the twin. It names the items, fills in the parts no camera saw, checks the result and reports what it measured and what it inferred. It uses the model and API key set in the agent chat. |
+| `realsim.make SCAN` | Builds the twin without the agent. Nothing is named or filled in. |
+| `realsim.check TWIN` | Exports the twin and compares it with its scan again. |
+| `realsim.info TWIN` | Lists the parts of the twin, with their sizes and what was inferred. |
+| `realsim.truth TWIN SCENE` | Compares a twin with the simulator scene its scan was taken in. `--seed` picks the scene's variation. |
+
+`realsim.agent` and `realsim.make` take `--twin NAME`. Without it, the twin gets the scan's name.
+
+Scans and twins are saved in `~/.almond/realsim`. Set `AXOL_REALSIM_DIR` to use another folder.
+
+## Load it in the simulator
+
+```bash
+python -m almond_axol.simlab start twin --set twin=shelf-twin
+```

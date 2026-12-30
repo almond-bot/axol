@@ -53,8 +53,8 @@ from ..synthetic.render import Prop
 from .board import Board
 from .clearance import TableClearance
 from .file import VALID_DAYS
-from .optics import Lens
 from .held import HeldClearance, expected_grip, handover, held_poses
+from .optics import Lens
 from .poses import head_board_poses, route, upright_hint, wrist_poses
 
 _SIDES = ("left", "right")

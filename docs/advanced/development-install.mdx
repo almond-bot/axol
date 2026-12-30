@@ -31,7 +31,9 @@ Add optional extras as you need them. The install script includes `lerobot`, `si
 |---|---|---|
 | `lerobot` | LeRobot (from PyPI, pinned to 0.6.1) | `collect-data`, `run-policy` |
 | `sim` | viser | `teleop --sim` |
+| `tracker` | Lighthouse bridge dependencies | [`tracker.bridge`](/cli/tracker), Mantis tracking |
 | `sam3` | Hugging Face Transformers with SAM 3 and SAM 2.1 | The agent's [visual servoing](/guides/agent#follow-an-object) |
+| `realsim` | Open3D, CoACD and scikit-image | [`realsim.*`](/cli/realsim), simulator twins of a scanned area |
 
 ```bash
 uv sync --extra lerobot --extra sim --extra tracker   # same extras as the install script

@@ -6,11 +6,16 @@
 
 Command-line interface and Python SDK for the Almond Axol dual-arm robot. CLI invoked as `axol <command> [flags]`.
 
-The browser UI lives under [`web/`](web/). It is one page, the full-screen **Teleop** view served by `axol serve`: drive the arms and Jelly, watch the cameras, see motor health and the battery, and change the settings. See [`web/README.md`](web/README.md) for the front-end details.
+The browser UIs live under [`web/`](web/), and `axol serve` serves them:
+
+- The **control panel** runs every operation from a browser. It includes the **Diagnostics** dashboard and the VR headset app, and is also hosted at [axol.almond.bot](https://axol.almond.bot).
+- The **agent page** is a full-screen Teleop view for Axol on Jelly v2, with a 3D scene, the lidar map and a chat agent. It is also hosted at [agent.almond.bot](https://agent.almond.bot).
+
+See [`web/README.md`](web/README.md) for the front-end details.
 
 The full documentation is hosted at [docs.almond.bot](https://docs.almond.bot). The sources live under [`docs/`](docs/), and the pages below link to them.
 
-**New here?** See [Teleoperation](https://docs.almond.bot/operations/teleop) to go from installation to a live session, or the [Teleop page guide](https://docs.almond.bot/guides/control-panel) to drive Axol from a browser.
+**New here?** See [Teleoperation](https://docs.almond.bot/operations/teleop) to go from installation to a live session, or the [control panel guide](https://docs.almond.bot/guides/control-panel) to drive Axol from a browser.
 
 ## Requirements
 
@@ -28,7 +33,7 @@ One command installs `uv`, the `axol` CLI (from PyPI, with the `lerobot`, `sim`,
 curl https://axol.almond.bot/install -fsS | bash
 ```
 
-Then open [axol.almond.bot](https://axol.almond.bot) and connect to the machine. The install tracks [releases](https://github.com/almond-bot/axol/releases): when a newer release exists, **Settings** shows it on the **System** tab, and pressing **Update** reinstalls at the new release and restarts the server. The installed service keeps Axol connected and never turns the motors on. Turn on **Motors** on the page to drive.
+Then open [axol.almond.bot](https://axol.almond.bot) and connect to the machine. The install tracks [releases](https://github.com/almond-bot/axol/releases): when a newer release exists, the control panel shows an update banner, and pressing **Update** installs the new release and restarts the server. The installed service starts no operation by itself and never turns the arm motors on.
 
 On aarch64/Jetson, PyPI's pinned Torch 2.10 wheel is CPU-only. Local CUDA policy inference needs an explicitly managed JetPack-compatible Torch + Torchvision build; otherwise use remote inference or `--device cpu`. The hosted update paths refuse to overwrite an existing custom/CUDA build.
 
@@ -53,6 +58,8 @@ Install optional dependency groups as needed:
 | `lerobot` | LeRobot (from PyPI, pinned to 0.6.1) | `collect-data`, `run-policy` |
 | `sim` | viser | `teleop --sim` |
 | `tracker` | Lighthouse bridge dependencies | `tracker.bridge`, Mantis tracking |
+| `sam3` | Hugging Face Transformers with SAM 3 and SAM 2.1 | The agent's visual servoing |
+| `realsim` | Open3D, CoACD and scikit-image | `realsim.*`, simulator twins of a scanned area |
 
 ```bash
 uv sync --extra lerobot --extra sim --extra tracker   # hosted feature set
@@ -84,7 +91,7 @@ To drive Axol from a browser instead of the terminal, build the web UI once (it'
 ```bash
 cd web
 npm install
-npm run build --workspace=app   # → web/app/dist
+npm run build   # the control panel, the VR app and the agent page, in web/app/dist
 ```
 
 See the [installation guide](https://docs.almond.bot/installation) for the full walkthrough.
@@ -118,12 +125,12 @@ Pull requests must pass the `Python` and `Web` GitHub Actions checks before merg
 
 - [Overview](https://docs.almond.bot)
 - [Hardware Overview](https://docs.almond.bot/hardware) — Axol, the Owl Mount / Ox Cart / Jelly Mobile mounts, the Camera Kit, and the Compute Kit
-- [Hardware Setup](https://docs.almond.bot/hardware-setup) — step-by-step guides for each mount (standalone, Owl Mount, Ox Cart, Jelly) and the cameras
+- [Hardware Setup](https://docs.almond.bot/hardware-setup) — step-by-step guides for each mount (standalone, Owl Mount, Ox Cart, Jelly), the cameras, the lidar and the Advantech Thor
 - [Installation](https://docs.almond.bot/installation)
 
 ### Operations
 
-Teleop runs from the web page. Every operation runs from the CLI:
+Every operation runs from the control panel or the CLI:
 
 - [Teleoperation](https://docs.almond.bot/operations/teleop) — drive the robot live (or in sim)
 - [Gravity Compensation](https://docs.almond.bot/operations/gravity-comp) — hold the arms weightless for hand-guiding
@@ -132,6 +139,7 @@ Teleop runs from the web page. Every operation runs from the CLI:
 - [Run Policy](https://docs.almond.bot/operations/run-policy) — run a trained policy, local or remote inference
 - [Run Your Own Policy](https://docs.almond.bot/operations/custom-policy) — drive the arms from your own (non-LeRobot) model via the `almond_axol.policy` SDK
 - [DAgger Collection](https://docs.almond.bot/operations/dagger) — run a policy while correcting it from VR, recording the corrections
+- [Mapping and Navigation](https://docs.almond.bot/guides/navigation) — map a space with the lidar and drive Axol on Jelly to waypoints
 
 ### Mantis
 
@@ -142,9 +150,13 @@ Teleop runs from the web page. Every operation runs from the CLI:
 
 - [Remote Teleop](https://docs.almond.bot/guides/remote-teleop) — drive over the internet by sideloading Tailscale on a Meta Quest
 
-### Web Interface
+### Web interfaces
 
-- [Teleop page](https://docs.almond.bot/guides/control-panel) — drive the robot from a browser via `axol serve`
+- [Control panel](https://docs.almond.bot/guides/control-panel) — run every operation from a browser via `axol serve`
+- [Diagnostics dashboard](https://docs.almond.bot/guides/diagnostics-dashboard) — motor telemetry, tests, calibration and tuning
+- [VR interface](https://docs.almond.bot/guides/vr-interface) — the Meta Quest app
+- [Agent page](https://docs.almond.bot/guides/agent-page) — the full-screen 3D view for Axol on Jelly v2
+- [Agent](https://docs.almond.bot/guides/agent) — give Axol tasks in plain words
 
 ### Advanced
 
@@ -153,7 +165,7 @@ Teleop runs from the web page. Every operation runs from the CLI:
 ### CLI Reference
 
 - [Command configuration](https://docs.almond.bot/cli/configuration) — draccus config model for `teleop`, `gravity-comp`, `waypoints`, `jog`, `collect-data`, `collect-dagger`, `replay-dataset`, `run-policy`, `inference-server`
-- [`serve`](https://docs.almond.bot/cli/serve) — the Teleop page + API server
+- [`serve`](https://docs.almond.bot/cli/serve) — the control panel, the agent page and the API server
 - [`can.setup`](https://docs.almond.bot/cli/can-setup)
 - [`can.enable`](https://docs.almond.bot/cli/can-enable)
 - [`can.driver`](https://docs.almond.bot/cli/can-driver)
@@ -175,6 +187,7 @@ Teleop runs from the web page. Every operation runs from the CLI:
 - [`diag.lift-cycle`](https://docs.almond.bot/cli/diag-lift-cycle)
 - [`diag.base-cycle`](https://docs.almond.bot/cli/diag-base-cycle) — drive Jelly and its lift through repeated moves
 - [`diag.zed-cable`](https://docs.almond.bot/cli/diag-zed-cable)
+- [`diag.sensor-align`](https://docs.almond.bot/cli/diag-sensor-align) — measure how far apart the lidar and the cameras put the same surfaces
 - [`motor.set-can-id`](https://docs.almond.bot/cli/motor-set-can-id)
 - [`motor.set-zero-pos`](https://docs.almond.bot/cli/motor-set-zero-pos)
 - [`motor.dump-config`](https://docs.almond.bot/cli/motor-dump-config)
@@ -193,10 +206,24 @@ Teleop runs from the web page. Every operation runs from the CLI:
 - [`provision`](https://docs.almond.bot/cli/provision)
 - [`rt.install`](https://docs.almond.bot/cli/rt-install)
 - [`zed.driver`](https://docs.almond.bot/cli/zed-driver)
+- [`zed.sdk`](https://docs.almond.bot/cli/zed-sdk)
+- [`zed.depth-model`](https://docs.almond.bot/cli/zed-depth-model)
 - [`zed.install`](https://docs.almond.bot/cli/zed-install)
 - [`gst.install`](https://docs.almond.bot/cli/gst-install)
 - [`gst.build-zed`](https://docs.almond.bot/cli/gst-build-zed)
 - [`jetson.setup`](https://docs.almond.bot/cli/jetson-setup)
+- [`lidar.setup`](https://docs.almond.bot/cli/lidar-setup)
+- [`lidar.info`](https://docs.almond.bot/cli/lidar-info)
+- [`lidar.view`](https://docs.almond.bot/cli/lidar-view)
+- [`lidar.record`](https://docs.almond.bot/cli/lidar-record)
+- [`calibration.lidar`](https://docs.almond.bot/cli/calibration-lidar) — measure the lidar's heading and where the upper body sits on Jelly
+- [`nav.map`](https://docs.almond.bot/cli/nav-map)
+- [`nav.run` / `nav.goto`](https://docs.almond.bot/cli/nav-run)
+- [`nav.waypoint`](https://docs.almond.bot/cli/nav-waypoint)
+- [`nav.history`](https://docs.almond.bot/cli/nav-history)
+- [`agent.script`](https://docs.almond.bot/cli/agent-script) — run an approved agent script
+- [`station.marker`](https://docs.almond.bot/cli/station-marker) — print markers for the agent's taught stations
+- [`realsim.*`](https://docs.almond.bot/cli/realsim) — build a simulator twin of a scanned area
 - [`tracker.*`](https://docs.almond.bot/cli/tracker) — Mantis tracker setup: bridge, identify, pair, install, and base-station checks
 - [`tune.pid`](https://docs.almond.bot/cli/tune-pid)
 - [`tune.friction`](https://docs.almond.bot/cli/tune-friction)
@@ -227,3 +254,5 @@ Teleop runs from the web page. Every operation runs from the CLI:
 - [`almond_axol.lerobot`](https://docs.almond.bot/api/lerobot)
 - [`almond_axol.policy`](https://docs.almond.bot/api/policy) — serve your own model to `run-policy` / `collect-dagger`: joints + camera frames in, action chunks out
 - [Custom policy interface](https://docs.almond.bot/api/policy-plan) — the wire contract underneath, for endpoints outside Python
+- [`almond_axol.lidar`](https://docs.almond.bot/api/lidar)
+- [`almond_axol.nav`](https://docs.almond.bot/api/nav)

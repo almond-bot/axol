@@ -33,8 +33,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .builder import Builder
-from .stiction import Holds, add_holds
 from .robot_model import BASE_JOINTS, LIFT_JOINTS, add_robot, fmt
+from .stiction import Holds, add_holds
 
 if TYPE_CHECKING:
     from .scenes.base import Scene

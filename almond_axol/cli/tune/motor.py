@@ -59,18 +59,18 @@ from ...robot.calibration import (
 from ...robot.calibration_cloud import supabase_credentials
 from ...robot.config import without_motor_corrections
 from ...robot.identity import hub_serial
-from ...robot.robot_id import identify_attached
-from ..calibration import push_local
 from ...robot.motor_correction import (
     MAX_READING_ERROR_RAD,
     MotorCorrection,
     MotorIdentity,
 )
+from ...robot.robot_id import identify_attached
 from ...rt.robot import read_motor_identity
 from ...settings import shared_axol_config
 from ...tuning import motor_push as push
 from ...tuning.motion import ReferenceMotion, save_motion, start_pose
 from ...utils.logquiet import quiet_noisy_loggers
+from ..calibration import push_local
 from ..motor import add_side_and_channel_arguments, resolve_channel
 from . import motion as tune_motion
 

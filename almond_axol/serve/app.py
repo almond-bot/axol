@@ -4007,8 +4007,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
 
     from ..agent.chat import PROVIDERS as agent_providers
     from ..agent.chat import AgentChat
-    from ..agent.scripts import ScriptProblem, store_for
     from ..agent.robot import RobotTools
+    from ..agent.scripts import ScriptProblem, store_for
     from ..servo.runner import ServoRunner
 
     # Visual servoing for the agent: its tracker process (SAM 3) starts when

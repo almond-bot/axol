@@ -106,7 +106,13 @@ def check_heights(
     heights were off by (see the module docs)."""
     from . import workspace as ws  # noqa: PLC0415
     from .flow import _region_points  # noqa: PLC0415
-    from .robot import STANDOFF_M, STOPPED, AgentError, _cm, gripper_shape  # noqa: PLC0415
+    from .robot import (  # noqa: PLC0415
+        STANDOFF_M,
+        STOPPED,
+        AgentError,
+        _cm,
+        gripper_shape,
+    )
 
     tools._check()  # noqa: SLF001
     if arm not in ("left", "right"):
