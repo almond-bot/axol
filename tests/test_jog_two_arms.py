@@ -611,6 +611,57 @@ def test_the_crossing_knows_every_pair_of_places(
     assert got is None or not all(np.isfinite(list(got.finish.values())))
 
 
+def test_two_arms_asking_at_once_never_both_get_the_space(
+    planner: JogPlanner, over: np.ndarray, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both arms look and find the space free before either takes it: one
+    gets it, and the other waits. With both in, each would wait for the other
+    to leave."""
+    from almond_axol.jog import two_arms
+    from almond_axol.jog.backends import SimBackend
+    from almond_axol.jog.controller import JogError
+    from almond_axol.jog.session import JogSession
+    from tests.test_jog import _start, _wait
+
+    session = JogSession(SimBackend("mobile"), lambda: planner, rate=100.0)
+    thread, stop = _start(session)
+    looked = threading.Barrier(2)
+    waited: set[int] = set()
+    real = two_arms.gripper_in_zone
+
+    def look(*args):
+        found = real(*args)
+        if threading.get_ident() not in waited:
+            waited.add(threading.get_ident())
+            looked.wait(20.0)
+        return found
+
+    monkeypatch.setattr(two_arms, "gripper_in_zone", look)
+    got: list[str] = []
+    refused: list[str] = []
+
+    def ask(arm: str) -> None:
+        try:
+            session.reserve(arm, [2.0, 0.0, 0.2], 0.12, timeout=0.5)
+            got.append(arm)
+        except JogError:
+            refused.append(arm)
+
+    try:
+        assert _wait(lambda: session.state()["ready"], 30.0)
+        workers = [
+            threading.Thread(target=ask, args=(arm,)) for arm in ("left", "right")
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(30.0)
+        assert len(got) == 1 and len(refused) == 1
+    finally:
+        stop.set()
+        thread.join(10)
+
+
 # -- a session, with a thread per arm -----------------------------------------------------------
 
 

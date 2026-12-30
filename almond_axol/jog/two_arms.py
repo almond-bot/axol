@@ -611,7 +611,12 @@ class TwoArmMoves:
                 gate = None if lane is None else zone_gate(kin, lane, zone)
                 with self._lock:
                     same = self._lanes.get(other) is lane
-                    if same and not inside:
+                    # Looked at again: the other arm may have taken it since.
+                    taken = any(
+                        z.arm == other and z.overlaps(zone)
+                        for z in self._zones.values()
+                    )
+                    if same and not inside and not taken:
                         if gate is None or _can_take(lane, [gate]):
                             self._zones[zone.id] = zone
                             if gate is not None and lane is not None:
