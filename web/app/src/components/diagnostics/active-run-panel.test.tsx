@@ -289,12 +289,12 @@ describe("ActiveRunPanel", () => {
     expect(container.querySelector("[data-board]")?.getAttribute("points")).toBe("0,0 40,0 40,25")
     // The image's right half is the drawing's right half.
     expect(container.querySelector("[data-target]")?.getAttribute("x")).toBe("80")
-    // Held still, the arm holds itself: the operator lets go of it.
+    // The operator holds the arm until the motors do.
     const status = () => container.querySelector("[data-testid=hold-status]")?.textContent
     renderWith([guideLine({ ...wrist, hold: { state: "moving", progress: 0 } })])
-    expect(status()).toBe("Hold the camera still")
+    expect(status()).toBe("Hold the arm still until it locks")
     renderWith([guideLine({ ...wrist, hold: { state: "holding", progress: 0.2 } })])
-    expect(status()).toBe("Let go. The arm holds itself.")
+    expect(status()).toBe("Arm locked. You can let go.")
   })
 
   const TABLE = {

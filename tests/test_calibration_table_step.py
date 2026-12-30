@@ -337,13 +337,11 @@ class _HandCamera:
 
 
 class _HandRobot:
-    """Counts float cycles; ``push`` is what the left arm's motors read above
-    the gravity model while they hold it."""
+    """Counts float cycles and notes when the motors held the arms."""
 
     def __init__(self) -> None:
         self.floated = 0
         self.holds: list[tuple[int, int | None]] = []  # held (from, to), ns
-        self.push = 0.0
 
     @property
     def held(self) -> bool:
@@ -359,10 +357,6 @@ class _HandRobot:
 
     async def hold_still(self) -> None:
         assert self.held
-
-    def torque_residuals(self):
-        # The readings are 2 Nm off the model whatever the arm does.
-        return np.full(7, 2.0 + (self.push if self.held else 0.0)), None
 
 
 def _hand_session(left_views, *, seen_left: int = 2):
@@ -397,7 +391,6 @@ class GuideByHandTest(unittest.TestCase):
             ("_HAND_HOLD_S", 0.05),
             ("_HAND_SETTLE_S", 0.15),
             ("_HAND_VIEW_S", 0.05),
-            ("_HAND_LOAD_TAU_S", 0.01),
         ):
             patcher = mock.patch.object(robot_mod, name, value)
             patcher.start()
@@ -484,28 +477,35 @@ class GuideByHandTest(unittest.TestCase):
             asyncio.run(go())
 
     def test_a_view_waits_for_the_hand_to_let_go(self) -> None:
-        session, _asked, _said, _guides, _lifted, robot = _hand_session(
-            [_view(2)] * 100
-        )
-        robot.push = 6.0
-        phases: list = []
-        self._until(
-            session,
-            robot,
-            phases,
-            lambda: robot.held and time.time_ns() - robot.holds[-1][0] > 5e8,
-        )
-        self.assertEqual(phases, [])
-        # Let go: the same view counts. The readings' own error isn't a hand.
-        robot.push = 0.0
-        self._until(session, robot, phases, lambda: bool(phases))
-        self.assertEqual(len(phases), 1)
+        # The arm springs back 5 mm as the hand lets go of it, after the
+        # motors hold it: the settle time starts again from there.
+        bent, free = _view(2), _view(2)
+        free[2, 3] += 0.005
+        session, _asked, _said, _guides, _lifted, robot = _hand_session([])
+        camera = _HandCamera([bent] * 4 + [free] * 100, frames=1)
+        let_go: list[int] = []
+        view = camera.view
 
-    def test_an_arm_still_pushed_floats_again(self) -> None:
-        session, _asked, _said, _guides, _lifted, robot = _hand_session(
-            [_view(2)] * 100
-        )
-        robot.push = 6.0
+        def seen():
+            out = view()
+            if out[1] is free and not let_go:
+                self.assertTrue(robot.held)
+                let_go.append(time.time_ns())
+            return out
+
+        camera.view = seen
+        session.wrist["left"] = camera
+        phases: list = []
+        with mock.patch.object(robot_mod, "_HAND_SETTLE_S", 0.5):
+            self._until(session, robot, phases, lambda: bool(phases))
+        self.assertEqual(len(phases), 1)
+        self.assertGreaterEqual(phases[0].start_ns - let_go[0], 0.4e9)
+
+    def test_an_arm_that_does_not_settle_floats_again(self) -> None:
+        a, b = _view(2), _view(2)
+        b[2, 3] += 0.003
+        session, _asked, _said, _guides, _lifted, robot = _hand_session([])
+        session.wrist["left"] = _HandCamera([a, b] * 100, frames=1)
         phases: list = []
         with mock.patch.object(robot_mod, "_HAND_GIVE_UP_S", 0.3):
             self._until(session, robot, phases, lambda: len(robot.holds) >= 2)

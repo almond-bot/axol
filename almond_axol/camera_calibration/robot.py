@@ -594,13 +594,13 @@ _HAND_STILL_M = 0.004
 _HAND_STILL_RAD = 0.005
 _HAND_HOLD_S = 0.8
 # The view counts once the held arm has settled for _HAND_SETTLE_S (s): the
-# camera within _HAND_SETTLED_M (m), the joints within _HAND_STILL_RAD, and
-# no motor working more than _HAND_LOAD (Nm) harder than when the arm
-# floated. More than that is a hand still pushing. A light, steady touch is
-# below it, which is why the panel also asks the operator to let go.
+# camera within _HAND_SETTLED_M (m) and the joints within _HAND_STILL_RAD. A
+# hand that lets go, or pushes, moves them, and the time starts again. One
+# that stays on the arm without moving doesn't show, not in the motors' torque
+# either (they hold the arm where it already balanced), which is why the panel
+# says when the arm is locked and the operator can let go.
 _HAND_SETTLE_S = 1.5
 _HAND_SETTLED_M = 0.002
-_HAND_LOAD = 3.0
 # An arm that hasn't settled after this long (s) floats again, so an operator
 # who wants to move on isn't stuck with a stiff arm.
 _HAND_GIVE_UP_S = 6.0
@@ -608,8 +608,6 @@ _HAND_GIVE_UP_S = 6.0
 # view's own phase. Shorter than two of the reader's still spans
 # (recording._STILL_S), so it reads one view from it at most.
 _HAND_VIEW_S = 0.45
-# Smoothing of the motors' torque readings (s).
-_HAND_LOAD_TAU_S = 0.1
 # What wrist_short calls each need, as the guide names them (head_needs).
 _GUIDE_NEEDS = {"views": "spots", "tilted": "tilts", "cells": "areas"}
 
@@ -879,11 +877,6 @@ class _HandGuided:
         self.arms = arms
         self.plan = plan
         self.hold = False
-        # Each arm's torque above the gravity model (smoothed), and what it
-        # was when the arms last floated: the motors then give the model's
-        # torque whatever a hand does, so it is the readings' own error.
-        self._torque: dict[str, np.ndarray] = {}
-        self._floating: dict[str, np.ndarray] = {}
 
     async def run(self, done: asyncio.Event) -> None:
         """Float or hold the arms until ``done``."""
@@ -898,27 +891,8 @@ class _HandGuided:
             else:
                 await self.arms.hold_still()
             held = self.hold
-            self._read_torque(dt, held)
             due += dt
             await asyncio.sleep(max(0.0, due - time.perf_counter()))
-
-    def _read_torque(self, dt: float, held: bool) -> None:
-        gain = min(1.0, dt / _HAND_LOAD_TAU_S)
-        for side, now in zip(_SIDES, self.robot.torque_residuals(), strict=True):
-            if now is None:
-                continue
-            now = np.asarray(now, dtype=np.float64)
-            last = self._torque.get(side, now)
-            self._torque[side] = last + gain * (now - last)
-            if not held:
-                self._floating[side] = self._torque[side]
-
-    def load(self, side: str) -> float:
-        """How much harder (Nm) the arm's motors work than when it floated,
-        on the joint where that is most."""
-        if side not in self._torque or side not in self._floating:
-            return 0.0
-        return float(np.max(np.abs(self._torque[side] - self._floating[side])))
 
 
 class _Arms:
@@ -2090,8 +2064,8 @@ class RobotSession:
             f"The {side} arm can't reach enough views of the board on its own, so "
             "you guide it by hand. Leave the board where it is. Press Start and the "
             f"arms float. Point the {side} wrist camera at the whole board from a "
-            "new angle and keep it still for a second. The arm then holds itself. "
-            "Let go of it, and the view counts about two seconds later.",
+            "new angle and hold the arm still until it locks, about a second. Then "
+            "you can let go, and the view counts about two seconds later.",
             button="Start",
         )
         done = asyncio.Event()
@@ -2168,7 +2142,7 @@ class RobotSession:
                 new = differs(current, [seen[i] for i in distinct(seen)])
                 if guided.hold:
                     hold = "holding"
-                    if moved or guided.load(side) > _HAND_LOAD:
+                    if moved:
                         held, held_q, still_since = current, q, now
                     elif now - still_since > _HAND_SETTLE_S:
                         if new:
@@ -2197,10 +2171,9 @@ class RobotSession:
                 held = None  # the board was lost: settle again
             if guided.hold and now - held_since > _HAND_GIVE_UP_S:
                 _logger.info(
-                    "%s arm didn't settle in %.0f s (load %.1f Nm): it floats again",
+                    "%s arm didn't settle in %.0f s: it floats again",
                     side,
                     _HAND_GIVE_UP_S,
-                    guided.load(side),
                 )
                 guided.hold, held = False, None
             if not wrist_short(seen, cov, want):
