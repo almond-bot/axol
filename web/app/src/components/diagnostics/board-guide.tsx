@@ -36,8 +36,8 @@ const HOLD_TEXT: Record<HoldState, string> = {
 /** The same, while the operator moves a wrist camera by hand. */
 const WRIST_HOLD_TEXT: Record<HoldState, string> = {
   none: "Board not seen",
-  moving: "Let go of the arm",
-  holding: "Leave the arm still",
+  moving: "Hold the arm still until it locks",
+  holding: "Arm locked. You can let go.",
   captured: "View added. Point the camera from a new angle.",
   same: "You have this view. Move or turn the camera.",
 }

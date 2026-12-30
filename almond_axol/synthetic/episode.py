@@ -1029,24 +1029,25 @@ def render_video(
     started = time.monotonic()
     workers = max(1, min(options.workers, len(jobs)))
     # An executor, not a Pool: a Pool waits forever for the chunk of a worker
-    # that was killed (out of memory). Its workers are replaced now and then,
-    # because the renderer's memory grows with every chunk.
-    with ProcessPoolExecutor(
-        workers,
-        mp_context=ctx,
-        initializer=_worker_init,
-        initargs=(state,),
-        max_tasks_per_child=12,
-    ) as pool:
-        pending = [pool.submit(_render_chunk, job) for job in jobs]
-        for future in as_completed(pending):
-            source, aus = future.result()
-            for index, au in aus:
-                results[source][index] = au
-            done += 1
-            if progress is not None and (done % 8 == 0 or done == len(jobs)):
-                elapsed = time.monotonic() - started
-                progress(f"rendered {done}/{len(jobs)} chunks in {elapsed:.0f} s")
+    # that was killed (out of memory). Each batch gets new workers, because the
+    # renderer's memory grows with every chunk (max_tasks_per_child would do
+    # it, but can hang on some versions of Python: gh-115634).
+    batch = 12 * workers
+    for first in range(0, len(jobs), batch):
+        with ProcessPoolExecutor(
+            workers, mp_context=ctx, initializer=_worker_init, initargs=(state,)
+        ) as pool:
+            pending = [
+                pool.submit(_render_chunk, job) for job in jobs[first : first + batch]
+            ]
+            for future in as_completed(pending):
+                source, aus = future.result()
+                for index, au in aus:
+                    results[source][index] = au
+                done += 1
+                if progress is not None and (done % 8 == 0 or done == len(jobs)):
+                    elapsed = time.monotonic() - started
+                    progress(f"rendered {done}/{len(jobs)} chunks in {elapsed:.0f} s")
     return {
         source: [frames[i] for i in range(len(exposures[source]))]
         for source, frames in results.items()

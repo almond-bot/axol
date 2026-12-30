@@ -25,10 +25,13 @@ so the calibration sees exactly the images episodes get. Each recording:
    image at each pose and counts what the checks count (distinct poses,
    tilted views, image cells). In a recording's last placement each arm
    adds views aimed at what its camera still lacks, until it has the
-   checks' limits plus a margin. A camera still under the limits is guided
-   by hand: the arms float, the operator points the camera at the board and
-   lets go at each view, and the control panel shows what it still needs,
-   until it has the views. So a recording never ends short.
+   checks' limits plus a margin. When an arm reaches too few views wherever
+   the board lies, the table is at a bad height for it: the operator is
+   offered to stop and change the height. A camera still under the limits is
+   guided by hand: the arms float, the operator points the camera at the
+   board, the motors hold the arms there while the operator lets go, and the
+   view is taken. The control panel shows what the camera still needs, until
+   it has the views. So a recording never ends short.
 
 3. **Wall phase** (the wall step, ``RobotPlan.wall``). The operator tapes
    the board flat on a wall or the front of a shelf in front of the robot.
@@ -250,6 +253,39 @@ _SAME_PLACE_M = 0.05
 # can't see it: from where the raised pose holds it, turned to look ahead and
 # down by these angles (degrees), the first the arm reaches clear.
 _LOOK_DOWN_DEG = (15.0, 30.0, 0.0)
+
+
+# Where the table's height (m, in root) suits both arms' views best. Planned
+# in simulation, both arms reach every view with the table from about 0.1 to
+# 0.58; higher, the raised poses come too close to it and no view is left,
+# and lower, the arms can't reach a board further out.
+_GOOD_TABLE_Z = 0.3
+
+
+def _height_text(
+    short: dict[str, int], count: int, table_z: float | None, web: bool, saved: str
+) -> str:
+    """What the operator reads, with the arms floating, when an arm reaches
+    too few views wherever the board lies. ``saved``: how to continue the
+    run later (empty: nothing is saved yet)."""
+    (first, n), *rest = sorted(short.items())
+    reach = f"The {first} arm still reaches only {n}"
+    reach += "".join(f" and the {side} arm only {m}" for side, m in rest)
+    if table_z is None or table_z >= _GOOD_TABLE_Z:
+        why = "The table is probably too high for the arms"
+        change = "raise Axol with the lift or the Ox Cart, or lower the table"
+    else:
+        why = "The table is probably too low for the arms"
+        change = "lower Axol with the lift or the Ox Cart, or raise the table"
+    stop, go_on = ("Stop", "Go on") if web else ("Ctrl+C", "Enter")
+    again = f" {saved}" if saved else ""
+    return (
+        f"{reach} of the {count} views around the board. {why}. The arms float "
+        "now. To change the height, lower both arms to the rest pose by hand and "
+        f"press {stop}. Then {change}, and run Calibrate cameras again.{again} To "
+        "go on at this height, leave the arms and the board where they are and "
+        f"press {go_on}. You may then have to guide a wrist camera by hand."
+    )
 
 
 def _plural(n: int, word: str) -> str:
@@ -616,14 +652,30 @@ def short_text(short: dict[str, tuple[int, int]]) -> str:
     )
 
 
-# A wrist camera guided by hand: a view counts once the camera stays within
-# this distance (m) of the board pose it stopped at, and the arm's joints
-# within this angle (rad), for this long (s). The recording's reader keeps
-# views where the joints held still for a quarter second
-# (recording._STILL_S), so this waits longer.
+# A wrist camera guided by hand. Once the camera stays within _HAND_STILL_M
+# (m) of the board pose it stopped at, and the arm's joints within
+# _HAND_STILL_RAD (rad), for _HAND_HOLD_S (s), the motors hold the arms there
+# and the operator lets go. A hand on a floating arm bends it, so the joints
+# no longer say where the camera is: a view is taken only from an arm its
+# motors hold, as in the tours.
 _HAND_STILL_M = 0.004
 _HAND_STILL_RAD = 0.005
 _HAND_HOLD_S = 0.8
+# The view counts once the held arm has settled for _HAND_SETTLE_S (s): the
+# camera within _HAND_SETTLED_M (m) and the joints within _HAND_STILL_RAD. A
+# hand that lets go, or pushes, moves them, and the time starts again. One
+# that stays on the arm without moving doesn't show, not in the motors' torque
+# either (they hold the arm where it already balanced), which is why the panel
+# says when the arm is locked and the operator can let go.
+_HAND_SETTLE_S = 1.5
+_HAND_SETTLED_M = 0.002
+# An arm that hasn't settled after this long (s) floats again, so an operator
+# who wants to move on isn't stuck with a stiff arm.
+_HAND_GIVE_UP_S = 6.0
+# The recording keeps the end of the settled time, this long (s), as the
+# view's own phase. Shorter than two of the reader's still spans
+# (recording._STILL_S), so it reads one view from it at most.
+_HAND_VIEW_S = 0.45
 # What wrist_short calls each need, as the guide names them (head_needs).
 _GUIDE_NEEDS = {"views": "spots", "tilted": "tilts", "cells": "areas"}
 
@@ -882,6 +934,36 @@ def smooth_path(
     return [np.asarray(a + si * (b - a), dtype=np.float32) for si in s]
 
 
+class _HandGuided:
+    """The arms while the operator guides one: they float, or their motors
+    hold them where they are (:attr:`hold`)."""
+
+    def __init__(self, robot: Any, arms: _Arms, plan: RobotPlan) -> None:
+        self.robot = robot
+        self.arms = arms
+        self.plan = plan
+        self.hold = False
+
+    async def run(self, done: asyncio.Event) -> None:
+        """Float or hold the arms until ``done``."""
+        dt = 1.0 / self.plan.float_hz
+        due = time.perf_counter()
+        held = False
+        while not done.is_set():
+            # Read once: it can change while a command is on its way, and the
+            # first hold must take the arms' place, not the last move's target.
+            hold = self.hold
+            if not hold:
+                await self.robot.gravity_compensate(kd=self.plan.float_kd)
+            elif not held:
+                await self.arms.hold_here()
+            else:
+                await self.arms.hold_still()
+            held = hold
+            due += dt
+            await asyncio.sleep(max(0.0, due - time.perf_counter()))
+
+
 class _Arms:
     """Moves the arms through joint targets, watched for contact."""
 
@@ -1057,6 +1139,13 @@ class _Arms:
         self.robot.reset_command_state()
         self.q_last = self.current()
         await self._send(self.q_last)
+
+    async def hold_still(self) -> None:
+        """Send the last target again."""
+        if self.q_last is None:
+            await self.hold_here()
+        else:
+            await self._send(self.q_last)
 
 
 class _Camera:
@@ -1257,6 +1346,9 @@ class RobotSession:
         # recording's (board in root).
         self.first_place: np.ndarray | None = None
         self.places: list[np.ndarray] = []
+        # The operator chose to go on with this recording at a height where
+        # an arm reaches too few views.
+        self.height_kept = False
         self.robot = robot
         # Every pose the session solves keeps clear of the joints' end stops.
         self.kin = kept_from_stops(kin)
@@ -1532,12 +1624,12 @@ class RobotSession:
             "robot's head. They stay where you leave them. Then press Continue."
         )
 
-    async def _lift_clear(self, text: str) -> None:
+    async def _lift_clear(self, text: str, button: str = "Continue") -> None:
         """Float the arms until the operator has lifted each clear of the
         table and the head (asking again until they are), then set each
         arm's raised pose from where it was left."""
         while True:
-            await self.float_arms(text, button="Continue")
+            await self.float_arms(text, button=button)
             q = self.arms.current()
             low = [
                 side
@@ -1553,6 +1645,7 @@ class RobotSession:
                 f"head. Lift {them} higher, away from the head, then press "
                 "Continue."
             )
+            button = "Continue"
         q = self.arms.current()
         for side in self._sides():
             self.raised[side] = self._raise(side, self.arms.side_q(q, side))
@@ -1801,32 +1894,16 @@ class RobotSession:
         for attempt in range(_BOARD_MOVES + 1):
             board = await self._place_board(text, previous)
             self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
-            tours: dict[str, tuple[list[list[np.ndarray]], int]] = {}
-            for side in sides:
-                q_now = self.arms.side_q(self.arms.current(), side)
-                self.say(f"Planning the {side} arm's views…")
-                spare = self._spare(count)
-                found = await self._plan_wrist(
-                    side,
-                    board,
-                    q_now,
-                    count=count + spare,
-                    seen=list(self.wrist_seen.get(side, [])),
-                )
-                routes, _skipped = await asyncio.to_thread(
-                    self._plan_tour, side, found, self._commanded(side)
-                )
-                # The spares stand in for views left out; the rest are dropped.
-                routes = routes[: max(count, len(found) - spare)]
-                tours[side] = (routes, max(0, count - len(routes)))
-            short = {
-                side: len(routes)
-                for side, (routes, _) in tours.items()
-                if len(routes) < _enough_views(count)
-            }
+            tours = await self._plan_tours(sides, board, count)
+            short = self._short_tours(tours, count)
             if not short:
                 break
             if attempt == _BOARD_MOVES:
+                if not self.height_kept:
+                    await self._offer_height(short, count)
+                    # The arms floated: plan again from where they are now.
+                    tours = await self._plan_tours(sides, board, count)
+                    short = self._short_tours(tours, count)
                 for side, n in short.items():
                     self.say(
                         f"  The {side} arm reaches only {n} of {count} views here. "
@@ -2188,6 +2265,60 @@ class RobotSession:
                 return values
         return None
 
+    async def _plan_tours(
+        self, sides: list[str], board: np.ndarray, count: int
+    ) -> dict[str, tuple[list[list[np.ndarray]], int]]:
+        """Each arm's routes through ``count`` views around ``board``, and
+        how many of them it is short."""
+        tours: dict[str, tuple[list[list[np.ndarray]], int]] = {}
+        for side in sides:
+            q_now = self.arms.side_q(self.arms.current(), side)
+            self.say(f"Planning the {side} arm's views…")
+            spare = self._spare(count)
+            found = await self._plan_wrist(
+                side,
+                board,
+                q_now,
+                count=count + spare,
+                seen=list(self.wrist_seen.get(side, [])),
+            )
+            routes, _skipped = await asyncio.to_thread(
+                self._plan_tour, side, found, self._commanded(side)
+            )
+            # The spares stand in for views left out; the rest are dropped.
+            routes = routes[: max(count, len(found) - spare)]
+            tours[side] = (routes, max(0, count - len(routes)))
+        return tours
+
+    @staticmethod
+    def _short_tours(
+        tours: dict[str, tuple[list[list[np.ndarray]], int]], count: int
+    ) -> dict[str, int]:
+        """The arms that reach too few views, with how many each reaches."""
+        return {
+            side: len(routes)
+            for side, (routes, _) in tours.items()
+            if len(routes) < _enough_views(count)
+        }
+
+    async def _offer_height(self, short: dict[str, int], count: int) -> None:
+        """An arm reaches too few views wherever the board lies: float the
+        arms and offer to stop and change the height, before the operator has
+        to guide that arm by hand. Returns, with the arms raised again, when
+        they go on at this height; the recording doesn't ask again."""
+        saved = (
+            continue_text(self.web_prompts, self.resume_within_h)
+            if "A" in self.saved
+            else ""
+        )
+        await self._lift_clear(
+            _height_text(short, count, self.table_z, self.web_prompts, saved),
+            button="Go on",
+        )
+        self.height_kept = True
+        for side in self._sides():
+            await self._go_raised(side, hold=0.2)
+
     async def _place_board(self, text: str, previous: np.ndarray | None) -> np.ndarray:
         """Ask for the board on the table until its placement passes
         :func:`placement_checks`. Meanwhile the control panel shows the head
@@ -2413,9 +2544,12 @@ class RobotSession:
 
     async def _guide_by_hand(self, side: str, number: int, phases: list[Phase]) -> None:
         """The arms float, and the operator moves this arm's wrist camera
-        around the board, letting go at each view. A view counts once the
-        arm stays put (:data:`_HAND_HOLD_S`) and it differs from the views
-        kept; the control panel shows :func:`wrist_guide`. Ends when the
+        around the board. Where they stop at a view that differs from the
+        views kept, the motors hold the arms, the operator lets go, and the
+        view counts once the arm has settled (:data:`_HAND_SETTLE_S`); then
+        the arms float again. Each view that counts is a phase of the
+        recording, so the reader uses those and nothing in between. The
+        control panel shows :func:`wrist_guide`. Ends when the
         camera has what the recording wants: there is no time limit, and
         the operator can press Stop. Then the operator lifts the arms clear
         and they go back to their raised poses."""
@@ -2432,24 +2566,26 @@ class RobotSession:
             f"The {side} arm can't reach enough views of the board on its own, so "
             "you guide it by hand. Leave the board where it is. Press Start and the "
             f"arms float. Point the {side} wrist camera at the whole board from a "
-            "new angle, then let go: the arm stays put, and the view counts after "
-            "about a second.",
+            "new angle and hold the arm still until it locks, about a second. Then "
+            "you can let go, and the view counts about two seconds later.",
             button="Start",
         )
         done = asyncio.Event()
-        floating = asyncio.create_task(self._gravity(done))
-        start = time.time_ns()
+        guided = _HandGuided(self.robot, self.arms, self.plan)
+        moving = asyncio.create_task(guided.run(done))
         try:
-            await self._collect_by_hand(side, camera, cov, seen, floating)
+            await self._collect_by_hand(
+                side, number, camera, cov, seen, guided, moving, phases
+            )
         except asyncio.CancelledError:
+            guided.hold = False
             await self._countdown()
             raise
         finally:
             self._show_guide(None)
             done.set()
             with contextlib.suppress(Exception, asyncio.CancelledError):
-                await floating
-        phases.append(Phase("table", start, time.time_ns(), number, side))
+                await moving
         await self._lift_clear(
             f"Lift the {side} arm by hand until its gripper is at least 20 cm above "
             "the table, clear of the board and away from the robot's head. Then "
@@ -2461,24 +2597,31 @@ class RobotSession:
     async def _collect_by_hand(
         self,
         side: str,
+        number: int,
         camera: _Camera,
         cov: Coverage,
         seen: list[np.ndarray],
-        floating: asyncio.Task[None],
+        guided: _HandGuided,
+        moving: asyncio.Task[None],
+        phases: list[Phase],
     ) -> None:
-        """Keep the views the operator holds this wrist camera still at,
-        while the arms float, until it has ``wrist_want``."""
+        """Take a view wherever the operator holds this wrist camera still,
+        with the arms held by their motors (see :meth:`_guide_by_hand`),
+        until the camera has ``wrist_want``. Each adds a phase."""
         want = self.wrist_want
+        # The pose the camera (in the board) and the joints stopped at, since
+        # when, and whether its view was kept.
         held: np.ndarray | None = None
         held_q: np.ndarray | None = None
         still_since = 0.0
         kept_here = False
+        held_since = 0.0  # when the motors took over
         last_guide = last_report = 0.0
         last_hold = "none"
         while True:
             self._check_recording()
-            if floating.done():
-                floating.result()  # gravity comp failed: raise its error
+            if moving.done():
+                moving.result()  # gravity comp failed: raise its error
                 return
             view = await asyncio.to_thread(camera.view)
             q = self.arms.side_q(self.arms.current(), side)
@@ -2491,29 +2634,50 @@ class RobotSession:
                 pixels, current = view
                 lens = self.wrist_lens[side]
                 board = board_outline(pixels, lens.width, lens.height)
+                within = _HAND_SETTLED_M if guided.hold else _HAND_STILL_M
                 moved = (
                     held is None
                     or held_q is None
-                    or float(np.linalg.norm(held[:3, 3] - current[:3, 3]))
-                    > _HAND_STILL_M
+                    or float(np.linalg.norm(held[:3, 3] - current[:3, 3])) > within
                     or float(np.max(np.abs(held_q - q))) > _HAND_STILL_RAD
                 )
-                if moved:
+                new = differs(current, [seen[i] for i in distinct(seen)])
+                if guided.hold:
+                    hold = "holding"
+                    if moved:
+                        held, held_q, still_since = current, q, now
+                    elif now - still_since > _HAND_SETTLE_S:
+                        if new:
+                            end = time.time_ns()
+                            start = end - int(_HAND_VIEW_S * 1e9)
+                            phases.append(Phase("table", start, end, number, side))
+                            seen.append(current)
+                            cov.add(pixels)
+                            added = kept_here = True
+                        hold, progress = "captured" if new else "same", 1.0
+                        guided.hold = False
+                    else:
+                        progress = (now - still_since) / _HAND_SETTLE_S
+                elif moved:
                     held, held_q, still_since, kept_here = current, q, now, False
                     hold = "moving"
+                elif kept_here or not new:
+                    hold, progress = "captured" if kept_here else "same", 1.0
                 elif now - still_since <= _HAND_HOLD_S:
-                    hold = "holding"
-                    progress = (now - still_since) / _HAND_HOLD_S
-                elif not kept_here and differs(
-                    current, [seen[i] for i in distinct(seen)]
-                ):
-                    seen.append(current)
-                    cov.add(pixels)
-                    added = kept_here = True
-                    hold, progress = "captured", 1.0
+                    hold = "moving"
                 else:
-                    hold = "captured" if kept_here else "same"
-                    progress = 1.0
+                    guided.hold = True
+                    held_since = still_since = now
+                    hold = "holding"
+            elif guided.hold:
+                held = None  # the board was lost: settle again
+            if guided.hold and now - held_since > _HAND_GIVE_UP_S:
+                _logger.info(
+                    "%s arm didn't settle in %.0f s: it floats again",
+                    side,
+                    _HAND_GIVE_UP_S,
+                )
+                guided.hold, held = False, None
             if not wrist_short(seen, cov, want):
                 self.say(f"  {side} wrist camera: has the views it needs")
                 return
@@ -2579,6 +2743,7 @@ class RobotSession:
         }
         self.wrist_seen = {side: [] for side in self.wrist_lens}
         self.places = []
+        self.height_kept = False
         limits, p = self.limits, self.plan
         views = limits.distinct_a if label == "A" else limits.distinct_b
         self.wrist_floor = ViewTargets(views, limits.tilted, limits.coverage_cells)

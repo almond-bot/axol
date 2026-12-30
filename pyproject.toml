@@ -158,6 +158,10 @@ addopts = [
     "--cov-report=term-missing:skip-covered",
 ]
 testpaths = ["tests"]
+# A test stuck this long (s) prints where, and ends its process, so the run
+# names it instead of waiting for CI's own limit.
+faulthandler_timeout = 420
+faulthandler_exit_on_timeout = true
 markers = [
     "real_budgets: keep the arm planner's time limits (tests lift them otherwise)",
 ]
