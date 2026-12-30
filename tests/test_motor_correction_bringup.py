@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,12 +13,14 @@ from almond_axol.cli.tune import factory
 from almond_axol.cli.tune.motor import Outcome, Result
 from almond_axol.motor import Joint, MotorError
 from almond_axol.motor.myactuator import MyActuatorMotor
+from almond_axol.robot import known_corrections
 from almond_axol.robot.config import ArmConfig
 from almond_axol.robot.motor_correction import MotorCorrection, MotorIdentity
 from almond_axol.rt import robot as rt_robot
 
 MOTOR = MotorIdentity(2026051001, 11765)
 KEY = ("right", "shoulder_1")
+GAINS = {"kd": 5.0, "kd_host": 10.0}
 
 
 def correction() -> MotorCorrection:
@@ -46,12 +49,17 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
             _arm_config=ArmConfig(),
         )
         self.gains = arm._arm_config.shoulder_1
-        self.gains.kd, self.gains.kd_host = 5.0, 10.0
+        if corrections is not None:
+            self.gains.kd, self.gains.kd_host = 5.0, 10.0
         robot = SimpleNamespace(
             motor_corrections=corrections,
             _arms=lambda: [(1, arm)],
             _link=SimpleNamespace(correct=AsyncMock()),
             _drop_correction_gains=rt_robot.Axol._drop_correction_gains,
+        )
+        robot._known_corrections = lambda hub: rt_robot.Axol._known_corrections(
+            robot,  # type: ignore[arg-type]
+            hub,
         )
         await rt_robot.Axol._send_motor_corrections(robot)  # type: ignore[arg-type]
         return robot
@@ -78,6 +86,51 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
                 plain = ArmConfig().shoulder_1
                 self.assertEqual(self.gains.kd, plain.kd)
                 self.assertEqual(self.gains.kd_host, plain.kd_host)
+
+    async def send_known(self, entry, gains=None, hub="new hub", **motor):
+        """Bring-up on a robot whose calibration file, if any, is ``entry``."""
+        shipped = {(*KEY, MOTOR): replace(correction(), gains=gains or GAINS)}
+        plain = SimpleNamespace(right=ArmConfig())
+        with (
+            patch.object(rt_robot, "hub_serial", lambda: hub),
+            patch.object(rt_robot, "load_motor_corrections", lambda _hub: {}),
+            patch.object(rt_robot, "joint_calibration", lambda *_: entry),
+            patch.object(rt_robot, "AxolConfig", lambda: plain),
+            patch.object(known_corrections, "_known", lambda: shipped),
+        ):
+            return await self.send(None, **motor)
+
+    async def test_a_shipped_correction_finds_its_motor_on_any_hub(self) -> None:
+        for hub in ("new hub", None):
+            robot = await self.send_known({}, hub=hub)
+            self.assertEqual(robot.corrected_motors, {KEY})
+            robot._link.correct.assert_awaited_once()
+            self.assertEqual((self.gains.kd, self.gains.kd_host), (5.0, 10.0))
+
+    async def test_a_shipped_correction_leaves_other_motors_alone(self) -> None:
+        plain = ArmConfig().shoulder_1
+        for motor in ({"firmware": 1}, {"zero": 5}, {"zero": MotorError("silent")}):
+            with self.subTest(motor), self.assertNoLogs(rt_robot._logger, "INFO"):
+                robot = await self.send_known({}, **motor)
+                robot._link.correct.assert_not_awaited()
+                self.assertEqual(self.gains, plain)
+
+    async def test_what_was_measured_on_the_robot_wins(self) -> None:
+        # Measured, and it needs none.
+        robot = await self.send_known({"motor_correction": None})
+        robot._link.correct.assert_not_awaited()
+        # Its friction was calibrated since: other gains, so not this one.
+        with self.assertLogs(rt_robot._logger, "WARNING"):
+            robot = await self.send_known({"stribeck_dfs": 0.7})
+        robot._link.correct.assert_not_awaited()
+
+    def test_the_shipped_file_is_valid(self) -> None:
+        with self.assertNoLogs(known_corrections._logger):
+            known_corrections._known.cache_clear()
+            shipped = known_corrections._known()
+        for side, joint, _motor in shipped:
+            self.assertIn(side, ("left", "right"))
+            self.assertIn(joint, ("shoulder_1", "shoulder_2"))
 
 
 class FactoryStepTest(unittest.TestCase):

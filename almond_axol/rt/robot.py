@@ -93,7 +93,11 @@ from ..robot.base import (
     RobotBase,
     mark_hardware_cleanup_uncertain,
 )
-from ..robot.calibration import load_motor_corrections
+from ..robot.calibration import (
+    joint_calibration,
+    load_motor_corrections,
+    slow_friction_calibrated,
+)
 from ..robot.config import (
     AxolConfig,
     JointConfig,
@@ -102,6 +106,7 @@ from ..robot.config import (
 )
 from ..robot.gravity import PayloadSide
 from ..robot.identity import hub_serial
+from ..robot.known_corrections import has_known_corrections, known_correction
 from ..robot.motor_correction import MotorCorrection, MotorIdentity
 from ..robot.motor_models import note_motor_models
 from ..settings import SHARED
@@ -705,15 +710,19 @@ class Axol(RobotBase):
         """Give the core the correction of each motor that has one.
 
         Only to the motor it was measured on: a replaced, re-zeroed or
-        reflashed one runs without, and the operator is told.
+        reflashed one runs without, and the operator is told. A motor this
+        robot has no measurement of gets the correction that ships for it
+        (:mod:`~almond_axol.robot.known_corrections`), whatever hub is fitted.
         """
         corrections = getattr(self, "motor_corrections", None)
         self.corrected_motors = set()
         if corrections is None:
             try:
-                corrections = load_motor_corrections(hub_serial())
+                hub = hub_serial()
             except (OSError, RuntimeError):
-                return  # no single hub: the calibration isn't loaded either
+                hub = None  # no single hub: the calibration isn't loaded either
+            corrections = load_motor_corrections(hub)
+            corrections = {**await self._known_corrections(hub), **corrections}
         text = ""
         for side, arm in self._arms():
             name = "left" if side == 0 else "right"
@@ -753,6 +762,53 @@ class Axol(RobotBase):
                 text += correction.message(side, _JOINT_CONFIG[joint].motor_id, offset)
         if text:
             await self._link.correct(text)
+
+    async def _known_corrections(
+        self, hub: str | None
+    ) -> dict[tuple[str, str], MotorCorrection]:
+        """The shipped corrections of the motors fitted here, with the damping
+        they were measured with put on their joints."""
+        out: dict[tuple[str, str], MotorCorrection] = {}
+        for side, arm in self._arms():
+            name = "left" if side == 0 else "right"
+            for joint in (Joint.SHOULDER_1, Joint.SHOULDER_2):
+                if joint not in arm.motors or not has_known_corrections(
+                    name, joint.value
+                ):
+                    continue
+                entry = joint_calibration(name, joint.value, hub)
+                if "motor_correction" in entry:
+                    continue  # measured on this robot, also when it needs none
+                driver = arm.motors[joint]._driver
+                if not isinstance(driver, MyActuatorMotor):
+                    continue
+                try:
+                    motor = await read_motor_identity(driver)
+                except (MotorError, asyncio.TimeoutError) as exc:
+                    _logger.debug("%s %s: motor not read (%s)", name, joint.value, exc)
+                    continue
+                correction = known_correction(name, joint.value, motor)
+                if correction is None:
+                    continue
+                if not correction.suits(slow_friction_calibrated(entry)):
+                    _logger.warning(
+                        "The friction of the %s arm's %s was calibrated after its "
+                        "motor correction was measured, so the motor runs without "
+                        "one and may vibrate. Run `axol tune.motor --%s --joint %s`.",
+                        name,
+                        joint.value,
+                        name[0],
+                        joint.value,
+                    )
+                    continue
+                plain = getattr(getattr(AxolConfig(), name), joint.value)
+                gains = getattr(arm._arm_config, joint.value)
+                for field, value in correction.gains.items():
+                    # A value set by hand stays.
+                    if getattr(gains, field) == getattr(plain, field):
+                        setattr(gains, field, value)
+                out[name, joint.value] = correction
+        return out
 
     @staticmethod
     def _drop_correction_gains(

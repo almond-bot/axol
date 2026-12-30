@@ -40,6 +40,8 @@ The correction is measured with one arm moving, and it works best that way. When
 
 Axol loads the correction every time it starts. It is stored in `~/.almond/calibration.json`, and [`calibration.push`](/cli/tune-factory#calibration-push) uploads it with the rest of the calibration.
 
+If Almond corrected a motor before delivery, its correction comes with the software. Axol recognizes the motor and loads the correction, whichever hub or computer you connect.
+
 The correction belongs to one motor. Run the command again after you:
 
 - replace the motor,
