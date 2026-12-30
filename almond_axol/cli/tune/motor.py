@@ -56,9 +56,10 @@ from ...robot.calibration import (
     slow_friction_calibrated,
     update_joint_calibration,
 )
-from ...robot.calibration_cloud import push_motor_correction, supabase_credentials
+from ...robot.calibration_cloud import supabase_credentials
 from ...robot.config import without_motor_corrections
 from ...robot.identity import hub_serial
+from ..calibration import push_local
 from ...robot.motor_correction import (
     MAX_READING_ERROR_RAD,
     MotorCorrection,
@@ -477,8 +478,6 @@ def tune_joint(
         update_joint_calibration(
             side, joint.value, motor_correction=outcome.correction, hub_serial=serial
         )
-        assert outcome.correction is not None
-        upload_correction(side, joint.value, outcome.correction)
     elif outcome.result is Result.HEALTHY and not check_only:
         # A motor that no longer needs the correction it had (it was replaced).
         if joint_calibration(side, joint.value, serial).get("motor_correction"):
@@ -486,25 +485,6 @@ def tune_joint(
                 side, joint.value, motor_correction=None, hub_serial=serial
             )
     return outcome
-
-
-def upload_correction(side: str, joint: str, correction: MotorCorrection) -> None:
-    """Store it under its motor, when this computer may, so the robot keeps it
-    with another hub or computer."""
-    creds = supabase_credentials()
-    if creds is None:
-        print(
-            "Saved on this computer only: no upload key. Run `axol "
-            "calibration.push` with the key before the robot gets another "
-            "hub or computer."
-        )
-        return
-    try:
-        push_motor_correction(creds, side, joint, correction)
-    except RuntimeError as exc:
-        print(f"! The correction was not uploaded: {exc}")
-    else:
-        print("Uploaded. Any computer finds it by the motor.")
 
 
 def report(side: str, joint: Joint, outcome: Outcome) -> None:
@@ -559,5 +539,14 @@ def run(args: argparse.Namespace) -> None:
         joint, args.l, resolve_channel(args), check_only=args.check, folder=args.raw_dir
     )
     report(side, joint, outcome)
+    if outcome.result is Result.CORRECTED:
+        if supabase_credentials() is None:
+            print(
+                "This computer has no upload key, so only it has the correction. "
+                "Run `axol calibration.push` with the key before Axol gets "
+                "another computer."
+            )
+        else:
+            push_local(hub_serial())
     if outcome.result in (Result.FAILED, Result.NEEDS_CORRECTION):
         raise SystemExit(1)

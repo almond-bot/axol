@@ -60,9 +60,7 @@ class PushTest(unittest.TestCase):
             raw["right"]["shoulder_1"]["junk"] = "not a calibration field"
             path.write_text(json.dumps(raw))
             pushed = {}
-            args = argparse.Namespace(
-                hub_serial="hub1", dry_run=False, motors_only=False
-            )
+            args = argparse.Namespace(hub_serial="hub1", dry_run=False)
             with (
                 mock.patch.object(cli, "CALIBRATION_PATH", path),
                 mock.patch.object(cli, "fetch_calibration", lambda s: None),
@@ -89,11 +87,7 @@ class PushTest(unittest.TestCase):
                 ),
                 redirect_stdout(io.StringIO()),
             ):
-                cli.run_push(
-                    argparse.Namespace(
-                        hub_serial="hub1", dry_run=True, motors_only=False
-                    )
-                )
+                cli.run_push(argparse.Namespace(hub_serial="hub1", dry_run=True))
             self.assertEqual(pushed, {})
 
 

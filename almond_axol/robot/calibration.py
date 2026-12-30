@@ -62,6 +62,7 @@ import logging
 import math
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import EllipsisType
@@ -69,6 +70,7 @@ from typing import Any
 
 from .identity import hub_serial as current_hub_serial
 from .motor_correction import MotorCorrection
+from .robot_id import known_robot_id
 
 _logger = logging.getLogger(__name__)
 
@@ -161,6 +163,31 @@ def _backup_displaced_calibration(path: Path, contents: bytes) -> Path:
         return backup
 
 
+def _belongs(document: dict[str, Any], hub_serial: str) -> bool:
+    """Whether a document is of the robot on this hub: by the robot's ID, or
+    by the hub when one of the two has no ID (older files)."""
+    mine, theirs = known_robot_id(hub_serial), document.get("robot_id")
+    if mine and theirs:
+        return mine == theirs
+    return document.get("hub_serial") == hub_serial
+
+
+def _stamp(document: dict[str, Any], hub_serial: str) -> dict[str, Any]:
+    """The document with the identity of the robot on this hub."""
+    mine = known_robot_id(hub_serial) or document.get("robot_id")
+    return {
+        **document,
+        "hub_serial": hub_serial,
+        **({"robot_id": mine} if mine else {}),
+    }
+
+
+def _owner(document: dict[str, Any]) -> str:
+    if document.get("robot_id"):
+        return f"robot {document['robot_id']!r}"
+    return f"hub {document.get('hub_serial')!r}"
+
+
 def _coerce_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -204,11 +231,11 @@ def load_calibration(
 
     if expected_hub_serial is not None:
         stored_hub_serial = raw.get("hub_serial")
-        if stored_hub_serial != expected_hub_serial:
+        if not _belongs(raw, expected_hub_serial):
             reason = (
                 "has no robot identity"
                 if stored_hub_serial is None
-                else f"belongs to hub {stored_hub_serial!r}"
+                else f"belongs to {_owner(raw)}"
             )
             warning_key = (path, expected_hub_serial, repr(stored_hub_serial))
             if warning_key not in _warned_identity:
@@ -386,6 +413,24 @@ def load_factory_calibration(
     )
 
 
+def factory_calibration_missing(hub_serial: str) -> bool:
+    """Whether the cloud should be asked for this robot's calibration.
+
+    Not when there is one here, nor within ten minutes of being told that
+    there is none for this robot.
+    """
+    try:
+        document = json.loads(FACTORY_CALIBRATION_PATH.read_text())
+        age = time.time() - FACTORY_CALIBRATION_PATH.stat().st_mtime
+    except (OSError, ValueError):
+        return True
+    if not isinstance(document, dict) or not _belongs(document, hub_serial):
+        return True
+    if any(document.get(side) for side in _SIDES):
+        return False
+    return "robot_id" not in document or not 0 <= age < 600
+
+
 def save_factory_calibration(
     document: dict[str, Any],
     path: Path = FACTORY_CALIBRATION_PATH,
@@ -402,12 +447,12 @@ def save_factory_calibration(
     if hub_serial is not None:
         if not hub_serial:
             raise ValueError("hub_serial must not be empty")
-        if stored_hub_serial not in (None, hub_serial):
+        if stored_hub_serial is not None and not _belongs(document, hub_serial):
             raise ValueError(
                 "Factory calibration identity mismatch: document belongs to "
                 f"{stored_hub_serial!r}, not {hub_serial!r}"
             )
-        document = {**document, "hub_serial": hub_serial}
+        document = _stamp(document, hub_serial)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
@@ -507,17 +552,13 @@ def _update_joint_calibration(
         raw = {}
 
     stored_hub_serial = raw.get("hub_serial")
-    if stored_hub_serial != hub_serial:
+    if not _belongs(raw, hub_serial):
         backup = (
             _backup_displaced_calibration(path, original)
             if original is not None
             else None
         )
-        scope = (
-            "an unscoped legacy robot"
-            if stored_hub_serial is None
-            else f"hub {stored_hub_serial!r}"
-        )
+        scope = "an unscoped legacy robot" if stored_hub_serial is None else _owner(raw)
         if backup is not None:
             _logger.warning(
                 "Replacing calibration file %s for %s with calibration for "
@@ -529,8 +570,7 @@ def _update_joint_calibration(
             )
         raw = {}
 
-    raw["version"] = 1
-    raw["hub_serial"] = hub_serial
+    raw = _stamp({**raw, "version": 1}, hub_serial)
     side_map = raw.setdefault(side, {})
     if not isinstance(side_map, dict):
         side_map = {}

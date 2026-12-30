@@ -5,9 +5,9 @@ Fetch this robot's factory calibration (friction + gravity, all joints —
 including link masses, so a custom gripper's weight comes along — written by
 ``axol tune.factory``) from the cloud and cache it locally.
 
-The robot is identified by its Axol hub adapter's USB serial — the hub
-travels with the arms, so the calibration follows the robot across compute
-hosts and reflashes. The fetched document is written to
+The robot is identified by an ID made from its arm motors, so the calibration
+follows it to another hub or computer. Both arms must be powered. A robot
+calibrated before the ID is found by its hub's USB serial. The fetched document is written to
 ``~/.almond/factory_calibration.json``, which every ``AxolConfig`` overlays
 between the coded defaults and the local calibration file:
 
@@ -22,7 +22,7 @@ No credentials needed — the calibration objects live in a public bucket
 ``calibration.push`` goes the other way: it uploads this machine's local
 calibration file (``~/.almond/calibration.json`` — everything ``tune.friction``,
 ``tune.gravity``, ``tune.pid``, ``tune.motor`` and ``motion``-side tools saved on this robot)
-to the cloud under the hub serial, merged per joint and per field over what is
+to the cloud under the robot's ID, merged per joint and per field over what is
 already stored there, so a robot calibrated joint by joint needs no re-run of
 ``tune.factory`` to share its values. It needs the Supabase write key
 (``AXOL_SUPABASE_KEY``, as ``tune.factory`` does).
@@ -35,6 +35,7 @@ Examples:
 """
 
 import argparse
+import asyncio
 from typing import Any
 
 from ..constants import ARM_JOINTS
@@ -44,13 +45,13 @@ from ..robot.calibration import (
     save_factory_calibration,
 )
 from ..robot.calibration_cloud import (
+    cloud_name,
     fetch_calibration,
     merge_cloud_document,
     push_calibration,
-    push_motor_correction,
     supabase_credentials,
 )
-from ..robot.motor_correction import MotorCorrection
+from ..robot.robot_id import identify_attached
 from .can.setup import hub_serial
 
 
@@ -58,8 +59,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
     """Register the ``calibration.pull`` subcommand."""
     p = subparsers.add_parser(
         "calibration.pull",
-        help="Fetch this robot's factory calibration (by hub adapter serial) "
-        "into the local cache.",
+        help="Fetch this robot's calibration into the local cache.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
     )
@@ -73,8 +73,8 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
 
     u = subparsers.add_parser(
         "calibration.push",
-        help="Upload this robot's local calibration file to the cloud (by hub "
-        "adapter serial), merged per joint over what is stored there.",
+        help="Upload this robot's local calibration file to the cloud, "
+        "merged per joint over what is stored there.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
     )
@@ -89,40 +89,48 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         action="store_true",
         help="Show what would be uploaded without uploading",
     )
-    u.add_argument(
-        "--motors-only",
-        action="store_true",
-        help="Upload only the motor corrections. They are stored by motor, so use "
-        "this for a robot that gets another hub",
-    )
     u.set_defaults(func=run_push)
+
+
+def _identified(args: argparse.Namespace) -> str:
+    """The hub's serial, with the robot on it read from its motors."""
+    if args.hub_serial:
+        return args.hub_serial
+    serial = hub_serial()
+    if serial is None:
+        raise SystemExit(
+            "No Axol hub adapter detected — plug the robot in (or pass "
+            "--hub-serial) so its calibration can be found."
+        )
+    if asyncio.run(identify_attached(serial)) is None:
+        print(
+            "! The motors did not all answer, so Axol is identified by its hub. "
+            "Turn on both arms and run this again to use the robot's ID."
+        )
+    return serial
 
 
 def run_push(args: argparse.Namespace) -> None:
     """Upload the local calibration file for this robot."""
-    serial = args.hub_serial or hub_serial()
-    if serial is None:
-        raise SystemExit(
-            "No Axol hub adapter detected — plug the robot in (or pass "
-            "--hub-serial) so the upload knows which robot it is."
-        )
+    push_local(_identified(args), dry_run=args.dry_run)
+
+
+def push_local(serial: str, *, dry_run: bool = False) -> None:
+    """Merge the local calibration file into the robot's stored document."""
     local = load_calibration(CALIBRATION_PATH, expected_hub_serial=serial)
+    name = cloud_name(serial)
     if not any(local.get(s) for s in ("left", "right")):
         raise SystemExit(
-            f"No calibration for hub {serial} in {CALIBRATION_PATH} — nothing to push."
+            f"No calibration for {name} in {CALIBRATION_PATH} — nothing to push."
         )
-    corrections = _corrections_in(local)
-    if args.motors_only:
-        _push_motors(corrections, args.dry_run)
-        return
     try:
         cloud = fetch_calibration(serial)
     except RuntimeError as exc:
         raise SystemExit(f"ERROR: could not read the stored calibration: {exc}")
     merged = merge_cloud_document(cloud or {}, local, serial)
-    print(f"Calibration for hub {serial} ({CALIBRATION_PATH}):")
+    print(f"Calibration for {name} ({CALIBRATION_PATH}):")
     _summarize(merged)
-    if args.dry_run:
+    if dry_run:
         print("\n(dry run — nothing uploaded)")
         return
     creds = supabase_credentials()
@@ -135,43 +143,7 @@ def run_push(args: argparse.Namespace) -> None:
         push_calibration(creds, serial, merged)
     except RuntimeError as exc:
         raise SystemExit(f"ERROR: {exc}")
-    print(
-        f"\nUploaded to the cloud as {serial}; any machine fetches it with "
-        "axol calibration.pull."
-    )
-    if corrections:
-        _push_motors(corrections, dry_run=False)
-
-
-def _corrections_in(
-    document: dict[str, Any],
-) -> dict[tuple[str, str], MotorCorrection]:
-    """Every motor correction in a calibration document."""
-    return {
-        (side, joint): MotorCorrection.from_json(entry["motor_correction"])
-        for side in ("left", "right")
-        for joint, entry in document.get(side, {}).items()
-        if entry.get("motor_correction") is not None
-    }
-
-
-def _push_motors(
-    corrections: dict[tuple[str, str], MotorCorrection], dry_run: bool
-) -> None:
-    """Upload corrections under their motors."""
-    if not corrections:
-        raise SystemExit("No motor corrections are saved here, so nothing to upload.")
-    creds = supabase_credentials()
-    if creds is None and not dry_run:
-        raise SystemExit("No Supabase write key (AXOL_SUPABASE_KEY), cannot upload.")
-    for (side, joint), correction in corrections.items():
-        if creds is not None and not dry_run:
-            try:
-                push_motor_correction(creds, side, joint, correction)
-            except RuntimeError as exc:
-                raise SystemExit(f"ERROR: {exc}")
-        verb = "Would upload" if dry_run else "Uploaded"
-        print(f"{verb} the motor correction of {side} {joint}")
+    print(f"\nUploaded as {name}. Any computer Axol starts on downloads it.")
 
 
 def _summarize(document: dict[str, Any]) -> None:
@@ -203,15 +175,9 @@ def _summarize(document: dict[str, Any]) -> None:
 
 def run(args: argparse.Namespace) -> None:
     """Fetch and cache the factory calibration for this robot."""
-    serial = args.hub_serial or hub_serial()
-    if serial is None:
-        raise SystemExit(
-            "No Axol hub adapter detected — plug the robot in (or pass "
-            "--hub-serial) so the fetch knows which robot's calibration "
-            "to pull."
-        )
-
-    print(f"Fetching factory calibration for hub {serial} ...")
+    serial = _identified(args)
+    name = cloud_name(serial)
+    print(f"Fetching the calibration of {name} ...")
     try:
         document = fetch_calibration(serial)
     except RuntimeError as exc:
@@ -221,7 +187,7 @@ def run(args: argparse.Namespace) -> None:
         # Axol can never survive a confirmed cloud miss.
         save_factory_calibration({"version": 1}, hub_serial=serial)
         raise SystemExit(
-            f"No factory calibration stored for hub {serial} — run "
+            f"No calibration stored for {name} — run "
             "axol tune.factory on the robot first."
         )
     path = save_factory_calibration(document, hub_serial=serial)

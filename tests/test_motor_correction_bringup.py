@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import unittest
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,14 +12,12 @@ from almond_axol.cli.tune import factory
 from almond_axol.cli.tune.motor import Outcome, Result
 from almond_axol.motor import Joint, MotorError
 from almond_axol.motor.myactuator import MyActuatorMotor
-from almond_axol.robot import known_corrections
 from almond_axol.robot.config import ArmConfig
 from almond_axol.robot.motor_correction import MotorCorrection, MotorIdentity
 from almond_axol.rt import robot as rt_robot
 
 MOTOR = MotorIdentity(2026051001, 260516, 1841, 1, 11765, 524288)
 KEY = ("right", "shoulder_1")
-GAINS = {"kd": 5.0, "kd_host": 10.0}
 
 
 def correction() -> MotorCorrection:
@@ -66,10 +63,6 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
             _link=SimpleNamespace(correct=AsyncMock()),
             _drop_correction_gains=rt_robot.Axol._drop_correction_gains,
         )
-        robot._known_corrections = lambda *a: rt_robot.Axol._known_corrections(
-            robot,  # type: ignore[arg-type]
-            *a,
-        )
         await rt_robot.Axol._send_motor_corrections(robot)  # type: ignore[arg-type]
         return robot
 
@@ -92,7 +85,7 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
         (before,) = (await self.send({KEY: correction()}))._link.correct.await_args.args
         for counts in (-9000, 700, 1337, 9000, MOTOR.encoder_counts + 700):
             zero = MOTOR.encoder_zero + counts
-            robot = await self.send_known({}, zero=zero)
+            robot = await self.send({KEY: correction()}, zero=zero)
             self.assertEqual(robot.corrected_motors, {KEY})
             (after,) = robot._link.correct.await_args.args
             self.assertNotEqual(after, before)
@@ -125,71 +118,6 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
                 plain = ArmConfig().shoulder_1
                 self.assertEqual(self.gains.kd, plain.kd)
                 self.assertEqual(self.gains.kd_host, plain.kd_host)
-
-    async def send_known(self, entry, gains=None, hub="new hub", by_hub=None, **motor):
-        """Bring-up on a robot whose calibration file, if any, is ``entry``."""
-        stored = replace(correction(), gains=gains or GAINS)
-
-        def fetch(side, joint, motor, *, timeout):
-            return stored if (side, joint, motor) == (*KEY, MOTOR) else None
-
-        plain = SimpleNamespace(right=ArmConfig())
-        with (
-            patch.object(rt_robot, "hub_serial", lambda: hub),
-            patch.object(rt_robot, "load_motor_corrections", lambda _: by_hub or {}),
-            patch.object(rt_robot, "joint_calibration", lambda *_: entry),
-            patch.object(rt_robot, "AxolConfig", lambda: plain),
-            patch.object(known_corrections, "fetch_motor_correction", fetch),
-        ):
-            return await self.send(None, **motor)
-
-    async def test_a_stored_correction_finds_its_motor_on_any_hub(self) -> None:
-        for hub in ("new hub", None):
-            robot = await self.send_known({}, hub=hub)
-            self.assertEqual(robot.corrected_motors, {KEY})
-            robot._link.correct.assert_awaited_once()
-            self.assertEqual((self.gains.kd, self.gains.kd_host), (5.0, 10.0))
-
-    async def test_a_stored_correction_leaves_other_motors_alone(self) -> None:
-        plain = ArmConfig().shoulder_1
-        silent, broken = MotorError("silent"), RuntimeError("anything")
-        for motor in (
-            {"firmware": 1},
-            {"calibration": 5},
-            {"zero": silent},
-            {"zero": broken},
-        ):
-            with self.subTest(motor), self.assertNoLogs(rt_robot._logger, "INFO"):
-                robot = await self.send_known({}, **motor)
-                robot._link.correct.assert_not_awaited()
-                self.assertEqual(self.gains, plain)
-
-    async def test_the_hub_comes_first_and_then_the_motor(self) -> None:
-        def pushing(c: complex, motor=MOTOR):
-            row = ((c, c),) * 2
-            return replace(correction(), motor=motor, push=((row, row),) * 2)
-
-        for of, sent in ((MOTOR, "7.0"), (replace(MOTOR, built=1), "1.0")):
-            own = pushing(7 + 0j, of)
-            entry = {"motor_correction": own.to_json()}
-            robot = await self.send_known(entry, by_hub={KEY: own})
-            (text,) = robot._link.correct.await_args.args
-            self.assertIn(f"up 1 25.0 0.0 {sent}", text)
-            self.assertEqual(robot.corrected_motors, {KEY})
-        self.assertEqual(self.gains.kd, 5.0)  # the config sets the hub's own
-        # Neither knows the motor: it runs without, and the operator is told.
-        with self.assertLogs(rt_robot._logger, "WARNING"):
-            robot = await self.send_known(entry, by_hub={KEY: own}, calibration=5)
-        robot._link.correct.assert_not_awaited()
-
-    async def test_what_was_measured_on_the_robot_wins(self) -> None:
-        # Measured, and it needs none.
-        robot = await self.send_known({"motor_correction": None})
-        robot._link.correct.assert_not_awaited()
-        # Its friction was calibrated since: other gains, so not this one.
-        with self.assertLogs(rt_robot._logger, "WARNING"):
-            robot = await self.send_known({"stribeck_dfs": 0.7})
-        robot._link.correct.assert_not_awaited()
 
 
 class FactoryStepTest(unittest.TestCase):

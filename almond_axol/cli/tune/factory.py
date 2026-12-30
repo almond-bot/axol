@@ -90,6 +90,7 @@ from ...robot.calibration import (
     update_joint_calibration,
 )
 from ...robot.calibration_cloud import (
+    cloud_name,
     fetch_calibration,
     merge_cloud_document,
     push_calibration,
@@ -103,6 +104,7 @@ from ...tuning import (
     ramp_stages,
     sweep_safety,
 )
+from ...robot.robot_id import identify_attached
 from ..can.setup import hub_serial
 from .friction import (
     _SWEEP_MARGIN,
@@ -1029,6 +1031,8 @@ async def _run(
             "No Axol hub identity detected — attach the robot's hub or pass "
             "--hub-serial before starting factory calibration."
         )
+    if not args.hub_serial:
+        await identify_attached(serial, args.left_channel, args.right_channel)
 
     if args.velocities is None:
         args.velocities = (
@@ -1070,7 +1074,7 @@ async def _run(
         f"  Profile: {args.profile} — velocities "
         f"{[round(v, 1) for v in args.velocities]} deg/s"
     )
-    print(f"  Robot id (hub serial): {serial or 'not detected'}")
+    print(f"  Robot ID: {cloud_name(serial)}")
     _warn_stock_gravity(side_names, overrides)
     if args.keep_gravity:
         print(
@@ -1157,7 +1161,7 @@ def _upload(document: dict[str, Any]) -> None:
         existing = fetch_calibration(serial) or {}
         merged = merge_cloud_document(existing, document, serial)
         push_calibration(creds, serial, merged)
-        print(f"  Uploaded to Supabase as {serial}.")
+        print(f"  Uploaded to Supabase as {cloud_name(serial)}.")
     except RuntimeError as exc:
         print(f"  ! Cloud upload failed: {exc}")
         print("    The local calibration is saved; re-run the upload later.")

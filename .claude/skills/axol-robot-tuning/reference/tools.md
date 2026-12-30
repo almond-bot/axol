@@ -37,11 +37,11 @@ have **no tracking guard** — stay at the e-stop; Ctrl-C **once**.
 
 **`axol tune.motor --l|--r --joint shoulder_1|shoulder_2`** — checks one
 RMD-X8-P20 shoulder motor for uneven push and corrects it. With the
-upload key it also stores the correction by motor (firmware, build date, encoder calibration), and
-bring-up on any hub or computer finds it there; `axol calibration.push
---motors-only` does it later. Re-zeroing the joint keeps it: it is moved with the
-zero. A robot needs
-the internet once to get it.
+upload key it uploads the robot's whole calibration, as `calibration.push`
+does. That is one document per robot, stored under an ID made from its 14 arm
+motors (`almond_axol/robot/robot_id.py`; the last one seen is in
+`~/.almond/robot.json`). Bring-up on any hub or computer downloads it once.
+Re-zeroing the joint keeps the correction: it is moved with the zero.
 - Swings that joint through its range at 50, 37 and 25°/s: shoulder_1 −80
   to 170°, shoulder_2 10 to 170°, both arms held 20° out. Closest gap in the
   collision model: 37 mm (shoulder_1), 22 mm (shoulder_2).

@@ -18,7 +18,7 @@ The default `slow` profile calibrates friction for slow, smooth motion. On `shou
 
 ## Where the results go
 
-The results are saved to `~/.almond/calibration.json`, and this computer uses them right away. They are also uploaded under the serial number of Axol's hub, which stays with the arms when you swap the computer. The upload needs a write key in `.env`:
+The results are saved to `~/.almond/calibration.json`, and this computer uses them right away. They are also uploaded under the robot's ID. Axol makes the ID from its arm motors, so it stays the same when you swap the computer or the hub. The upload needs a write key in `.env`:
 
 ```bash
 # .env on the computer you calibrate from
@@ -89,7 +89,7 @@ The saved calibration holds `friction`, `mass` (kg) and `com` for each joint:
 | `--velocities DEG_S …` | Sweep speeds in deg/s (default: `1 2 3 5 8 15 30` for slow, `7.2 18 36 54 72` for standard) |
 | `--stribeck-gain G` | Share of the extra low-speed friction to cancel, saved for every joint (default: 0.8 on `shoulder_1`, `shoulder_2` and `elbow`, 0 on the other joints and on RMD-X8-P20-150 shoulders) |
 | `--raw-dir DIR` | Save each joint's raw sweep samples to `DIR/<side>-<joint>.csv`. Refit them later with `tune.friction --fit-csv`. |
-| `--hub-serial SERIAL` | Robot identity for the upload (default: the attached hub's USB serial) |
+| `--hub-serial SERIAL` | Hub serial to use instead of the attached hub's |
 | `--keep-gravity` | Keep the [hand-tuned gravity model](#keeping-a-hand-tuned-gravity-model) from the panel settings. Saves friction only. |
 | `--mass [SIDE.]JOINT=KG` | Link mass for a [custom end-effector or wrist camera](#custom-end-effectors). Overrides the mass in the panel settings. Repeatable. |
 | `--com SIDE.JOINT=X,Y,Z` | Starting link center of mass in metres, uploaded as given if the fit is rejected. Repeatable. |
@@ -107,11 +107,9 @@ axol tune.factory --profile standard  # the quicker sweep
 
 ## calibration.push
 
-Uploads this computer's calibration file (`~/.almond/calibration.json`) under the hub serial. It merges with what is already stored: a value this computer has replaces the stored one, and every other value is kept.
+Uploads this computer's calibration file (`~/.almond/calibration.json`) under the robot's ID. Turn on both arms first, so that Axol can read the ID from its motors. It merges with what is already stored: a value this computer has replaces the stored one, and every other value is kept.
 
 Use it after you calibrate joints one at a time with `tune.friction`, `tune.gravity`, `tune.pid` or [`tune.motor`](/cli/tune-motor), so you don't have to run `tune.factory`. It needs the same write key. `--dry-run` shows what would be uploaded and needs no key.
-
-Motor corrections are also stored by motor, so Axol finds them again with another hub or computer. `--motors-only` uploads only those.
 
 ```bash
 axol calibration.push --dry-run
@@ -123,7 +121,7 @@ axol calibration.push
 Downloads a robot's uploaded calibration into `~/.almond/factory_calibration.json`. This includes friction, link masses and centers of mass, so a custom gripper's weight comes along. It needs no key. [`can.setup`](/cli/can-setup) runs it at the end, so a new computer gets its robot's calibration during setup. Run it by hand to refresh:
 
 ```bash
-axol calibration.pull                 # identity from the attached hub adapter
+axol calibration.pull                 # the robot that is connected
 axol calibration.pull --hub-serial 004800345542501420373234
 ```
 
