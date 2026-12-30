@@ -1,11 +1,50 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import ctypes
+import gc
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
 
 from almond_axol.vr.models import VRFrame, VRPose, VRPosition, VRQuaternion
 from tests.safety_isolation import NoSafetyBoard
+
+
+# A test process above this (MB) after a module drops its compiled solvers.
+_MEMORY_LIMIT_MB = 2000
+
+
+def _resident_mb() -> float:
+    """This process's memory in use (0 where /proc doesn't say)."""
+    try:
+        status = Path("/proc/self/status").read_text()
+    except OSError:
+        return 0.0
+    return next(
+        (int(x.split()[1]) / 1024 for x in status.splitlines() if x[:6] == "VmRSS:"),
+        0.0,
+    )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _give_memory_back() -> Iterator[None]:
+    """Keep a test process from growing until the system kills it.
+
+    JAX keeps every function it compiles, and a module that builds many IK
+    solvers leaves up to 3 GB behind.
+    """
+    yield
+    jax = sys.modules.get("jax")
+    if jax is None or _resident_mb() < _MEMORY_LIMIT_MB:
+        return
+    jax.clear_caches()
+    gc.collect()
+    # glibc keeps freed memory for itself until asked.
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim(0)
 
 
 @pytest.fixture(autouse=True)
