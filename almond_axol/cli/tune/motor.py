@@ -297,15 +297,15 @@ class _Session:
         if not entry.get("motor_correction"):
             return None
         old = MotorCorrection.from_json(entry["motor_correction"])
-        if (old.motor, old.speeds_deg, old.loads_nm) != (
+        moved = self.motor.zero_moved(old.motor)
+        if moved is None or (old.motor, old.speeds_deg, old.loads_nm) != (
             self.motor,
             _TABLE_SPEEDS_DEG,
             push.LOADS_NM,
         ):
             return None
-        turn = np.exp(
-            1j * np.array(push.HARMONICS) * push.CYCLES_PER_TURN * self.offset
-        )
+        offset = self.offset + moved
+        turn = np.exp(1j * np.array(push.HARMONICS) * push.CYCLES_PER_TURN * offset)
         return {
             d: np.array(old.push[d][0]) * turn[:, None] for d in (push.UP, push.DOWN)
         }

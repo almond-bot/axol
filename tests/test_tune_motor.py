@@ -6,6 +6,7 @@ import math
 import re
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -294,6 +295,40 @@ class CorrectionTest(unittest.TestCase):
         for doc in (None, {}, {"motor": {}}, []):
             with self.assertRaises(ValueError):
                 MotorCorrection.from_json(doc)
+
+    def test_saved_push_is_found_again_after_zeroing(self) -> None:
+        old = replace(
+            correction(),
+            speeds_deg=tune_motor._TABLE_SPEEDS_DEG,
+            loads_nm=push.LOADS_NM,
+            push=(
+                (((1 + 1j,) * len(push.LOADS_NM),) * 2,)
+                * len(tune_motor._TABLE_SPEEDS_DEG),
+            )
+            * 2,
+        )
+        entry = {"motor_correction": old.to_json()}
+
+        def saved(counts: int):
+            motor = replace(MOTOR, encoder_zero=MOTOR.encoder_zero + counts)
+            with (
+                tempfile.TemporaryDirectory() as folder,
+                patch.object(tune_motor, "joint_calibration", lambda *_: entry),
+                patch.object(tune_motor, "hub_serial", lambda: "hub"),
+            ):
+                session = tune_motor._Session(
+                    Joint.SHOULDER_1, False, motor, 0.3, Path(folder)
+                )
+                return session.saved()
+
+        before, after = saved(0), saved(1337)
+        less = 2 * math.pi * 1337 / MOTOR.encoder_counts  # the motor now reads
+        h = np.array(push.HARMONICS)[:, None]
+        for d in (push.UP, push.DOWN):
+            np.testing.assert_allclose(
+                after[d] * np.exp(-1j * h * N * less), before[d], atol=1e-9
+            )
+        self.assertIsNone(saved(MOTOR.encoder_counts // 8))
 
     def test_message_follows_the_zero(self) -> None:
         text = correction().message(1, 1, 0.5)
