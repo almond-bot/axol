@@ -139,7 +139,9 @@ _WIRE_VENDOR_IDS = {"a4": range(1, 6), "pv": range(6, 8)}
 async def read_motor_identity(driver: MyActuatorMotor) -> MotorIdentity:
     """What a motor's correction is tied to; the bus must be open and quiet."""
     firmware = await driver.get_firmware_version()
-    return MotorIdentity(firmware or 0, await driver.get_encoder_zero())
+    built, calibration, direction, counts = await driver.get_factory_data()
+    zero = await driver.get_encoder_zero()
+    return MotorIdentity(firmware or 0, built, calibration, direction, zero, counts)
 
 
 def tf_nm_per_pct(joint: Joint, gains: JointConfig) -> float:
@@ -745,10 +747,11 @@ class Axol(RobotBase):
                         exc,
                     )
                     continue
-                if motor != correction.motor:
+                moved = motor.zero_moved(correction.motor)
+                if motor != correction.motor or moved is None:
                     self._drop_correction_gains(arm, name, joint, correction)
                     _logger.warning(
-                        "The %s arm's %s motor was replaced, zeroed again or updated "
+                        "The %s arm's %s motor was replaced, moved or updated "
                         "since its correction was measured, so it runs without one "
                         "and may vibrate. Run `axol tune.motor --%s --joint %s`.",
                         name,
@@ -757,7 +760,7 @@ class Axol(RobotBase):
                         joint.value,
                     )
                     continue
-                offset = float(arm._joint_offsets[i])
+                offset = float(arm._joint_offsets[i]) + moved
                 self.corrected_motors.add((name, joint.value))
                 text += correction.message(side, _JOINT_CONFIG[joint].motor_id, offset)
         if text:

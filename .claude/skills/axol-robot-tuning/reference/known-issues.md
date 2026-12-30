@@ -194,8 +194,8 @@ thing you are checking.
 
 **A saved motor correction isn't used** (no `(corrected)` in the arm cycle,
 a warning at start-up).
-It is dropped on purpose when the motor's firmware or encoder zero changed,
-when they can't be read, or when the joint got its first slow-profile
+It is dropped on purpose when the motor or its firmware changed, when its zero
+moved more than 10° (a re-zero at the end stop is followed), when they can't be read, or when the joint got its first slow-profile
 friction calibration after the correction was measured. Run `tune.motor`
 again. Software without `tune.motor` ignores the field.
 

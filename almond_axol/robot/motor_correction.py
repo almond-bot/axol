@@ -8,10 +8,12 @@ both and saves a :class:`MotorCorrection` under the joint's
 :class:`almond_axol.rt.Axol` sends it to the realtime core, which applies it
 (``rust/axol-rt/src/correction.rs``).
 
-It belongs to one motor with one zero. The motor's firmware and encoder zero
-are saved with it, and it is only sent when both still match: applied to
-another motor it would add the shake it is there to remove. A joint without
-one runs exactly as it would have without this module.
+It belongs to one motor, told by its :class:`MotorIdentity`: applied to
+another motor it would add the shake it is there to remove. The pattern is
+fixed to the motor, not to its zero, so the zero it was measured with is saved
+too, and a joint zeroed again since gets it moved by the difference
+(:meth:`MotorIdentity.zero_moved`). A joint without a correction runs exactly
+as it would have without this module.
 
 Angles here are in the joint frame, so a reading that comes back a full turn
 off after a motor reset changes nothing.
@@ -21,12 +23,15 @@ from __future__ import annotations
 
 import cmath
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 #: The core's limits (``correction.rs``): it refuses a table beyond them.
 MAX_READING_ERROR_RAD = 0.0105
 MAX_PUSH_NM = 8.0
+
+#: Furthest a joint's zero may have moved since its correction was measured.
+MAX_ZERO_MOVE_RAD = math.radians(10.0)
 
 DIRECTIONS = ("up", "down")  # falling, rising angle
 HARMONICS = 2
@@ -37,10 +42,35 @@ _GAIN_RANGES = {"kd": (0.0, 5.0), "kd_host": (0.0, 140.0), "kd_host_q": (0.5, 5.
 
 @dataclass(frozen=True)
 class MotorIdentity:
-    """What tells one motor, at one zero, from another."""
+    """What tells one motor from another, and where its zero is.
+
+    Two are equal when they are the same motor, whatever its zero.
+    """
 
     firmware: int
-    encoder_zero: int  # encoder counts, set when the joint is zeroed
+    built: int  # factory date, yymmdd
+    encoder_calibration: int  # set per motor at the factory
+    direction: int  # a motor set to turn the other way has other angles
+    encoder_zero: int = field(compare=False)  # counts, set by zeroing the joint
+    encoder_counts: int = field(compare=False)  # counts in one output turn
+
+    @property
+    def key(self) -> str:
+        """The motor in a file name."""
+        return (
+            f"{self.firmware}-{self.built}-{self.encoder_calibration}-{self.direction}"
+        )
+
+    def zero_moved(self, since: MotorIdentity) -> float | None:
+        """How far (rad) the zero moved ``since`` then, or None when it is too far.
+
+        A joint is zeroed at one end stop, so its zero only moves by how
+        exactly the stop was met. More than that means the motor was mounted
+        in another position, or is another one after all.
+        """
+        turns = (self.encoder_zero - since.encoder_zero) / self.encoder_counts
+        moved = math.tau * (turns - round(turns))
+        return moved if abs(moved) <= MAX_ZERO_MOVE_RAD else None
 
 
 @dataclass(frozen=True)
@@ -122,7 +152,11 @@ class MotorCorrection:
         return slow_calibrated != bool(self.gains)
 
     def message(self, side: int, motor_id: int, offset: float) -> str:
-        """The core's ``M`` lines for this joint, ``joint = motor + offset``."""
+        """The core's ``M`` lines for this joint, ``joint = motor + offset``.
+
+        For a joint zeroed again since, add :meth:`MotorIdentity.zero_moved` to
+        ``offset``: the motor reads that much less at the same place.
+        """
         lines = [f"motor {side} {motor_id}"]
         if self.reading_error:
             errors = " ".join(f"{e:.7f}" for e in self.reading_error)
@@ -145,10 +179,7 @@ class MotorCorrection:
 
     def to_json(self) -> dict[str, Any]:
         doc: dict[str, Any] = {
-            "motor": {
-                "firmware": self.motor.firmware,
-                "encoder_zero": self.motor.encoder_zero,
-            },
+            "motor": asdict(self.motor),
             "cycles_per_turn": self.cycles_per_turn,
             "delay_s": self.delay_s,
             "speeds_deg": list(self.speeds_deg),
@@ -179,7 +210,7 @@ class MotorCorrection:
             reading = doc.get("reading") or {}
             return cls(
                 motor=MotorIdentity(
-                    int(doc["motor"]["firmware"]), int(doc["motor"]["encoder_zero"])
+                    **{f.name: int(doc["motor"][f.name]) for f in fields(MotorIdentity)}
                 ),
                 cycles_per_turn=float(doc["cycles_per_turn"]),
                 delay_s=float(doc["delay_s"]),

@@ -21,7 +21,7 @@ from almond_axol.tuning import motor_push as push
 from almond_axol.tuning.motion import load_motion
 
 N = push.CYCLES_PER_TURN
-MOTOR = MotorIdentity(2026051001, 11765)
+MOTOR = MotorIdentity(2026051001, 260516, 1841, 1, 11765, 524288)
 
 
 def reading_error(q: np.ndarray) -> np.ndarray:  # rad, joint frame

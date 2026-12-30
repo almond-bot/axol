@@ -18,7 +18,7 @@ from almond_axol.robot.config import ArmConfig
 from almond_axol.robot.motor_correction import MotorCorrection, MotorIdentity
 from almond_axol.rt import robot as rt_robot
 
-MOTOR = MotorIdentity(2026051001, 11765)
+MOTOR = MotorIdentity(2026051001, 260516, 1841, 1, 11765, 524288)
 KEY = ("right", "shoulder_1")
 GAINS = {"kd": 5.0, "kd_host": 10.0}
 
@@ -37,11 +37,20 @@ def correction() -> MotorCorrection:
 
 
 class BringUpTest(unittest.IsolatedAsyncioTestCase):
-    async def send(self, corrections, firmware=MOTOR.firmware, zero=MOTOR.encoder_zero):
+    async def send(
+        self,
+        corrections,
+        firmware=MOTOR.firmware,
+        zero=MOTOR.encoder_zero,
+        calibration=MOTOR.encoder_calibration,
+    ):
         driver = MagicMock(spec=MyActuatorMotor)
         driver.get_firmware_version = AsyncMock(return_value=firmware)
         driver.get_encoder_zero = AsyncMock(
             return_value=zero, side_effect=zero if isinstance(zero, Exception) else None
+        )
+        driver.get_factory_data = AsyncMock(
+            return_value=(MOTOR.built, calibration, 1, MOTOR.encoder_counts)
         )
         arm = SimpleNamespace(
             motors={Joint.SHOULDER_1: SimpleNamespace(_driver=driver)},
@@ -71,12 +80,42 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(robot.corrected_motors, {KEY})
         self.assertEqual((self.gains.kd, self.gains.kd_host), (5.0, 10.0))
 
+    async def test_a_joint_zeroed_again_gets_it_at_the_same_place(self) -> None:
+        # The core works in motor angles. At one place of the shaft the motor
+        # reads (raw - zero), so the push there must not depend on the zero.
+        def push_at(text: str, raw: int, zero: int) -> complex:
+            q = 2 * np.pi * (raw - zero) / MOTOR.encoder_counts
+            row = next(r for r in text.splitlines() if r.startswith("up 1 25.0 0.0"))
+            c = complex(*map(float, row.split()[4:]))
+            return (c * np.exp(1j * 196.1 * q)).real
+
+        (before,) = (await self.send({KEY: correction()}))._link.correct.await_args.args
+        for counts in (-9000, 700, 1337, 9000, MOTOR.encoder_counts + 700):
+            zero = MOTOR.encoder_zero + counts
+            robot = await self.send_known({}, zero=zero)
+            self.assertEqual(robot.corrected_motors, {KEY})
+            (after,) = robot._link.correct.await_args.args
+            self.assertNotEqual(after, before)
+            # A whole turn more is the same place on the shaft.
+            same_turn = zero if abs(counts) < 1e5 else zero - MOTOR.encoder_counts
+            for raw in (0, 500, 1000, 40000):
+                self.assertAlmostEqual(
+                    push_at(after, raw, same_turn),
+                    push_at(before, raw, MOTOR.encoder_zero),
+                    places=3,
+                )
+
     async def test_nothing_is_sent_to_a_robot_without_one(self) -> None:
         robot = await self.send({})
         robot._link.correct.assert_not_awaited()
 
     async def test_another_motor_runs_without_and_says_so(self) -> None:
-        for changed in ({"firmware": 1}, {"zero": 5}, {"zero": MotorError("silent")}):
+        for changed in (
+            {"firmware": 1},
+            {"calibration": 5},
+            {"zero": MOTOR.encoder_zero + MOTOR.encoder_counts // 8},
+            {"zero": MotorError("silent")},
+        ):
             with self.subTest(changed), self.assertLogs(rt_robot._logger) as logs:
                 robot = await self.send({KEY: correction()}, **changed)
                 robot._link.correct.assert_not_awaited()
@@ -110,7 +149,12 @@ class BringUpTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_shipped_correction_leaves_other_motors_alone(self) -> None:
         plain = ArmConfig().shoulder_1
         silent, broken = MotorError("silent"), RuntimeError("anything")
-        for motor in ({"firmware": 1}, {"zero": 5}, {"zero": silent}, {"zero": broken}):
+        for motor in (
+            {"firmware": 1},
+            {"calibration": 5},
+            {"zero": silent},
+            {"zero": broken},
+        ):
             with self.subTest(motor), self.assertNoLogs(rt_robot._logger, "INFO"):
                 robot = await self.send_known({}, **motor)
                 robot._link.correct.assert_not_awaited()

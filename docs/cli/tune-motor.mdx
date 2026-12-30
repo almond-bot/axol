@@ -45,11 +45,13 @@ If Almond corrected a motor before delivery, Axol recognizes the motor and downl
 The correction belongs to one motor. Run the command again after you:
 
 - replace the motor,
-- zero the joint again,
+- take the motor off and mount it in another position,
 - update the motor's firmware,
 - calibrate the joint's friction for the first time with `tune.friction --profile slow`.
 
 Until you do, Axol runs that motor without a correction and prints a warning when it starts.
+
+You can zero the joint again without repeating the measurement. Axol adjusts the correction to the new zero.
 
 `tune.factory` measures the correction again by itself.
 

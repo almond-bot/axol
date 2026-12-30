@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import urllib.error
+from dataclasses import replace
 from contextlib import redirect_stdout
 from unittest import mock
 
@@ -15,7 +16,6 @@ from almond_axol.cli import calibration as cli
 from almond_axol.cli.tune import motor as tune_motor
 from almond_axol.robot import calibration_cloud as cloud
 from almond_axol.robot import known_corrections as known
-from almond_axol.robot.motor_correction import MotorIdentity
 from tests.test_motor_correction_bringup import MOTOR, correction
 
 HERE = ("right", "shoulder_1", MOTOR)
@@ -48,12 +48,14 @@ def test_the_shipped_one_serves_offline(monkeypatch) -> None:
         known, "fetch_motor_correction", mock.Mock(side_effect=RuntimeError("offline"))
     )
     assert known.known_correction(*HERE).motor == MOTOR
-    assert known.known_correction("right", "shoulder_1", MotorIdentity(1, 2)) is None
+    assert (
+        known.known_correction("right", "shoulder_1", replace(MOTOR, built=1)) is None
+    )
 
 
 def test_a_damaged_cache_is_asked_past(monkeypatch) -> None:
     monkeypatch.setattr(known, "fetch_motor_correction", lambda *_, **__: correction())
-    name = f"right-shoulder_1-{MOTOR.firmware}-{MOTOR.encoder_zero}"
+    name = f"right-shoulder_1-{MOTOR.key}"
     for text in ("not json", json.dumps({name: {"motor_correction": {"motor": 1}}})):
         known.CACHE_PATH.write_text(text)
         assert known.known_correction(*HERE).motor == MOTOR
@@ -77,10 +79,10 @@ def test_upload_and_download_use_the_same_object(monkeypatch) -> None:
     assert cloud.fetch_motor_correction(*HERE) == correction()
     # A document of another motor is refused, wherever it is stored.
     (path,) = stored
-    other = path.replace(str(MOTOR.encoder_zero), "7")
+    other = path.replace(str(MOTOR.encoder_calibration), "7")
     stored[other] = stored[path]
     with pytest.raises(RuntimeError, match="another motor"):
-        cloud.fetch_motor_correction(*HERE[:2], MotorIdentity(MOTOR.firmware, 7))
+        cloud.fetch_motor_correction(*HERE[:2], replace(MOTOR, encoder_calibration=7))
 
 
 def test_push_motors_only_leaves_the_hub_document_alone(monkeypatch) -> None:

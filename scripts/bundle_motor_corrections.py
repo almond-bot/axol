@@ -24,8 +24,8 @@ def main() -> None:
     args = p.parse_args()
 
     def key(entry: dict) -> tuple:
-        motor = entry["motor_correction"]["motor"]
-        return entry["side"], entry["joint"], motor["firmware"], motor["encoder_zero"]
+        motor = MotorCorrection.from_json(entry["motor_correction"]).motor
+        return entry["side"], entry["joint"], motor.key
 
     known = {}
     if SHIPPED_PATH.exists():
@@ -36,7 +36,6 @@ def main() -> None:
             correction = values.get("motor_correction")
             if correction is None or (args.only and f"{side}.{joint}" not in args.only):
                 continue
-            MotorCorrection.from_json(correction)  # refuse a bad one here
             entry = {"side": side, "joint": joint, "motor_correction": correction}
             print(f"{'Updated' if key(entry) in known else 'Added'} {key(entry)}")
             known[key(entry)] = entry

@@ -477,6 +477,30 @@ class MyActuatorMotor(MotorDriver):
         resp = await self._request(self._cmd(_MA_READ_ENCODER_ZERO))
         return int(struct.unpack_from("<i", resp, 4)[0])
 
+    async def get_factory_data(self) -> tuple[int, int, int, int]:
+        """``(build date, encoder calibration, direction, output counts)``.
+
+        The factory motor number is 0 on every motor seen, but the encoder
+        calibration differs between motors, and zeroing the joint (0x64) is
+        not documented to write any of these. ``output counts`` is one turn of
+        the encoder :meth:`get_encoder_zero` counts in.
+        """
+        built, calibration, direction, counts = [
+            round(await self._read_param(index))
+            for index in (
+                MyActuatorParam.FACTORY_TIME,
+                MyActuatorParam.ENCODER_CALIBRATION_VALUE,
+                MyActuatorParam.CHANGE_DIRECTION,
+                MyActuatorParam.SECOND_ENCODER_RESOLUTION,
+            )
+        ]
+        if counts < 1024:
+            raise MotorError(
+                f"MyActuator motor {self._motor_id:#04x}: output encoder of "
+                f"{counts} counts a turn"
+            )
+        return built, calibration, direction, counts
+
     async def _read_model(self) -> str:
         """Read the full motor model string via 0xB5 (e.g. ``"RMD-X6-P20-60"``).
 

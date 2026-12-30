@@ -3,7 +3,7 @@
 ``axol tune.motor`` saves a correction in the calibration file, which belongs
 to one Axol hub. A robot delivered with another hub and another computer has
 no such file. So a correction is also uploaded under its motor's
-:class:`~.motor_correction.MotorIdentity` (firmware and encoder zero), arm and
+:class:`~.motor_correction.MotorIdentity` (not its zero), arm and
 joint, and bring-up looks up each shoulder motor that has no measurement here.
 
 An answer is kept in ``~/.almond/motor_corrections.json``, so a corrected robot
@@ -77,7 +77,7 @@ def known_correction(
 
     Never raises. Blocks for up to :data:`LOOKUP_TIMEOUT_S` when it has to ask.
     """
-    name = f"{side}-{joint}-{motor.firmware}-{motor.encoder_zero}"
+    name = f"{side}-{joint}-{motor.key}"
     shipped = _shipped().get((side, joint, motor))
     kept = _read_cache().get(name)
     if isinstance(kept, dict):

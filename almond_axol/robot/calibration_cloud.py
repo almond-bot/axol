@@ -29,7 +29,7 @@ One-time Supabase setup: create a Storage bucket named
 needed — write access comes from the service key).
 
 Motor corrections (``axol tune.motor``) are also stored one object per motor,
-``motors/<side>-<joint>-<firmware>-<encoder zero>.json``, which bring-up looks up
+``motors/<side>-<joint>-<MotorIdentity.key>.json``, which bring-up looks up
 whatever hub is fitted (see :mod:`.known_corrections`).
 
 The document has the same shape as ``~/.almond/calibration.json`` (see
@@ -207,7 +207,7 @@ def merge_cloud_document(
 
 
 def _motor_path(side: str, joint: str, motor: MotorIdentity) -> str:
-    return f"{_BUCKET}/motors/{side}-{joint}-{motor.firmware}-{motor.encoder_zero}.json"
+    return f"{_BUCKET}/motors/{side}-{joint}-{motor.key}.json"
 
 
 def push_motor_correction(
