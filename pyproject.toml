@@ -100,7 +100,7 @@ lerobot = [
     # 2.11, while JetPack hosts must remain on Torch 2.10. LeRobot's supported
     # PyAV decoder is used on every platform instead.
     "lerobot[viz,async,diffusion,av-dep,accelerate-dep]==0.6.1",
-    "datasets>=4.8,<5",
+    "datasets>=4.8,<6",
     "jsonlines>=4,<5",
     "pandas>=2,<3",
     "pyarrow>=21,<30",
