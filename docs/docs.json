@@ -35,7 +35,6 @@
           },
           "installation",
           "offline-updates",
-          "safety-fixes",
           "troubleshooting"
         ]
       },
@@ -161,7 +160,6 @@
                 "group": "Host",
                 "pages": [
                   "cli/serve",
-                  "cli/version",
                   "cli/provision",
                   "cli/rt-install",
                   "cli/web-install",

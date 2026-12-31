@@ -127,7 +127,6 @@ Pull requests must pass the `Python` and `Web` GitHub Actions checks before merg
 - [Hardware Overview](https://docs.almond.bot/hardware) — Axol, the Owl Mount / Ox Cart / Jelly Mobile mounts, the Camera Kit, and the Compute Kit
 - [Hardware Setup](https://docs.almond.bot/hardware-setup) — step-by-step guides for each mount (standalone, Owl Mount, Ox Cart, Jelly), the cameras, the lidar and the Advantech Thor
 - [Installation](https://docs.almond.bot/installation)
-- [Safety fixes](https://docs.almond.bot/safety-fixes) — the releases that fix a problem that can hurt someone or damage the robot, and how Axol warns you
 
 ### Operations
 
@@ -167,7 +166,6 @@ Every operation runs from the control panel or the CLI:
 
 - [Command configuration](https://docs.almond.bot/cli/configuration) — draccus config model for `teleop`, `gravity-comp`, `waypoints`, `jog`, `collect-data`, `collect-dagger`, `replay-dataset`, `run-policy`, `inference-server`
 - [`serve`](https://docs.almond.bot/cli/serve) — the control panel, the agent page and the API server
-- [`version`](https://docs.almond.bot/cli/version) — the installed version, the newest release and any safety fixes the install is missing
 - [`can.setup`](https://docs.almond.bot/cli/can-setup)
 - [`can.enable`](https://docs.almond.bot/cli/can-enable)
 - [`can.driver`](https://docs.almond.bot/cli/can-driver)
