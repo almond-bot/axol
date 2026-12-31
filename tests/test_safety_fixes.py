@@ -120,7 +120,7 @@ class TestHelpers:
         assert safety_fixes.raw_url("git@github.com:fork/axol.git", "main") is not None
         assert safety_fixes.raw_url("https://gitlab.example/axol.git", "main") is None
 
-    def test_fetch_reads_the_file_and_treats_404_as_empty(self, monkeypatch) -> None:
+    def test_fetch_reads_the_file_and_fails_soft(self, monkeypatch) -> None:
         payload = json.dumps(
             {
                 "fixes": [
@@ -158,7 +158,9 @@ class TestHelpers:
             raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
 
         monkeypatch.setattr(safety_fixes.urllib.request, "urlopen", not_found)
-        assert safety_fixes.fetch("https://github.com/almond-bot/axol", "v0.2.1") == []
+        assert (
+            safety_fixes.fetch("https://github.com/almond-bot/axol", "v0.2.1") is None
+        )
 
         def server_error(request, timeout):
             raise urllib.error.HTTPError(request.full_url, 503, "Busy", {}, None)

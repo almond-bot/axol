@@ -403,6 +403,48 @@ describe("TeleopSettings", () => {
     expect(container.textContent).not.toContain("This update contains")
   })
 
+  it("follows a switch or a bundle while it installs", async () => {
+    const fix = (version: string) => ({
+      version,
+      title: `Fixed in ${version}.`,
+      action: "Take care.",
+      pr: null,
+      url: `https://github.com/almond-bot/axol/releases/tag/v${version}`,
+    })
+    const fixes = [fix("0.2.52"), fix("0.2.59")]
+    // A release install switching to a branch: the branch may not carry the fixes.
+    await render({
+      update: update({
+        state: "updating",
+        phase: "upgrading",
+        target: "branch",
+        targetBranch: "feature/x",
+        safetyFixes: fixes,
+      }),
+    })
+    await open("System")
+    expect(container.textContent).toContain("Switching to feature/x. Upgrading…")
+    expect(container.textContent).toContain(
+      "The installed version is missing 2 safety fixes. The latest release has them, and a branch may not."
+    )
+
+    // An offline bundle at v0.2.55 carries the v0.2.52 fix only.
+    await render({
+      update: update({
+        state: "updating",
+        phase: "upgrading",
+        target: "release",
+        source: "bundle",
+        targetVersion: "0.2.55",
+        safetyFixes: fixes,
+      }),
+    })
+    await open("System")
+    expect(container.textContent).toContain("This update contains a safety fix.")
+    expect(container.textContent).toContain("v0.2.52: Fixed in 0.2.52.")
+    expect(container.textContent).not.toContain("v0.2.59")
+  })
+
   it("shows an update's progress instead of the button", async () => {
     await render({ update: update({ state: "updating", phase: "provisioning" }) })
     await open("System")

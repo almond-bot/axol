@@ -23,7 +23,6 @@ from __future__ import annotations
 import http.client
 import json
 import re
-import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,8 +139,9 @@ def fetch(
 ) -> list[SafetyFix] | None:
     """The repository's list at ``ref``; ``None`` when it can't be fetched or read.
 
-    A release before the file existed answers 404, which reads as an empty
-    list: such a release carries no marked fix.
+    A 404 is ``None`` too: every release since the file exists carries it,
+    so a miss is a fork without the file or the raw host not yet serving a
+    new tag, and the caller retries later rather than caching an empty list.
     """
     url = raw_url(repo_url, ref)
     if url is None:
@@ -150,10 +150,9 @@ def fetch(
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             text = response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        return [] if exc.code == 404 else None
     except (OSError, http.client.HTTPException, ValueError):
-        # URLError is an OSError; a truncated body raises IncompleteRead.
+        # HTTPError and URLError are OSErrors; a truncated body raises
+        # IncompleteRead.
         return None
     try:
         return load(text)

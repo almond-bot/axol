@@ -23,6 +23,7 @@ import { CAMERA_SLOT_KEYS } from "@/lib/camera-spec"
 import {
   availableText,
   installedChannel,
+  installedTarget,
   installingText,
   releaseTag,
   safetyNotice,
@@ -374,7 +375,14 @@ function UpdateNotice({
   busy: boolean
   onUpdate: () => void
 }) {
-  const safety = safetyNotice(update)
+  // While a switch or a bundle installs, the notice follows what is being
+  // installed, not the installed channel.
+  const to: UpdateTarget =
+    updating && update.target
+      ? { channel: update.target, branch: update.targetBranch ?? null }
+      : installedTarget(update)
+  const fileVersion = updating && update.source === "bundle" ? (update.targetVersion ?? null) : null
+  const safety = safetyNotice(update, to, fileVersion)
   const text = updating
     ? installingText(update)
     : `${availableText(update)} Updating stops Teleop and restarts the robot computer's software.`

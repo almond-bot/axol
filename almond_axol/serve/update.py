@@ -863,8 +863,9 @@ class SelfUpdater:
         Fetches the newest release's ``almond_axol/safety_fixes.json`` (the
         install's own copy cannot list fixes released after it) and keeps the
         entries newer than the installed version. Runs once per newest
-        release found; a failed fetch is retried after ``_SAFETY_RETRY_S``.
-        Logs the fixes when there are any, so the service log warns too.
+        release found; a failed fetch (a 404 included) is retried after
+        ``_SAFETY_RETRY_S``. Logs the fixes when there are any, so the
+        service log warns too.
         """
         # Snapshot the release this fetch is for: a concurrent refresh can
         # find a newer one while the fetch is in flight.
