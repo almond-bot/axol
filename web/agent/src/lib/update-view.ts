@@ -1,4 +1,5 @@
 import type { UpdateChannel, UpdatePhase, UpdateStatus, UpdateTarget } from "@/lib/supervisor"
+import { olderThan } from "@/lib/version"
 
 const REPO_URL = "https://github.com/almond-bot/axol"
 const RELEASES_URL = `${REPO_URL}/releases`
@@ -19,16 +20,30 @@ export const PHASE_LABEL: Record<UpdatePhase, string> = {
 }
 
 /**
- * The safety fixes the installed version lacks, for the System tab: the
- * heading and one line per fix ("v0.2.59: what could go wrong. What to do.").
- * Null when the update carries none.
+ * The safety fixes the installed version lacks, as the banner or the System
+ * tab shows them: a heading and one line per fix ("v0.2.59: what could go
+ * wrong. What to do."). `to` is what Update installs (the installed channel
+ * by default); `fileVersion` is the release an offline bundle installs, which
+ * keeps only the fixes that release carries. A release carries every fix, so
+ * the heading says the update contains them; a branch may not, so the heading
+ * says the installed version is missing them. Null when none apply.
  */
-export function safetyNotice(update: UpdateStatus): { heading: string; lines: string[] } | null {
-  const fixes = update.safetyFixes ?? []
+export function safetyNotice(
+  update: UpdateStatus,
+  to: UpdateTarget = installedTarget(update),
+  fileVersion: string | null = null
+): { heading: string; lines: string[] } | null {
+  let fixes = update.safetyFixes ?? []
+  if (fileVersion) fixes = fixes.filter((fix) => olderThan(fileVersion, fix.version) === false)
   if (fixes.length === 0) return null
-  const count = fixes.length === 1 ? "a safety fix" : `${fixes.length} safety fixes`
+  const one = fixes.length === 1
+  const count = one ? "a safety fix" : `${fixes.length} safety fixes`
+  const heading =
+    fileVersion || to.channel === "release"
+      ? `This update contains ${count}. Update as soon as you can.`
+      : `The installed version is missing ${count}. The latest release has ${one ? "it" : "them"}, and a branch may not.`
   return {
-    heading: `This update contains ${count}. Update as soon as you can.`,
+    heading,
     lines: fixes.map((fix) => `v${fix.version}: ${fix.title} ${fix.action}`),
   }
 }

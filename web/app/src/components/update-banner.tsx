@@ -33,9 +33,11 @@ function title(update: UpdateStatus, to: UpdateTarget): string {
  * Banner shown above the page while newer code is available or being
  * installed: a release with a higher version, new commits on main, or a switch
  * between channels or branches. It shows what the host moves from and to, a link
- * to the changes and the update's progress. When the newer release carries a
- * safety fix the installed version lacks, the banner is red and names each fix
- * and what to do until the update is installed. The Update button is disabled
+ * to the changes and the update's progress. When the installed version lacks a
+ * safety fix that the install it offers carries (a release, or an offline bundle
+ * at or past the fix's release), the banner is red and names each fix and what
+ * to do until then; for a branch, which may not carry it, it says the install
+ * is missing the fix. The Update button is disabled
  * while an operation is running (a connected robot is fine), since applying it
  * restarts the server.
  */
@@ -71,7 +73,7 @@ export function UpdateBanner({
   const jump = fromFileVersion
     ? `${releaseTag(update.version)} → ${releaseTag(fromFileVersion)}`
     : change.jump
-  const safety = safetyNotice(update)
+  const safety = safetyNotice(update, to, fromFileVersion)
   const tone = safety
     ? {
         box: "border-red-400/30 bg-red-400/[0.07] text-red-200/85",

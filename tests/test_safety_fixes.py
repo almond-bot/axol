@@ -8,6 +8,7 @@ and the ``axol version`` command.
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import re
@@ -163,6 +164,14 @@ class TestHelpers:
             raise urllib.error.HTTPError(request.full_url, 503, "Busy", {}, None)
 
         monkeypatch.setattr(safety_fixes.urllib.request, "urlopen", server_error)
+        assert (
+            safety_fixes.fetch("https://github.com/almond-bot/axol", "v0.3.0") is None
+        )
+
+        def truncated(request, timeout):
+            raise http.client.IncompleteRead(b"{")
+
+        monkeypatch.setattr(safety_fixes.urllib.request, "urlopen", truncated)
         assert (
             safety_fixes.fetch("https://github.com/almond-bot/axol", "v0.3.0") is None
         )

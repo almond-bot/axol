@@ -378,6 +378,29 @@ describe("TeleopSettings", () => {
     await open("System")
     expect(container.querySelector('[role="alert"]')).toBeNull()
     expect(container.textContent).not.toContain("safety fix")
+
+    // On a branch, the update may not carry the fix.
+    await render({
+      update: update({
+        channel: "branch",
+        branch: "feature/x",
+        commit: "1111111aaaa",
+        safetyFixes: [
+          {
+            version: "0.2.59",
+            title: "Jelly's lift could keep moving with the legs uneven.",
+            action: "Don't use the lift until you update.",
+            pr: 563,
+            url: "https://github.com/almond-bot/axol/releases/tag/v0.2.59",
+          },
+        ],
+      }),
+    })
+    await open("System")
+    expect(container.textContent).toContain(
+      "The installed version is missing a safety fix. The latest release has it, and a branch may not."
+    )
+    expect(container.textContent).not.toContain("This update contains")
   })
 
   it("shows an update's progress instead of the button", async () => {

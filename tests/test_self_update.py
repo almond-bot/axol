@@ -277,6 +277,34 @@ def test_safety_fix_fetch_failures_retry_later(monkeypatch) -> None:
     asyncio.run(exercise())
 
 
+def test_safety_fetch_overtaken_by_a_newer_release_is_not_cached(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        updater._remote_tag, updater._remote_version = "v2.0.0", "2.0.0"
+        fetches: list[str] = []
+
+        def fetch(url, ref, **kwargs):
+            fetches.append(ref)
+            if ref == "v2.0.0":
+                # A concurrent refresh finds v3.0.0 while this fetch runs.
+                updater._remote_tag, updater._remote_version = "v3.0.0", "3.0.0"
+                return [update.safety_fixes.SafetyFix("1.5.0", "Old list.", "Wait.")]
+            return [update.safety_fixes.SafetyFix("2.5.0", "New list.", "Wait.")]
+
+        monkeypatch.setattr(update.safety_fixes, "fetch", fetch)
+        await updater._refresh_safety()
+        assert fetches == ["v2.0.0"]
+        assert updater._safety_for is None
+        assert updater.safety_fixes == []
+        # The next refresh fetches the newer release's list right away.
+        await updater._refresh_safety()
+        assert fetches == ["v2.0.0", "v3.0.0"]
+        assert updater._safety_for == "3.0.0"
+        assert [f.version for f in updater.safety_fixes] == ["2.5.0"]
+
+    asyncio.run(exercise())
+
+
 def test_latest_release_and_repo_url(monkeypatch) -> None:
     async def exercise() -> None:
         updater = _updater(monkeypatch, index=False)

@@ -20,6 +20,7 @@ from the install: an older install cannot know about fixes released after it.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.error
@@ -151,7 +152,8 @@ def fetch(
             text = response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         return [] if exc.code == 404 else None
-    except (OSError, ValueError):
+    except (OSError, http.client.HTTPException, ValueError):
+        # URLError is an OSError; a truncated body raises IncompleteRead.
         return None
     try:
         return load(text)

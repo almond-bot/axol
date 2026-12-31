@@ -132,6 +132,90 @@ describe("UpdateBanner", () => {
     expect(button().disabled).toBe(false)
   })
 
+  it("says a branch may not carry the fix, and keeps only the fixes a file carries", () => {
+    const fix = (version: string) => ({
+      version,
+      title: `Fixed in ${version}.`,
+      action: "Take care.",
+      pr: null,
+      url: `https://github.com/almond-bot/axol/releases/tag/v${version}`,
+    })
+    const fixes = [fix("0.2.52"), fix("0.2.59")]
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            version: "0.2.50",
+            channel: "main",
+            commit: "1111111aaaa",
+            remoteCommit: "2222222bbbb",
+            safetyFixes: fixes,
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain(
+      "The installed version is missing 2 safety fixes. The latest release has them, and a branch may not."
+    )
+    expect(container.textContent).not.toContain("This update contains")
+
+    // A switch from a release to a branch: the same wording.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{ ...status, version: "0.2.50", safetyFixes: [fix("0.2.59")] }}
+          switchTo={{ channel: "branch", branch: "feature/x" }}
+          updating
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain(
+      "The installed version is missing a safety fix. The latest release has it, and a branch may not."
+    )
+
+    // An offline bundle at v0.2.55 carries the v0.2.52 fix only.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{ ...status, version: "0.2.50", updateAvailable: false, safetyFixes: fixes }}
+          fromFileVersion="0.2.55"
+          updating
+          phase="upgrading"
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain("This update contains a safety fix.")
+    expect(container.textContent).toContain("v0.2.52: Fixed in 0.2.52.")
+    expect(container.textContent).not.toContain("v0.2.59")
+
+    // A bundle older than every fix shows no safety notice.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{ ...status, version: "0.2.50", updateAvailable: false, safetyFixes: fixes }}
+          fromFileVersion="0.2.51"
+          updating
+          phase="upgrading"
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain("safety fix")
+  })
+
   it("counts several safety fixes and stays amber without any", () => {
     const fix = (version: string) => ({
       version,

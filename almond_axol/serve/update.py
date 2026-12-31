@@ -866,36 +866,41 @@ class SelfUpdater:
         release found; a failed fetch is retried after ``_SAFETY_RETRY_S``.
         Logs the fixes when there are any, so the service log warns too.
         """
-        if self._remote_version is None or self._version is None:
+        # Snapshot the release this fetch is for: a concurrent refresh can
+        # find a newer one while the fetch is in flight.
+        tag, remote_version = self._remote_tag, self._remote_version
+        if remote_version is None or self._version is None:
             return
-        if self._safety_for == self._remote_version:
+        if self._safety_for == remote_version:
             return
         current = safety_fixes.parse_version(self._version)
-        latest = safety_fixes.parse_version(self._remote_version)
+        latest = safety_fixes.parse_version(remote_version)
         if current is None or latest is None or latest <= current:
             self._safety_fixes = []
-            self._safety_for = self._remote_version
+            self._safety_for = remote_version
             return
         now = time.monotonic()
         if (
-            self._safety_tried_for == self._remote_version
+            self._safety_tried_for == remote_version
             and now - self._safety_checked_at < _SAFETY_RETRY_S
         ):
             return
-        self._safety_tried_for = self._remote_version
+        self._safety_tried_for = remote_version
         self._safety_checked_at = now
         url = self._repo_url()
-        ref = self._remote_tag or _MAIN_BRANCH
+        ref = tag or _MAIN_BRANCH
         if safety_fixes.raw_url(url, ref) is None:
             # Not a GitHub repository: there is no file to fetch.
-            self._safety_for = self._remote_version
+            self._safety_for = remote_version
             return
         fetched = await asyncio.to_thread(safety_fixes.fetch, url, ref)
-        if fetched is None:
+        if fetched is None or self._remote_version != remote_version:
+            # Failed, or a newer release appeared meanwhile: the next
+            # refresh fetches again.
             return
-        self._safety_for = self._remote_version
+        self._safety_for = remote_version
         self._safety_fixes = safety_fixes.missing(
-            fetched, self._version, self._remote_version
+            fetched, self._version, remote_version
         )
         for line in safety_fixes.warning_lines(self._safety_fixes):
             _logger.warning("self-update: %s", line)
