@@ -69,6 +69,21 @@ dependencies = [
     "websockets>=13,<16",
     "yourdfpy>=0.0.60,<0.1",
     "opencv-python-headless>=4.13.0.92,<4.14",
+    # Security floors on transitive dependencies. Hosted installs resolve from
+    # this metadata, not uv.lock, so without these a reinstall could pick up a
+    # version with a known advisory: certifi < 2026.10.18 bundles emSign roots
+    # with compromised intermediate CA keys (CVE-2026-144304), anyio < 4.14.2
+    # lets TLSStream host names be spoofed (CVE-2026-63374), urllib3 < 2.8.0
+    # can ignore HTTPS proxy TLS settings (CVE-2026-97687), and GitPython
+    # < 3.2.1 (pulled in by robot-descriptions) runs code from crafted
+    # repositories (CVE-2026-114145). Pillow < 12.3.0 (pulled in by yourdfpy
+    # through trimesh) has out-of-bounds writes in paste/crop and several
+    # decompression-bomb bypasses (CVE-2026-59199 and others).
+    "certifi>=2026.10.18",
+    "anyio>=4.14.2,<5",
+    "urllib3>=2.8.0,<3",
+    "gitpython>=3.2.1,<4",
+    "pillow>=12.3.0",
 ]
 
 [project.optional-dependencies]
@@ -95,6 +110,10 @@ lerobot = [
     # JetPack generation deployed on customer robots.
     "torch==2.10.0",
     "torchvision==0.25.0",
+    # Security floor on a transitive dependency (datasets -> fsspec[http]):
+    # aiohttp < 3.14.4 carries request smuggling, parser and resource
+    # exhaustion advisories (CVE-2026-111750 and others).
+    "aiohttp>=3.14.4,<4",
 ]
 sim = ["viser>=1.0.24,<1.1"]
 # SAM 3 (Meta's Segment Anything 3, through Hugging Face transformers) for the
