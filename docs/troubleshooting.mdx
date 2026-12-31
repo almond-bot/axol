@@ -1,6 +1,6 @@
 ---
 title: "Troubleshooting"
-description: "Find and fix common problems with Axol, its Compute Kit and Jelly's lift."
+description: "Find and fix common problems with Axol, its Compute Kit, Jelly's lift and camera calibration."
 ---
 
 ## The compute does not turn on
@@ -104,3 +104,13 @@ The legs are at different heights, and moving them together would twist the fram
 <Warning>
   Never home the lift to level the legs while Axol is mounted.
 </Warning>
+
+## Camera calibration fails the arm accuracy check
+
+The result says an arm's accuracy is over the 10 mm limit, for example 25 mm, on a robot whose cameras and arms look fine.
+
+1. Check that the wrist camera mount and the gripper are tight on that arm.
+2. If the robot runs a release before v0.3.0, and it was calibrated while another calibration was in use, update to v0.3.0 or later. Then run **Calibrate cameras** once. See [Calibrations made before v0.3.0](/operations/camera-calibration#calibrations-made-before-v030).
+3. If the same arm fails again, zero it with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos) and calibrate again.
+
+If it still fails, email [support@almond.bot](mailto:support@almond.bot) with the calibration ID from the result.
