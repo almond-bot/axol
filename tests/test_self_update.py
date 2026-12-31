@@ -325,6 +325,30 @@ def test_concurrent_safety_refreshes_share_one_fetch(monkeypatch) -> None:
     asyncio.run(exercise())
 
 
+def test_release_install_without_uv_still_refreshes(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        monkeypatch.setattr(update.shutil, "which", lambda name: None)
+        assert not updater.enabled
+        calls: list[str] = []
+
+        async def refreshed() -> None:
+            calls.append("refresh")
+
+        updater.refresh_remote = refreshed  # type: ignore[method-assign]
+        updater._schedule_remote_refresh()
+        assert updater._remote_task is not None
+        await updater._remote_task
+        assert calls == ["refresh"]
+
+        # A dev checkout still never spawns the check.
+        dev = _updater(monkeypatch, index=False)
+        dev._schedule_remote_refresh()
+        assert dev._remote_task is None
+
+    asyncio.run(exercise())
+
+
 def test_latest_release_and_repo_url(monkeypatch) -> None:
     async def exercise() -> None:
         updater = _updater(monkeypatch, index=False)

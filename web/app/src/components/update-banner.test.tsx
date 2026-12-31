@@ -279,6 +279,31 @@ describe("UpdateBanner", () => {
     )
     expect(container.textContent).toContain("The latest release has a safety fix")
     expect(container.querySelector("button")).toBeNull()
+
+    // A main install that can't update itself gets no switch either.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            enabled: false,
+            channel: "main",
+            commit: "1111111aaaa",
+            remoteCommit: "1111111aaaa",
+            updateAvailable: false,
+            safetyFixes: [fix],
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+          onSwitchToRelease={() => switched++}
+        />
+      )
+    )
+    expect(container.querySelector("button")).toBeNull()
+    expect(switched).toBe(1)
   })
 
   it("counts several safety fixes and stays amber without any", () => {

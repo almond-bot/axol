@@ -807,8 +807,13 @@ class SelfUpdater:
         return True, None
 
     def _schedule_remote_refresh(self) -> None:
-        """Kick off a debounced ``git ls-remote --tags`` if the cache is stale."""
-        if not self.enabled:
+        """Kick off a debounced ``git ls-remote --tags`` if the cache is stale.
+
+        Gated on a release install, not on ``enabled``: a release install
+        without ``uv`` can't update itself, but the panel still shows it the
+        newest release and the safety fixes it lacks.
+        """
+        if not self.release_install:
             return
         if self._remote_task is not None and not self._remote_task.done():
             return

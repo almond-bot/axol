@@ -81,9 +81,9 @@ export function UpdateBanner({
     ? `${releaseTag(update.version)} → ${releaseTag(fromFileVersion)}`
     : change.jump
   const safety = safetyNotice(update, to, fromFileVersion)
-  // A release install with nothing to install (it can't update itself) gets
-  // the warning and the link, but no button.
-  const offerRelease = safetyOnly && installedTarget(update).channel !== "release"
+  // A host with nothing it can install (on the release already, or unable to
+  // update itself) gets the warning and the link, but no button.
+  const offerRelease = safetyOnly && update.enabled && installedTarget(update).channel !== "release"
   const tone = safety
     ? {
         box: "border-red-400/30 bg-red-400/[0.07] text-red-200/85",

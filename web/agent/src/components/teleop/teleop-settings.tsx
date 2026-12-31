@@ -382,8 +382,8 @@ function UpdateNotice({
   // Nothing newer on the installed channel, but a released safety fix is
   // missing: offer the release instead.
   const safetyOnly = !updating && !update.updateAvailable
-  // A release install that can't update itself has no button to offer.
-  const offerRelease = safetyOnly && installedTarget(update).channel !== "release"
+  // On the release already, or unable to update itself: no button to offer.
+  const offerRelease = safetyOnly && update.enabled && installedTarget(update).channel !== "release"
   // While a switch or a bundle installs, the notice follows what is being
   // installed, not the installed channel.
   const to: UpdateTarget =

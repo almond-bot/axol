@@ -453,6 +453,30 @@ describe("TeleopSettings", () => {
     expect(container.textContent).not.toContain("Switching stops Teleop")
     expect(button("Switch to release")).toBeUndefined()
     expect(button("Update")).toBeUndefined()
+
+    // The same on a main install that can't update itself.
+    await render({
+      update: update({
+        enabled: false,
+        channel: "main",
+        branch: "main",
+        commit: "1111111aaaa",
+        remoteCommit: "1111111aaaa",
+        updateAvailable: false,
+        safetyFixes: [
+          {
+            version: "0.2.59",
+            title: "Jelly's lift could keep moving with the legs uneven.",
+            action: "Don't use the lift until you update.",
+            pr: 563,
+            url: "https://github.com/almond-bot/axol/releases/tag/v0.2.59",
+          },
+        ],
+      }),
+    })
+    await open("System")
+    expect(container.textContent).toContain("This robot computer can't install updates itself.")
+    expect(button("Switch to release")).toBeUndefined()
   })
 
   it("follows a switch or a bundle while it installs", async () => {
