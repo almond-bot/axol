@@ -816,10 +816,10 @@ COMMANDS: dict[str, CommandDef] = {
         "Measure friction and gravity for all 14 joints, on both arms at the same "
         "time, starting at the wrists. Then each arm holds a few poses and the "
         "run reports how accurately it holds a pose. Last, it checks the shoulder "
-        "motors and corrects any that push unevenly. Takes about 1 hour. On "
-        "Axol on Jelly, Jelly's wheels are held in place until the motor check. The "
-        "result is saved to this robot's calibration, and uploaded to the cloud when "
-        "an upload key is set.",
+        "motors and corrects any that push unevenly. Takes about 1 hour. Run "
+        "it before Joint Tracker calibration. On Axol on Jelly, Jelly's wheels are "
+        "held in place until the motor check. The result is saved to this robot's "
+        "calibration, and uploaded to the cloud when an upload key is set.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..cli.tune.factory"),
@@ -1164,6 +1164,40 @@ COMMANDS: dict[str, CommandDef] = {
             },
             "web_prompts": {},
         },
+    ),
+    # Reforge's Joint Tracker: license setup, then the calibration that builds
+    # each arm's model. Both run Reforge's setup script (almond_axol/reforge).
+    "reforge.setup": CommandDef(
+        "reforge.setup",
+        "reforge.setup",
+        "Joint Tracker license",
+        "Install Reforge's tools on the robot's computer and register both arms "
+        "for a Joint Tracker license. The arms don't move. You need a Reforge API "
+        "key on the robot's computer.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.reforge"),
+        requires_hardware=True,
+        # Reads the hub's USB serial and the recorded robot ID; the motors stay idle and observable.
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="calibration",
+    ),
+    "reforge.calibrate": CommandDef(
+        "reforge.calibrate",
+        "reforge.calibrate",
+        "Joint Tracker calibration",
+        "Move both arms to measure them, then save a Joint Tracker model and tuned "
+        "PD gains for each arm and turn Joint Tracker on. Run Joint Tracker license "
+        "first. Keep the space around both arms clear. On Axol on Jelly, Jelly's wheels are held "
+        "in place during the run.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.reforge", "add_calibrate_parser"),
+        requires_hardware=True,
+        drives_motors=True,
+        hardware_profiles=("axol",),
+        section="calibration",
     ),
     "lift.home": CommandDef(
         "lift.home",

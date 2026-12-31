@@ -74,6 +74,8 @@ class DiagnosticsSectionsTest(unittest.TestCase):
                 "tune.factory",
                 "calibration.cameras",
                 "calibration.lidar",
+                "reforge.setup",
+                "reforge.calibrate",
                 "tune.gravity-refit",
             },
         )

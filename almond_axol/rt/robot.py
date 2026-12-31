@@ -698,6 +698,9 @@ class Axol(RobotBase):
 
         for side, arm in self._arms():
             arm._command_sink = self._make_sink(side)
+            # Load Joint Tracker before the core takes the bus. Otherwise the
+            # priming motion loads it while the arm sags on the core's hold.
+            arm.open_joint_tracker()
         self._link.on_feedback = self._make_feedback_feed()
 
         # Hand the interfaces over completely: the maintenance proxy exits
@@ -881,6 +884,7 @@ class Axol(RobotBase):
         self._enable_cold = None
         for _side, arm in self._arms():
             arm._command_sink = None
+            await arm.close_joint_tracker()
         self._link.on_feedback = None
         self._armed = False
         if self._core_started:
@@ -1661,6 +1665,7 @@ class Axol(RobotBase):
             self.set_recording_engaged(False)
         for _side, arm in self._arms():
             arm._command_sink = None
+            await arm.close_joint_tracker()
         self._link.on_feedback = None
         original_process = self._link._proc
         try:
@@ -1759,6 +1764,7 @@ class Axol(RobotBase):
             self.set_recording_engaged(False)
         for _side, arm in self._arms():
             arm._command_sink = None
+            await arm.close_joint_tracker()
         self._link.on_feedback = None
         fault = self._link.fault
         if fault is not None:

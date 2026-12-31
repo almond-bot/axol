@@ -185,10 +185,14 @@ The **Calibration** page has a card for each calibration, above the tuning workb
 | **Calibrate cameras** ([`calibration.cameras`](/cli/calibration-cameras)) | Measures where the head and wrist cameras sit. Type the board's ID and pick the board. Turn on **Wall step** for arms that work reaching forward, such as at shelves. Turn on **Gripper step** to line up both arms with the head camera. You lift the arms at the start and lower them at the end. In between they move on their own. Plan for about 30 minutes, and 10 more for each of these steps. See [Calibrating the Cameras](/operations/camera-calibration). |
 | **Calibrate lidar** ([`calibration.lidar`](/cli/calibration-lidar)) | Measures which way the lidar faces and where the upper body sits on Jelly, so the lidar and the cameras show things in the same place. Teleop must be running, and you drive Jelly. Plan for about 5 minutes. Shown when a lidar is set up. |
 | **Refit gravity** ([`tune.gravity-refit`](/cli/tune-factory#refitting-gravity-from-normal-use)) | Improves how well the arms hold a pose, from the moves you made since the last calibration. Nothing moves. |
+| **Joint Tracker license** ([`reforge.setup`](/advanced/joint-tracker#calibrate)) | Installs Reforge's tools and registers both arms for a Joint Tracker license. The arms don't move. |
+| **Joint Tracker calibration** ([`reforge.calibrate`](/advanced/joint-tracker#calibrate)) | Moves both arms to measure them, then saves a Joint Tracker model and tuned PD gains for each arm and turns Joint Tracker on. On Axol on Jelly, it holds Jelly's wheels in place. |
 
 On the **Factory calibration** card, leave **Velocities (°/s)** empty to use the default slow speeds (1, 2, 3, 5, 8, 15 and 30 °/s). Fewer velocities make the run faster and the friction fit coarser.
 
 Each step you take shows a button on the run panel, such as **Continue**. The calibrations are Axol only.
+
+Run **Factory calibration** before **Joint Tracker calibration**. If you run **Factory calibration** again later, run **Joint Tracker calibration** again too.
 
 <a id="tuning"></a>
 

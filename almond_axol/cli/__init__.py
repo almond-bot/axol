@@ -10,6 +10,7 @@ from ..utils.dotenv import load_local_env
 from . import agent_script as agent_script_cmd
 from . import battery as battery_cmd
 from . import calibration as calibration_cmd
+from . import reforge as reforge_cmd
 from . import hub as hub_cmd
 from . import (
     mantis_latency,
@@ -255,6 +256,8 @@ def build_parser() -> argparse.ArgumentParser:
     tune_gravity_refit.add_parser(subparsers)
     tune_motor.add_parser(subparsers)
     calibration_cmd.add_parser(subparsers)
+    reforge_cmd.add_parser(subparsers)
+    reforge_cmd.add_calibrate_parser(subparsers)
     realsim_cmd.add_parser(subparsers)
     agent_script_cmd.add_parser(subparsers)
     repeatability.add_parser(subparsers)

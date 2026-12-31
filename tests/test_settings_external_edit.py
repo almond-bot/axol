@@ -33,12 +33,14 @@ class ExternalEditTest(unittest.TestCase):
                     "version": 2,
                     "axol": {
                         "left_stiffness": 0.5,
-                        "left": {"shoulder_1": {"kp": 210.0}},
+                        "left": {"joint_tracker_model_dir": "/models/left"},
                     },
                 },
             )
             values = store.snapshot()["values"]
-            self.assertEqual(values["axol.left.shoulder_1.kp"], 210.0)
+            self.assertEqual(
+                values["axol.left.joint_tracker_model_dir"], "/models/left"
+            )
 
     def test_next_save_keeps_the_external_write(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -51,13 +53,15 @@ class ExternalEditTest(unittest.TestCase):
                     "version": 2,
                     "axol": {
                         "left_stiffness": 0.5,
-                        "right": {"shoulder_1": {"kp": 220.0}},
+                        "right": {"joint_tracker_model_dir": "/models/right"},
                     },
                 },
             )
             store.update({"axol.right_stiffness": 0.7})
             saved = json.loads(path.read_text())
-            self.assertEqual(saved["axol"]["right"]["shoulder_1"]["kp"], 220.0)
+            self.assertEqual(
+                saved["axol"]["right"]["joint_tracker_model_dir"], "/models/right"
+            )
             self.assertEqual(saved["axol"]["right_stiffness"], 0.7)
 
     def test_corrupt_external_write_keeps_the_loaded_values(self) -> None:
@@ -69,6 +73,22 @@ class ExternalEditTest(unittest.TestCase):
             with self.assertLogs("almond_axol.serve.settings", level="ERROR"):
                 values = store.snapshot()["values"]
             self.assertEqual(values["axol.left_stiffness"], 0.5)
+
+    def test_external_write_that_is_not_an_object_keeps_the_loaded_values(self) -> None:
+        for text in ("null", "[]", '"settings"'):
+            with (
+                self.subTest(text=text),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                path = Path(directory) / "settings.json"
+                store = SettingsStore(path)
+                store.update({"axol.left_stiffness": 0.5})
+                path.write_text(text)
+                with self.assertLogs("almond_axol.serve.settings", level="ERROR"):
+                    store.update({"axol.right_stiffness": 0.7})
+                saved = json.loads(path.read_text())
+                self.assertEqual(saved["axol"]["left_stiffness"], 0.5)
+                self.assertEqual(saved["axol"]["right_stiffness"], 0.7)
 
     def test_own_save_is_not_reread(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -743,6 +743,31 @@ def test_switching_channels(monkeypatch) -> None:
     asyncio.run(exercise())
 
 
+def test_released_updaters_can_install_this_version() -> None:
+    """Robots update with the old release's updater, which these values bind.
+
+    It installs ``almond-axol[lerobot,sim]`` on Python 3.13 whatever the new
+    release wants, and refuses an offline bundle that names other values. So
+    everything a robot needs, Joint Tracker included, must come with them.
+    """
+    import tomllib
+
+    from packaging.requirements import Requirement
+
+    assert (update._EXTRAS, update._PYTHON_VERSION) == ("lerobot,sim", "3.13")
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "web/app/public/install").read_text()
+    assert f'EXTRAS="{update._EXTRAS}"' in installer
+    assert f'PYTHON_VERSION="{update._PYTHON_VERSION}"' in installer
+    extras = tomllib.loads((root / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"
+    ]
+    assert "almond-axol[joint-tracker]" in extras["sim"]
+    (reforge,) = [Requirement(r) for r in extras["joint-tracker"]]
+    robot = {"python_version": update._PYTHON_VERSION, "sys_platform": "linux"}
+    assert reforge.marker is not None and reforge.marker.evaluate(robot)
+
+
 def test_switching_to_a_branch(monkeypatch) -> None:
     async def exercise() -> None:
         updater = _updater(monkeypatch)

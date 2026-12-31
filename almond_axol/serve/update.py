@@ -118,7 +118,9 @@ _logger = logging.getLogger(__name__)
 _PACKAGE = "almond-axol"
 # The version-pinned reinstall must reproduce the hosted installer's
 # requirement (web/app/public/install): same extras, same Python. Keep the two
-# in sync.
+# in sync. Changing either strands robots: they update with the *old* release's
+# updater, which still installs the old values (so the new ones only arrive with
+# the update after), and refuses an offline bundle built for different ones.
 _EXTRAS = "lerobot,sim"
 _PYTHON_VERSION = "3.13"
 # Where release tags live. Index (PyPI) installs carry no repository metadata,
