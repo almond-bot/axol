@@ -76,6 +76,29 @@ After you reflash, install the Axol software again. Follow [Installation](/insta
 
 To avoid a corrupted operating system, shut the computer down from its operating system before you cut its power.
 
+## A wrist camera keeps disconnecting
+
+The camera's video stops for seconds or minutes and comes back, Teleop logs that it reopened the camera, or a take is discarded because the camera sent no frames. See [Camera and recorder faults](/operations/data-collection#camera-and-recorder-faults) for the messages.
+
+Each wrist camera has two cables: a short right-angle GMSL cable from the camera to the port on the wrist, and a long GMSL cable from the port on the back of Axol to the Host Computer. The run between the wrist port and the back port goes through the arm.
+
+<Steps>
+  <Step title="Check both cables">
+    Unplug and firmly re-seat the short cable at the camera and at the wrist, and the long cable at the back of Axol and at the Host Computer. Replace a cable with a bent pin or a cracked connector.
+  </Step>
+  <Step title="Test the cable with the arm still">
+    Stop every operation, then run [`axol diag.zed-cable`](/cli/diag-zed-cable) on the Host Computer with only that camera connected, or run **ZED cable check** from the [diagnostics dashboard](/guides/diagnostics-dashboard). A failure with the arm still points at a cable or the camera.
+  </Step>
+  <Step title="Find out which part it is">
+    Swap the long cables of the two wrists. If the fault moves with the cable, replace that cable. Then swap the two wrist cameras. If the fault moves with the camera, the camera is faulty.
+  </Step>
+  <Step title="Test with the arm moving">
+    If the camera works with the arm still and drops only while that arm moves, the run through the arm is damaged. Email [support@almond.bot](mailto:support@almond.bot) with the robot's serial and which arm it is.
+  </Step>
+</Steps>
+
+While you wait, route a spare long GMSL cable outside the arm, from the camera to the Host Computer, so the robot can keep recording.
+
 <a id="the-lift-stops-or-wont-move"></a>
 
 ## The lift stops or won't move

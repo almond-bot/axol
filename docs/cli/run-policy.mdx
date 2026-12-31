@@ -35,7 +35,7 @@ This command is configured through draccus. The robot settings (cameras, per-joi
 | `--episode_time_s INT` | Longest episode in seconds (default: 120). Episodes normally end on a key press. |
 | `--fps INT` | Control loop rate (default: 30). Must match the rate the policy was trained on. |
 | `--repo_id <user>/<dataset>` | Dataset repo ID to save rollouts to (optional) |
-| `--root PATH` | Local dataset root (default: `$HF_LEROBOT_HOME`) |
+| `--root PATH` | The dataset's own folder, not a folder above it (default: `$HF_LEROBOT_HOME/<repo_id>`, usually `~/.cache/huggingface/lerobot/<repo_id>`) |
 | `--push_to_hub true` | Push the rollout dataset to HuggingFace Hub when done. Log in first. See [Upload to the HuggingFace Hub](/operations/data-collection#upload-to-the-huggingface-hub). |
 | `--vcodec STR` | Video codec for saved rollouts (default: `h264` on Jetson, `auto` elsewhere). Used only with `--repo_id`. |
 | `--device STR` | PyTorch device for LeRobot inference (default: `cuda`; unused with `custom`). The hosted Jetson install has CPU-only PyTorch, so use `cpu` or remote inference. |
@@ -117,7 +117,7 @@ With `--repo_id`, each saved episode is added to a LeRobot-format dataset. Resum
 2. With **Park to zero on stop** (`--park_to_zero`, on by default), they continue to zero, holding their grasp.
 3. The motors turn off.
 
-The return to rest has 6 s and the move to zero has 10 s. If a move runs out of time or hits something, the arms hold where they stopped and the motors stay on. To lower them, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand. A second `Ctrl+C` doesn't interrupt the park.
+Each move can take up to 15 s. Most take 2 to 4 s. If a move runs out of time or hits something, the arms hold where they stopped and the motors stay on. To lower them, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand. A second `Ctrl+C` doesn't interrupt the park.
 
 The park is skipped when the run never moved the arms, when a contact hold has left them limp, when the IK process never started, or when the CAN bus has stopped reporting positions.
 

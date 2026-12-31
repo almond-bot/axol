@@ -250,7 +250,7 @@ server.shutdown()
 | `shutdown()` | Stop serving and close the socket. |
 | `port` | The bound TCP port. |
 
-## `check_policy`
+## `check_policy` {#check_policy}
 
 Exercises an endpoint without a robot, e.g. in a unit test or CI. It plays the robot's side of a session on a virtual clock, using the same scheduler as `run-policy`. That scheduler decides when to request and which rows of a delayed reply to adopt, and recovers from late replies. The simulated arm tracks its commands perfectly. [`axol policy.check`](/cli/policy-check) is the same from the command line.
 
