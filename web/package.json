@@ -23,6 +23,6 @@
     "vitest": "^4.1.12"
   },
   "dependencies": {
-    "stripe": "^23.0.1"
+    "stripe": "^23.4.0"
   }
 }
