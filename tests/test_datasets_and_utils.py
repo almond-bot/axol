@@ -65,16 +65,23 @@ def test_a_root_that_is_itself_a_dataset_is_listed_and_resolved(tmp_path: Path) 
     for name in ("data/chunk-000", "videos/chunk-000/observation.images.top", "images"):
         (root / name).mkdir(parents=True)
     newer = _dataset(root, "somm/stir", 2, 30)
+    # Repo ids that share a name with the dataset's own folders are found too.
+    named_images = _dataset(root, "images", 1, 30)
+    under_data = _dataset(root, "data/take", 1, 30)
     os.utime(root / "meta" / "info.json", (1, 1))
     os.utime(newer / "meta" / "info.json", (2, 2))
+    os.utime(named_images / "meta" / "info.json", (3, 3))
+    os.utime(under_data / "meta" / "info.json", (4, 4))
 
     datasets = list_datasets(root)
 
     assert [(d.repo_id, d.root) for d in datasets] == [
+        ("data/take", str(under_data)),
+        ("images", str(named_images)),
         ("somm/stir", str(newer)),
         ("lerobot", str(root)),
     ]
-    assert datasets[1].episodes == 4
+    assert datasets[3].episodes == 4
     assert dataset_dir(root, "lerobot") == root
     assert dataset_dir(root, "somm/stir") == newer
     assert dataset_dir(root, "somm/pour") == root / "somm" / "pour"

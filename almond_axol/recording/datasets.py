@@ -405,10 +405,6 @@ def _mcap_info(child: Path, repo_id: str, files: list[Path]) -> DatasetInfo:
     )
 
 
-# A LeRobot dataset's own subfolders, which hold no datasets.
-_LEROBOT_DATASET_DIRS = frozenset({"meta", "data", "videos", "images"})
-
-
 def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetInfo]:
     """Datasets under ``base`` (default: the lerobot home), newest first.
 
@@ -422,18 +418,17 @@ def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetI
     before the panel resolved each dataset's folder under the root) is
     listed under its folder name, the id :func:`dataset_dir` resolves back
     to it, and the scan goes on below it so datasets recorded under it
-    since are listed too.
+    since are listed too (its own ``meta``, ``data`` and ``videos`` folders
+    hold no dataset, so the scan passes through them at no real cost).
     """
     root = Path(base).expanduser() if base is not None else lerobot_home()
     if not root.is_dir():
         return []
 
     found: list[DatasetInfo] = []
-    skip: frozenset[str] = frozenset()
     if dataset_dir(root, root.name) == root:
         if is_dataset_dir(root):
             found.append(_lerobot_info(root, root.name))
-            skip = _LEROBOT_DATASET_DIRS
         else:
             found.append(_mcap_info(root, root.name, mcap_episode_files(root)))
 
@@ -444,8 +439,6 @@ def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetI
             return
         for child in children:
             if child.name.startswith(".") or child.name == "hub":
-                continue
-            if depth == 1 and child.name in skip:
                 continue
             repo_id = str(child.relative_to(root))
             if is_dataset_dir(child):

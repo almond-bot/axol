@@ -325,6 +325,16 @@ def test_resolve_dataset_finds_a_base_that_is_itself_a_dataset(tmp_path: Path) -
     with pytest.raises(DatasetBrowseError):
         resolve_dataset(base, "org/missing")
 
+    # A root reached through a symlink is listed under the link's name, and
+    # that name resolves to it.
+    from almond_axol.recording.datasets import list_datasets
+
+    link = tmp_path / "datasets"
+    link.symlink_to(base, target_is_directory=True)
+    assert "datasets" in {d.repo_id for d in list_datasets(link)}
+    assert resolve_dataset(link, "datasets") == base.resolve()
+    assert resolve_dataset(link, "org/ds") == inside.resolve()
+
 
 def test_rename_waits_for_a_save_holding_the_lock(tmp_path: Path) -> None:
     root = _make_dataset(tmp_path, "ds", ["pick"], shared=False)

@@ -163,9 +163,11 @@ def resolve_dataset(base: Path, repo_id: str) -> Path:
     parts = Path(repo_id).parts
     if not repo_id or Path(repo_id).is_absolute() or ".." in parts:
         raise DatasetBrowseError(f"invalid dataset id: {repo_id!r}")
-    base = base.resolve()
+    # Match the id against the base as configured (a symlinked base is
+    # listed under the link's name, not its target's), then resolve.
+    base = Path(base).expanduser()
     root = dataset_dir(base, repo_id).resolve()
-    if not root.is_relative_to(base) or not is_any_dataset_dir(root):
+    if not root.is_relative_to(base.resolve()) or not is_any_dataset_dir(root):
         raise DatasetBrowseError(f"dataset not found: {repo_id}")
     return root
 
