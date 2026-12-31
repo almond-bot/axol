@@ -294,8 +294,10 @@ class StateWriterIntegrationTest(unittest.TestCase):
             self.assertFalse(hasattr(state_files, name), name)
 
     def test_hosted_dataset_operations_keep_the_configured_root(self) -> None:
-        # Panel runs follow ``recording.root`` (default: HF_LEROBOT_HOME, the
-        # operator's ~/.cache/huggingface/lerobot) exactly like the CLI does.
+        # Panel runs record under ``recording.root`` (default: HF_LEROBOT_HOME,
+        # the operator's ~/.cache/huggingface/lerobot): the command's ``root``
+        # is the dataset's own folder there, as ``$HF_LEROBOT_HOME/<repo_id>``
+        # is when the setting is unset.
         with tempfile.TemporaryDirectory() as directory:
             store = SettingsStore(Path(directory) / "settings.json")
             store.update(values={"recording.root": "/home/operator/datasets"})
@@ -312,7 +314,9 @@ class StateWriterIntegrationTest(unittest.TestCase):
                         merged = store.merged_args(
                             operation, {"repo_id": "owner/dataset"}
                         )
-                        self.assertEqual(merged["root"], "/home/operator/datasets")
+                        self.assertEqual(
+                            merged["root"], "/home/operator/datasets/owner/dataset"
+                        )
 
     def test_root_recorded_dataset_is_handed_back_to_the_operator(self) -> None:
         from almond_axol.recording import ownership

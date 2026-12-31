@@ -1814,7 +1814,9 @@ class OperationRunnerOwnershipTest(unittest.TestCase):
             ):
                 session = runner.start("replay-dataset", {"repo_id": "owner/dataset"})
 
-        self.assertEqual(session.args["root"], "/home/operator/datasets")
+        # The setting is the folder datasets live in; the command's ``root``
+        # is the chosen dataset's own folder under it.
+        self.assertEqual(session.args["root"], "/home/operator/datasets/owner/dataset")
 
     def test_robot_link_disconnect_refuses_busy_owner(self) -> None:
         link = object.__new__(RobotLink)

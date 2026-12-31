@@ -111,9 +111,11 @@ def shared_overlay(
     Returns the nested dict :func:`almond_axol.cli.config.parse` merges above
     the dataclass defaults — the same values the control panel would fold
     into a start of ``op_id``. ``args`` are the request-style args the panel
-    would send (only ``mantis`` / ``mantis_source`` change the fold: they
-    select the Mantis rig channel map and the Quest tracker key). An
-    operation the catalog doesn't know has no settings and yields ``{}``.
+    would send; three change the fold: ``mantis`` / ``mantis_source`` select
+    the Mantis rig channel map and the Quest tracker key, and ``repo_id``
+    places the run's dataset under the stored dataset root (``root`` is
+    then that dataset's own folder). An operation the catalog doesn't know
+    has no settings and yields ``{}``.
 
     The stored values go through ``build_argv`` and draccus's own string
     parser rather than straight into the overlay, so ``"null"`` channels,
