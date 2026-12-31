@@ -11,7 +11,7 @@
  *   robot computer's power.
  */
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { Download, Loader2, Power, RefreshCw, RotateCw } from "lucide-react"
+import { Download, Loader2, Power, RefreshCw, RotateCw, ShieldAlert } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectOption } from "@/components/ui/select"
@@ -20,7 +20,13 @@ import { Switch } from "@/components/ui/switch"
 import { SoftwareChannel } from "@/components/teleop/software-channel"
 import { ROSTER } from "@/lib/axol-roster"
 import { CAMERA_SLOT_KEYS } from "@/lib/camera-spec"
-import { availableText, installedChannel, installingText, releaseTag } from "@/lib/update-view"
+import {
+  availableText,
+  installedChannel,
+  installingText,
+  releaseTag,
+  safetyNotice,
+} from "@/lib/update-view"
 import { versionMismatch } from "@/lib/version"
 import {
   cameraSerials,
@@ -352,6 +358,61 @@ function ConfirmButton({
   )
 }
 
+/**
+ * The System tab's update line: what is available or installing, and the
+ * **Update** button. Red, with each fix and what to do until then, when the
+ * update carries a safety fix the installed version lacks.
+ */
+function UpdateNotice({
+  update,
+  updating,
+  busy,
+  onUpdate,
+}: {
+  update: UpdateStatus
+  updating: boolean
+  busy: boolean
+  onUpdate: () => void
+}) {
+  const safety = safetyNotice(update)
+  const text = updating
+    ? installingText(update)
+    : `${availableText(update)} Updating stops Teleop and restarts the robot computer's software.`
+  return (
+    <div
+      role={safety ? "alert" : undefined}
+      className={cn(
+        "flex flex-col gap-2 rounded-lg border px-3 py-2",
+        safety
+          ? "border-red-400/30 bg-red-400/[0.07] text-red-200"
+          : "border-amber-400/25 bg-amber-400/[0.06] text-amber-200"
+      )}
+    >
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 flex-1">{text}</span>
+        {!updating && (
+          <Button variant="outline" size="sm" disabled={busy} onClick={onUpdate}>
+            {busy ? <Loader2 className="animate-spin" /> : <Download />} Update
+          </Button>
+        )}
+      </div>
+      {safety && (
+        <div className="flex flex-col gap-1">
+          <span className="flex items-center gap-1.5 font-medium">
+            <ShieldAlert className="size-3.5 shrink-0" aria-hidden />
+            {safety.heading}
+          </span>
+          <ul className="list-disc pl-5 text-red-200/85">
+            {safety.lines.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function TeleopSettings({
   session,
   snapshot,
@@ -511,18 +572,7 @@ export function TeleopSettings({
             </span>
           </div>
           {update && (updating || update.updateAvailable) && (
-            <div className="flex items-center gap-2 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2 text-amber-200">
-              <span className="min-w-0 flex-1">
-                {updating
-                  ? installingText(update)
-                  : `${availableText(update)} Updating stops Teleop and restarts the robot computer's software.`}
-              </span>
-              {!updating && (
-                <Button variant="outline" size="sm" disabled={busy} onClick={onUpdate}>
-                  {busy ? <Loader2 className="animate-spin" /> : <Download />} Update
-                </Button>
-              )}
-            </div>
+            <UpdateNotice update={update} updating={updating} busy={busy} onUpdate={onUpdate} />
           )}
           {mismatch && !updating && !update?.updateAvailable && (
             <p role="status" className="text-amber-200">

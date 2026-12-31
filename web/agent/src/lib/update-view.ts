@@ -18,6 +18,21 @@ export const PHASE_LABEL: Record<UpdatePhase, string> = {
   rebooting: "Rebooting host…",
 }
 
+/**
+ * The safety fixes the installed version lacks, for the System tab: the
+ * heading and one line per fix ("v0.2.59: what could go wrong. What to do.").
+ * Null when the update carries none.
+ */
+export function safetyNotice(update: UpdateStatus): { heading: string; lines: string[] } | null {
+  const fixes = update.safetyFixes ?? []
+  if (fixes.length === 0) return null
+  const count = fixes.length === 1 ? "a safety fix" : `${fixes.length} safety fixes`
+  return {
+    heading: `This update contains ${count}. Update as soon as you can.`,
+    lines: fixes.map((fix) => `v${fix.version}: ${fix.title} ${fix.action}`),
+  }
+}
+
 /** A commit shortened to its first seven characters. */
 export function shortCommit(commit: string | null | undefined): string {
   return commit ? commit.slice(0, 7) : "unknown"

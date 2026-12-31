@@ -253,6 +253,20 @@ export interface UpdateTarget {
 /** Current step while an update is applying; null when not updating. */
 export type UpdatePhase = "upgrading" | "provisioning" | "restarting" | "rebooting"
 
+/** A safety fix an update carries: the release that first has it and what it prevents. */
+export interface SafetyFix {
+  /** The release that first carries the fix, e.g. "0.2.59". */
+  version: string
+  /** What could go wrong without it. */
+  title: string
+  /** What to do until the update is installed. */
+  action: string
+  /** The pull request, when known. */
+  pr: number | null
+  /** The release's notes. */
+  url: string
+}
+
 export interface UpdateStatus {
   /** Updatable: installed from git as a uv tool with uv available. */
   enabled: boolean
@@ -278,6 +292,11 @@ export interface UpdateStatus {
    * (on main) a different head commit.
    */
   updateAvailable: boolean
+  /**
+   * Safety fixes in releases newer than the installed version, oldest first.
+   * Empty when none or not yet known. Absent on older hosts.
+   */
+  safetyFixes?: SafetyFix[]
   /** Safe to restart now (no op running). */
   idle: boolean
   state: UpdateState

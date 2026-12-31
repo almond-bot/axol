@@ -346,6 +346,40 @@ describe("TeleopSettings", () => {
     expect(calls.onPower).toHaveBeenLastCalledWith("restart")
   })
 
+  it("warns in red when the update carries a safety fix", async () => {
+    const calls = await render({
+      update: update({
+        safetyFixes: [
+          {
+            version: "0.2.59",
+            title: "Jelly's lift could keep moving with the legs uneven.",
+            action: "Don't use the lift until you update.",
+            pr: 563,
+            url: "https://github.com/almond-bot/axol/releases/tag/v0.2.59",
+          },
+        ],
+      }),
+    })
+    await open("System")
+    const alert = container.querySelector('[role="alert"]') as HTMLElement
+    expect(alert).not.toBeNull()
+    expect(alert.className).toContain("border-red-400")
+    expect(alert.textContent).toContain("v0.2.56 is available.")
+    expect(alert.textContent).toContain(
+      "This update contains a safety fix. Update as soon as you can."
+    )
+    expect(alert.textContent).toContain(
+      "v0.2.59: Jelly's lift could keep moving with the legs uneven. Don't use the lift until you update."
+    )
+    await act(async () => button("Update")!.click())
+    expect(calls.onUpdate).toHaveBeenCalledTimes(1)
+
+    await render({ update: update({ safetyFixes: [] }) })
+    await open("System")
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain("safety fix")
+  })
+
   it("shows an update's progress instead of the button", async () => {
     await render({ update: update({ state: "updating", phase: "provisioning" }) })
     await open("System")

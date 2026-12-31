@@ -1,4 +1,4 @@
-import { Download, ExternalLink, Loader2 } from "lucide-react"
+import { Download, ExternalLink, Loader2, ShieldAlert } from "lucide-react"
 import type { UpdatePhase, UpdateStatus, UpdateTarget } from "@/lib/supervisor"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
@@ -7,6 +7,7 @@ import {
   describeChange,
   installedTarget,
   releaseTag,
+  safetyNotice,
   sameTarget,
 } from "@/lib/update-view"
 
@@ -32,7 +33,9 @@ function title(update: UpdateStatus, to: UpdateTarget): string {
  * Banner shown above the page while newer code is available or being
  * installed: a release with a higher version, new commits on main, or a switch
  * between channels or branches. It shows what the host moves from and to, a link
- * to the changes and the update's progress. The Update button is disabled
+ * to the changes and the update's progress. When the newer release carries a
+ * safety fix the installed version lacks, the banner is red and names each fix
+ * and what to do until the update is installed. The Update button is disabled
  * while an operation is running (a connected robot is fine), since applying it
  * restarts the server.
  */
@@ -68,14 +71,47 @@ export function UpdateBanner({
   const jump = fromFileVersion
     ? `${releaseTag(update.version)} → ${releaseTag(fromFileVersion)}`
     : change.jump
+  const safety = safetyNotice(update)
+  const tone = safety
+    ? {
+        box: "border-red-400/30 bg-red-400/[0.07] text-red-200/85",
+        title: "text-red-200",
+        muted: "text-red-200/65",
+        link: "text-red-200/85 hover:bg-red-400/10 hover:text-red-100",
+      }
+    : {
+        box: "border-amber-400/25 bg-amber-400/[0.05] text-amber-200/80",
+        title: "text-amber-200",
+        muted: "text-amber-200/60",
+        link: "text-amber-200/80 hover:bg-amber-400/10 hover:text-amber-200",
+      }
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.05] p-3 text-xs text-amber-200/80">
+    <div
+      role={safety ? "alert" : undefined}
+      className={cn(
+        "flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-xs",
+        tone.box
+      )}
+    >
       <div className="flex min-w-0 flex-col gap-0.5">
-        <span className="font-medium text-amber-200">
+        <span className={cn("font-medium", tone.title)}>
           {fromFileVersion ? "Installing an update from a file" : title(update, to)}
         </span>
-        <span className="font-mono text-amber-200/60">{jump}</span>
-        {blocked && !updating && <span className="text-amber-200/60">{hint} to update.</span>}
+        <span className={cn("font-mono", tone.muted)}>{jump}</span>
+        {safety && (
+          <div className="mt-1 flex flex-col gap-0.5">
+            <span className={cn("flex items-center gap-1.5 font-medium", tone.title)}>
+              <ShieldAlert className="size-3.5 shrink-0" aria-hidden />
+              {safety.heading}
+            </span>
+            <ul className="list-disc pl-5">
+              {safety.lines.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {blocked && !updating && <span className={tone.muted}>{hint} to update.</span>}
       </div>
       <div className="flex items-center gap-2">
         {!fromFileVersion && (
@@ -83,10 +119,7 @@ export function UpdateBanner({
             href={link}
             target="_blank"
             rel="noreferrer"
-            className={cn(
-              buttonVariants({ variant: "ghost", size: "sm" }),
-              "text-amber-200/80 hover:bg-amber-400/10 hover:text-amber-200"
-            )}
+            className={cn(buttonVariants({ variant: "ghost", size: "sm" }), tone.link)}
           >
             {linkLabel}
             <ExternalLink />
