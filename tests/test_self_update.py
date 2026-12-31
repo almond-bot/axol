@@ -134,6 +134,9 @@ def _updater(
     monkeypatch.setattr(update, "installed_version", lambda: "1.0.0")
     monkeypatch.setattr(update, "installed_commit", lambda: "commit")
     monkeypatch.setattr(update.shutil, "which", lambda name: f"/bin/{name}")
+    # No network: the newest release's list of safety fixes is empty unless a
+    # test says otherwise.
+    monkeypatch.setattr(update.safety_fixes, "fetch", lambda url, ref, **kw: [])
     return update.SelfUpdater(lambda: idle)
 
 
@@ -171,6 +174,201 @@ def test_remote_release_resolution_and_status(monkeypatch) -> None:
 
         monkeypatch.setattr(update.asyncio, "create_subprocess_exec", missing_spawn)
         assert await updater._resolve_latest_release("origin") is None
+
+    asyncio.run(exercise())
+
+
+def test_safety_fixes_in_newer_releases_are_reported(monkeypatch, caplog) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        tag_output = b"a refs/tags/v1.0.0\nb refs/tags/v2.0.0\nc refs/heads/main\n"
+
+        async def spawn(*args, **kwargs):
+            return _AsyncProc(tag_output, **kwargs)
+
+        monkeypatch.setattr(update.asyncio, "create_subprocess_exec", spawn)
+        fetches: list[tuple[str, str]] = []
+        fix = update.safety_fixes.SafetyFix
+
+        def fetch(url, ref, **kwargs):
+            fetches.append((url, ref))
+            return [
+                fix("0.9.0", "Already fixed here.", "Nothing to do."),
+                fix("1.5.0", "The lift could twist.", "Don't use the lift.", 563),
+                fix("2.1.0", "Not released yet.", "Wait."),
+            ]
+
+        monkeypatch.setattr(update.safety_fixes, "fetch", fetch)
+        with caplog.at_level("WARNING", logger=update.__name__):
+            status = await updater.status(force=True)
+        # Fetched from the canonical repository at the newest release's tag.
+        assert fetches == [("https://github.com/almond-bot/axol", "v2.0.0")]
+        assert status["remoteVersion"] == "2.0.0"
+        assert status["safetyFixes"] == [
+            {
+                "version": "1.5.0",
+                "title": "The lift could twist.",
+                "action": "Don't use the lift.",
+                "pr": 563,
+                "url": "https://github.com/almond-bot/axol/releases/tag/v1.5.0",
+            }
+        ]
+        assert [f.pr for f in updater.safety_fixes] == [563]
+        assert any("missing a safety fix" in r.message for r in caplog.records)
+        assert any("v1.5.0: The lift could twist." in r.message for r in caplog.records)
+
+        # Once per release: another refresh doesn't fetch or log again.
+        caplog.clear()
+        await updater.refresh_remote()
+        assert len(fetches) == 1
+        assert not caplog.records
+
+        # A newer release found later is fetched again; an install that is
+        # up to date clears the list without a fetch.
+        tag_output = b"a refs/tags/v3.0.0\n"
+        await updater.refresh_remote()
+        assert fetches[-1] == ("https://github.com/almond-bot/axol", "v3.0.0")
+        monkeypatch.setattr(updater, "_version", "3.0.0")
+        updater._safety_for = None
+        await updater.refresh_remote()
+        assert len(fetches) == 2
+        assert updater.safety_fixes == []
+
+    asyncio.run(exercise())
+
+
+def test_safety_fix_fetch_failures_retry_later(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        updater._remote_tag, updater._remote_version = "v2.0.0", "2.0.0"
+        fetches: list[str] = []
+        answer: list | None = None
+
+        def fetch(url, ref, **kwargs):
+            fetches.append(ref)
+            return answer
+
+        monkeypatch.setattr(update.safety_fixes, "fetch", fetch)
+        await updater._refresh_safety()
+        assert fetches == ["v2.0.0"] and updater.safety_fixes == []
+        # Not retried within the backoff window, then retried.
+        await updater._refresh_safety()
+        assert fetches == ["v2.0.0"]
+        updater._safety_checked_at -= update._SAFETY_RETRY_S + 1
+        answer = [update.safety_fixes.SafetyFix("1.1.0", "Bad.", "Careful.")]
+        await updater._refresh_safety()
+        assert fetches == ["v2.0.0", "v2.0.0"]
+        assert [f.version for f in updater.safety_fixes] == ["1.1.0"]
+
+        # A repository with no raw file URL is never fetched.
+        other = _updater(monkeypatch, origin=("https://gitlab.example/axol.git", "abc"))
+        other._remote_tag, other._remote_version = "v2.0.0", "2.0.0"
+        monkeypatch.setattr(update.safety_fixes, "fetch", fetch)
+        await other._refresh_safety()
+        assert fetches == ["v2.0.0", "v2.0.0"]
+        assert other._safety_for == "2.0.0"
+
+        # Nothing to do before the newest release is known.
+        fresh = _updater(monkeypatch)
+        monkeypatch.setattr(update.safety_fixes, "fetch", fetch)
+        await fresh._refresh_safety()
+        assert fetches == ["v2.0.0", "v2.0.0"]
+
+    asyncio.run(exercise())
+
+
+def test_safety_fetch_overtaken_by_a_newer_release_is_not_cached(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        updater._remote_tag, updater._remote_version = "v2.0.0", "2.0.0"
+        fetches: list[str] = []
+
+        def fetch(url, ref, **kwargs):
+            fetches.append(ref)
+            if ref == "v2.0.0":
+                # A concurrent refresh finds v3.0.0 while this fetch runs.
+                updater._remote_tag, updater._remote_version = "v3.0.0", "3.0.0"
+                return [update.safety_fixes.SafetyFix("1.5.0", "Old list.", "Wait.")]
+            return [update.safety_fixes.SafetyFix("2.5.0", "New list.", "Wait.")]
+
+        monkeypatch.setattr(update.safety_fixes, "fetch", fetch)
+        await updater._refresh_safety()
+        assert fetches == ["v2.0.0"]
+        assert updater._safety_for is None
+        assert updater.safety_fixes == []
+        # The next refresh fetches the newer release's list right away.
+        await updater._refresh_safety()
+        assert fetches == ["v2.0.0", "v3.0.0"]
+        assert updater._safety_for == "3.0.0"
+        assert [f.version for f in updater.safety_fixes] == ["2.5.0"]
+
+    asyncio.run(exercise())
+
+
+def test_concurrent_safety_refreshes_share_one_fetch(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        updater._remote_tag, updater._remote_version = "v2.0.0", "2.0.0"
+        fetches: list[str] = []
+
+        def fetch(url, ref, **kwargs):
+            fetches.append(ref)
+            time.sleep(0.05)
+            return [update.safety_fixes.SafetyFix("1.5.0", "Slow list.", "Wait.")]
+
+        monkeypatch.setattr(update.safety_fixes, "fetch", fetch)
+        # A forced status check during the background fetch waits for it.
+        await asyncio.gather(updater._refresh_safety(), updater._refresh_safety())
+        assert fetches == ["v2.0.0"]
+        assert [f.version for f in updater.safety_fixes] == ["1.5.0"]
+
+    asyncio.run(exercise())
+
+
+def test_release_install_without_uv_still_refreshes(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        monkeypatch.setattr(update.shutil, "which", lambda name: None)
+        assert not updater.enabled
+        calls: list[str] = []
+
+        async def refreshed() -> None:
+            calls.append("refresh")
+
+        updater.refresh_remote = refreshed  # type: ignore[method-assign]
+        updater._schedule_remote_refresh()
+        assert updater._remote_task is not None
+        await updater._remote_task
+        assert calls == ["refresh"]
+
+        # A dev checkout still never spawns the check.
+        dev = _updater(monkeypatch, index=False)
+        dev._schedule_remote_refresh()
+        assert dev._remote_task is None
+
+    asyncio.run(exercise())
+
+
+def test_latest_release_and_repo_url(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch, index=False)
+        assert updater.repo_url == "https://github.com/almond-bot/axol"
+        seen: list[tuple] = []
+
+        async def spawn(*args, **kwargs):
+            seen.append(args)
+            return _AsyncProc(b"a refs/tags/v1.2.3\n", **kwargs)
+
+        monkeypatch.setattr(update.asyncio, "create_subprocess_exec", spawn)
+        # Read-only and available to a dev checkout too.
+        assert await updater.latest_release() == ("v1.2.3", "1.2.3")
+        assert seen[0][:3] == ("git", "ls-remote", "https://github.com/almond-bot/axol")
+        assert updater._remote_version is None
+
+        forked = _updater(
+            monkeypatch, origin=("https://github.com/fork/axol.git", "abc")
+        )
+        assert forked.repo_url == "https://github.com/fork/axol.git"
 
     asyncio.run(exercise())
 

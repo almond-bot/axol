@@ -16,7 +16,7 @@ export interface VersionMismatch {
 }
 
 /** Numeric dotted-version comparison; null when either side isn't parseable. */
-function olderThan(a: string, b: string): boolean | null {
+export function olderThan(a: string, b: string): boolean | null {
   const pa = a.split(".").map(Number)
   const pb = b.split(".").map(Number)
   if (pa.some(Number.isNaN) || pb.some(Number.isNaN)) return null

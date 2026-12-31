@@ -92,6 +92,258 @@ describe("UpdateBanner", () => {
     expect(button().textContent).toBe("Updating…")
   })
 
+  it("names the safety fixes the installed version lacks", () => {
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            version: "0.2.58",
+            remoteVersion: "0.3.0",
+            safetyFixes: [
+              {
+                version: "0.2.59",
+                title: "Jelly's lift could keep moving with the legs uneven.",
+                action: "Don't use the lift until you update.",
+                pr: 563,
+                url: "https://github.com/almond-bot/axol/releases/tag/v0.2.59",
+              },
+            ],
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    const alert = container.querySelector('[role="alert"]') as HTMLElement
+    expect(alert).not.toBeNull()
+    expect(alert.textContent).toContain("A new release is available")
+    expect(alert.textContent).toContain(
+      "This update contains a safety fix. Update as soon as you can."
+    )
+    expect(alert.textContent).toContain(
+      "v0.2.59: Jelly's lift could keep moving with the legs uneven. Don't use the lift until you update."
+    )
+    expect(alert.className).toContain("border-red-400")
+    expect(button().textContent).toBe("Update")
+    expect(button().disabled).toBe(false)
+  })
+
+  it("says a branch may not carry the fix, and keeps only the fixes a file carries", () => {
+    const fix = (version: string) => ({
+      version,
+      title: `Fixed in ${version}.`,
+      action: "Take care.",
+      pr: null,
+      url: `https://github.com/almond-bot/axol/releases/tag/v${version}`,
+    })
+    const fixes = [fix("0.2.52"), fix("0.2.59")]
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            version: "0.2.50",
+            channel: "main",
+            commit: "1111111aaaa",
+            remoteCommit: "2222222bbbb",
+            safetyFixes: fixes,
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain(
+      "The installed version is missing 2 safety fixes. The latest release has them, and a branch may not."
+    )
+    expect(container.textContent).not.toContain("This update contains")
+
+    // A switch from a release to a branch: the same wording.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{ ...status, version: "0.2.50", safetyFixes: [fix("0.2.59")] }}
+          switchTo={{ channel: "branch", branch: "feature/x" }}
+          updating
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain(
+      "The installed version is missing a safety fix. The latest release has it, and a branch may not."
+    )
+
+    // An offline bundle at v0.2.55 carries the v0.2.52 fix only.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{ ...status, version: "0.2.50", updateAvailable: false, safetyFixes: fixes }}
+          fromFileVersion="0.2.55"
+          updating
+          phase="upgrading"
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain("This update contains a safety fix.")
+    expect(container.textContent).toContain("v0.2.52: Fixed in 0.2.52.")
+    expect(container.textContent).not.toContain("v0.2.59")
+
+    // A bundle older than every fix shows no safety notice.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{ ...status, version: "0.2.50", updateAvailable: false, safetyFixes: fixes }}
+          fromFileVersion="0.2.51"
+          updating
+          phase="upgrading"
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain("safety fix")
+  })
+
+  it("offers the release to a branch install that is current but lacks a fix", () => {
+    const fix = {
+      version: "0.2.59",
+      title: "Jelly's lift could keep moving with the legs uneven.",
+      action: "Don't use the lift until you update.",
+      pr: 563,
+      url: "https://github.com/almond-bot/axol/releases/tag/v0.2.59",
+    }
+    let switched = 0
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            version: "0.2.58",
+            remoteVersion: "0.3.0",
+            updateAvailable: false,
+            channel: "main",
+            commit: "1111111aaaa",
+            remoteCommit: "1111111aaaa",
+            safetyFixes: [fix],
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+          onSwitchToRelease={() => switched++}
+        />
+      )
+    )
+    expect(container.textContent).toContain("The latest release has a safety fix")
+    expect(container.textContent).toContain("main 1111111 \u2192 v0.3.0")
+    expect(container.textContent).toContain(
+      "This update contains a safety fix. Update as soon as you can."
+    )
+    expect((container.querySelector("a") as HTMLAnchorElement).textContent).toBe("Release notes")
+    expect(button().textContent).toBe("Switch to release")
+    button().click()
+    expect(switched).toBe(1)
+
+    // A release install that can't update itself: the warning, no button.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            enabled: false,
+            version: "0.2.58",
+            remoteVersion: "0.3.0",
+            updateAvailable: false,
+            safetyFixes: [fix],
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain("The latest release has a safety fix")
+    expect(container.querySelector("button")).toBeNull()
+
+    // A main install that can't update itself gets no switch either.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            enabled: false,
+            channel: "main",
+            commit: "1111111aaaa",
+            remoteCommit: "1111111aaaa",
+            updateAvailable: false,
+            safetyFixes: [fix],
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+          onSwitchToRelease={() => switched++}
+        />
+      )
+    )
+    expect(container.querySelector("button")).toBeNull()
+    expect(switched).toBe(1)
+  })
+
+  it("counts several safety fixes and stays amber without any", () => {
+    const fix = (version: string) => ({
+      version,
+      title: "Something could go wrong.",
+      action: "Take care until you update.",
+      pr: null,
+      url: `https://github.com/almond-bot/axol/releases/tag/v${version}`,
+    })
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{ ...status, state: "idle", safetyFixes: [fix("0.2.52"), fix("0.2.59")] }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain("This update contains 2 safety fixes.")
+    expect(container.querySelectorAll("li")).toHaveLength(2)
+
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{ ...status, state: "idle", safetyFixes: [] }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain("safety fix")
+    expect((container.firstElementChild as HTMLElement).className).toContain("border-amber-400")
+  })
+
   it("shows the commit jump and a compare link on main", () => {
     act(() =>
       root.render(

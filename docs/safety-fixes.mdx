@@ -1,0 +1,42 @@
+---
+title: "Safety fixes"
+description: "Find out which Axol releases fix a problem that can hurt someone or damage the robot."
+---
+
+Some releases fix a problem that can hurt someone or damage the robot. Install those releases as soon as you can. This page lists every one, and Axol warns you when the installed version is missing one.
+
+## How Axol warns you
+
+When a newer release carries a safety fix that the installed version lacks:
+
+- The [control panel](/guides/control-panel#updates) shows a red update banner at the top of every page. It names each fix and what to do until you update.
+- The [agent page](/guides/agent-page) shows the same in **Settings**, on the **System** tab.
+- [`axol version`](/cli/version) prints the same warning and exits with status 2.
+- The `axol serve` log has a warning line with `SAFETY:` in it.
+
+The checks look up the newest release on GitHub. A Host Computer without internet access can't check, so compare its version with the table on this page, then install the release from its [offline bundle](/offline-updates).
+
+To update, press **Update** in the banner. See [Updates](/guides/control-panel#updates).
+
+## Releases with a safety fix
+
+Each release in the table fixes the problem named in that row. Every later release includes the fix. Until you update, follow **What to do until you update**.
+
+| Release | What could go wrong | What to do until you update |
+|---|---|---|
+| v0.2.59 | Jelly's lift could keep moving with one leg stalled or the legs uneven, which can damage the lift. ([#563](https://github.com/almond-bot/axol/pull/563)) | Don't use the lift. |
+| v0.2.58 | A camera or recorder fault during data collection sent the arms home on their own. ([#556](https://github.com/almond-bot/axol/pull/556)) | Keep clear of the arms during data collection. |
+| v0.2.52 | **Stop** could drop raised arms from mid-air when the park home failed. ([#527](https://github.com/almond-bot/axol/pull/527)) | Keep clear of the arms when you press **Stop**. |
+| v0.2.30 | A parked Jelly could drive itself at full speed after a long drive. ([#422](https://github.com/almond-bot/axol/pull/422)) | Keep the E-Stop in reach, and don't park Jelly after a long drive. |
+
+The release notes of each release on the [releases page](https://github.com/almond-bot/axol/releases) also start with a **Safety** section when the release carries a safety fix.
+
+## Check a robot's version
+
+Open the control panel: the **Host Computer** card shows the installed version. Or run this on the Host Computer:
+
+```bash
+axol version
+```
+
+It prints the installed version, the newest release, and any safety fixes the installed version lacks.

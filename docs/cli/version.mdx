@@ -1,0 +1,50 @@
+---
+title: "version"
+description: "Show the installed Axol version, the newest release and any safety fixes the install is missing."
+---
+
+Prints the installed version and where it comes from, the newest release on GitHub, and any [safety fixes](/safety-fixes) the installed version lacks. Nothing is installed.
+
+```bash
+axol version
+axol version --offline   # installed version only, no network
+axol version --json      # the same as JSON
+```
+
+| Flag | Description |
+|---|---|
+| `--offline` | Don't check for the newest release. Prints only what is installed. |
+| `--json` | Print the result as JSON, for scripts. |
+
+## What it prints
+
+An install that is missing a safety fix:
+
+```
+Axol 0.2.58 (release)
+Newest release: v0.3.0 (update available)
+
+SAFETY: the installed version is missing a safety fix. Update Axol.
+  v0.2.59: Jelly's lift could keep moving with one leg stalled or the legs uneven, which can damage the lift. Don't use the lift until you update.
+  Release notes: https://github.com/almond-bot/axol/releases
+```
+
+An install that is up to date:
+
+```
+Axol 0.3.0 (release)
+Newest release: v0.3.0 (up to date)
+```
+
+The first line says where the software comes from: `release`, the branch and commit on the **Main** or **Branch** [channel](/guides/control-panel#channel) (`main at 1a2b3c4`), or `development checkout`.
+
+## Exit status
+
+| Status | Meaning |
+|---|---|
+| `0` | No safety fix is missing, or the check was skipped or couldn't reach GitHub. |
+| `2` | The installed version is missing at least one safety fix. |
+
+Use the status in a script that checks several robots. Without internet access, the command prints `Newest release: not checked (no connection to GitHub).` and exits with `0`. Compare the version with the [safety fixes](/safety-fixes) table instead.
+
+To install the newest release, press **Update** in the control panel. See [Updates](/guides/control-panel#updates).

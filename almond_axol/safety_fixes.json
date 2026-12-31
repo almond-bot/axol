@@ -1,0 +1,28 @@
+{
+  "fixes": [
+    {
+      "version": "0.2.30",
+      "pr": 422,
+      "title": "A parked Jelly could drive itself at full speed after a long drive.",
+      "action": "Keep the E-Stop in reach and don't park Jelly after a long drive until you update."
+    },
+    {
+      "version": "0.2.52",
+      "pr": 527,
+      "title": "Stop could drop raised arms from mid-air when the park home failed.",
+      "action": "Keep clear of the arms when you press Stop until you update."
+    },
+    {
+      "version": "0.2.58",
+      "pr": 556,
+      "title": "A camera or recorder fault during data collection sent the arms home on their own.",
+      "action": "Keep clear of the arms during data collection until you update."
+    },
+    {
+      "version": "0.2.59",
+      "pr": 563,
+      "title": "Jelly's lift could keep moving with one leg stalled or the legs uneven, which can damage the lift.",
+      "action": "Don't use the lift until you update."
+    }
+  ]
+}
