@@ -5,7 +5,7 @@ description: "Measure where the cameras sit on your Axol so Teleop and MCAP epis
 
 Teleop and MCAP episodes place each camera and each arm on the robot. Without a camera calibration, those positions come from CAD. **Calibrate cameras** measures where the head camera and each wrist camera sit on your Axol, and how far some arm joints read from their true angle. It saves the result. Teleop uses it the next time it starts, and episodes use it from the next episode on.
 
-Calibrate after you fit the Camera Kit, and after the arms are zeroed. Calibrate again after you move, remount or replace a camera, or after an arm is re-zeroed. See [Calibrate again](#calibrate-again).
+Calibrate after you fit the Camera Kit, and after the arms are zeroed. Calibrate again after you move, remount or replace a camera, or after an arm is re-zeroed.
 
 Each calibration records which [joint zeroing](/cli/motor-set-zero-pos#zeroing-record) each arm was on. When an arm is re-zeroed later:
 
@@ -311,7 +311,7 @@ To fix a failed check:
 | Arm mount | Check the arm's mounting bolts and bracket on the shoulder bar, then calibrate again. |
 | Factory intrinsics | Clean the lens, check the board, and calibrate again. If the same camera fails again, contact Almond support. |
 | Head camera level | Check that the head camera mount is tight and the robot stands on a level floor, then calibrate again. |
-| Arm accuracy | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the robot was calibrated on a release before v0.3.0 while another calibration was in use, see [Calibrations made before v0.3.0](#calibrations-made-before-v030). If the same arm fails again, contact Almond support. |
+| Arm accuracy | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the same arm fails again, contact Almond support. |
 
 ### Joint offsets
 
@@ -397,40 +397,6 @@ Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `
 | `camera_calibration.json` | The calibration file the session wrote, with `pass` or `fail`, the factory intrinsics check and the arm accuracy numbers. |
 
 Keep each package with the episodes recorded under that calibration.
-
-## Calibrate again
-
-Calibrating again is safe, and you can do it as often as you like. Each run measures the cameras and the joint offsets from the start, and the result replaces the saved calibration, whether it passed or failed. After a failed run, Teleop and episodes place the cameras and the arms from CAD until a run passes.
-
-A saved calibration that is in use doesn't change the result of a new run. Episodes add the saved file's joint offsets to the joint positions they write, and a calibration run takes them back out before it measures. When a calibration was in use, the run's output says `took the saved calibration's joint offsets out of the joint readings`.
-
-Calibrate again when:
-
-| Change | Why |
-|---|---|
-| You move, remount or replace a camera | The camera sits somewhere else. |
-| An arm is re-zeroed | Teleop stops using that arm's joint offsets and wrist camera position until you calibrate again. |
-| The motorized head is zeroed again | The head camera sits somewhere else. |
-| The calibration in use was made on a release before v0.3.0, while another calibration was in use | Its joint offsets can be wrong. See below. Calibrate once more on v0.3.0 or later. |
-| A calibration expired | You set `--valid_days`, and the `due_at` time has passed. |
-
-Running a failed calibration again without changing anything rarely makes it pass. Fix the cause the [result](#read-the-result) names first, then run it again.
-
-### Calibrations made before v0.3.0
-
-Releases before v0.3.0 read the joint positions with the saved calibration's offsets still added. A robot calibrated again while a calibration was in use measured only the difference from the saved file:
-
-- The new file could hold joint offsets near zero. The run passed, but Teleop then placed the arms without the offsets.
-- The run could fail the arm accuracy check, with arm errors of 20 to 30 mm against the 10 mm limit, with the cameras and the arms in good order.
-
-A robot calibrated once on those releases, with no calibration in use, is not affected.
-
-If the calibration in use was made on a release before v0.3.0 while another calibration was in use:
-
-1. Update to v0.3.0 or later. See [Updates](/guides/control-panel#updates).
-2. Run **Calibrate cameras** once. The run reads the arms' own joint positions whatever calibration is in use, so one run is enough, and you don't need to remove the saved file first.
-
-To find which release made a calibration, open its evidence package folder in `~/.almond/camera_calibration/` and read `software_version` under `identity` in `package.json`. The folder is named by the calibration ID, which the result shows.
 
 ## How Teleop uses the calibration
 
