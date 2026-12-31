@@ -57,7 +57,7 @@ When you save the episode, the field empties for the next one. A discarded take 
 
 ## Where the files go
 
-Episodes are saved as `episode_000000.mcap`, `episode_000001.mcap`, and so on, in the episode folder. By default that folder is `~/.cache/huggingface/lerobot/<Repo ID>` in the home folder of the user who installed Axol. On the command line, `--root` names the episode folder itself. A new session in the same folder continues the numbering. Use a new **Repo ID** for MCAP recording. Collect data won't write MCAP episodes into a folder that holds a LeRobot dataset.
+Episodes are saved as `episode_000000.mcap`, `episode_000001.mcap`, and so on, in the episode folder, `<Dataset root>/<Repo ID>`. By default **Dataset root** is `~/.cache/huggingface/lerobot` in the home folder of the user who installed Axol. On the command line, `--root` names the episode folder itself. A new session in the same folder continues the numbering. Use a new **Repo ID** for MCAP recording. Collect data won't write MCAP episodes into a folder that holds a LeRobot dataset.
 
 A file appears only when you save the episode. A discarded take leaves nothing behind, unless you turn on **Save discarded takes** (see [Discarded takes](#discarded-takes)).
 
