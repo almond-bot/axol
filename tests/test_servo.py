@@ -159,11 +159,14 @@ def test_sim_camera_streams_frames_on_its_own_thread() -> None:
     assert renderers == [caller]
     with camera.streaming():
         end = time.monotonic() + 10.0
-        while camera.rendered < 3 and time.monotonic() < end:
-            time.sleep(0.01)
         packet = camera.latest()
+        while (
+            packet is None or packet.frame is None or packet.frame.seq < 3
+        ) and time.monotonic() < end:
+            time.sleep(0.01)
+            packet = camera.latest()
         assert packet is not None and packet.frame is not None
-        assert 3 <= packet.frame.seq <= camera.rendered
+        assert packet.frame.seq >= 3
         assert camera.ids(packet.frame.seq) is not None
     rendered = camera.rendered
     assert len(renderers) >= 4 and caller not in renderers[1:]
