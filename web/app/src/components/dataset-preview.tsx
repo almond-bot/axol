@@ -1,14 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { Download, Loader2, Pause, Play, RefreshCw } from "lucide-react"
+import { Loader2, Pause, Play, RefreshCw } from "lucide-react"
 import { cn } from "@/lib/utils"
 import {
   ApiRequestError,
-  datasetFormat,
   episodeVideoSource,
   fetchDatasetEpisodes,
   fetchDatasets,
-  mcapDownloadUrl,
   previewStep,
   setEpisodeTask,
   type AxolModel,
@@ -17,7 +15,6 @@ import {
   type DatasetInfo,
   type GripperType,
   type JellyDesign,
-  type McapEpisodeDetails,
 } from "@/lib/supervisor"
 import { EpisodeRobotData } from "@/components/episode-robot-data"
 import { Badge } from "@/components/ui/badge"
@@ -70,49 +67,13 @@ function writeOpen(open: boolean) {
   }
 }
 
-/** `observation.images.left_arm` → `left_arm`; `/head/left` → `head/left`. */
+/** `observation.images.left_arm` → `left_arm`. */
 function cameraLabel(key: string): string {
-  return key.replace(/^observation\.images\./, "").replace(/^\//, "")
+  return key.replace(/^observation\.images\./, "")
 }
 
 function formatSeconds(s: number): string {
   return `${s.toFixed(1)} s`
-}
-
-/** "1.3 GB", "48 MB". */
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  const units = ["KB", "MB", "GB", "TB"]
-  let value = bytes / 1024
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit++
-  }
-  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`
-}
-
-/** The episode's start in the operator's local time, or the text as sent. */
-function formatStart(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return date.toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  })
-}
-
-/** The dataset's name in the picker, with its format and live state. */
-function datasetLabel(dataset: DatasetInfo, recording: boolean): string {
-  const notes = [
-    ...(datasetFormat(dataset) === "mcap" ? ["MCAP"] : []),
-    ...(recording ? ["recording"] : []),
-  ]
-  return notes.length ? `${dataset.repoId} (${notes.join(", ")})` : dataset.repoId
 }
 
 function errorText(e: unknown): string {
@@ -275,7 +236,7 @@ export function DatasetPreview({
                 <SelectOption
                   key={d.repoId}
                   value={d.repoId}
-                  label={datasetLabel(d, d.repoId === liveRepoId)}
+                  label={d.repoId === liveRepoId ? `${d.repoId} (recording)` : d.repoId}
                 />
               ))}
             </Select>
@@ -310,14 +271,6 @@ export function DatasetPreview({
               Recording. Each episode appears here after it is saved.
             </p>
           )}
-          {shown && datasetFormat(shown) === "mcap" && (
-            <p className="text-xs text-white/45">
-              MCAP recording: one file per episode
-              {shown.sizeBytes != null && `, ${formatBytes(shown.sizeBytes)} in all`}.
-              {shown.unreadableFiles > 0 &&
-                ` ${shown.unreadableFiles} ${shown.unreadableFiles === 1 ? "file" : "files"} can't be read: still being written, or cut short.`}
-            </p>
-          )}
 
           {shown && episodes.length === 0 && !error && (
             <p className="text-sm text-white/45">No saved episodes yet.</p>
@@ -346,22 +299,13 @@ export function DatasetPreview({
                     robot={robot}
                     robotSlot={robotSlot}
                   />
-                  {episode.mcap ? (
-                    <McapDetails
-                      key={`${shown.repoId}:${episode.index}`}
-                      repoId={shown.repoId}
-                      episode={episode}
-                      details={episode.mcap}
-                    />
-                  ) : (
-                    <TaskEditor
-                      key={`${shown.repoId}:${episode.index}:${episode.tasks.join("\n")}`}
-                      repoId={shown.repoId}
-                      episode={episode}
-                      knownTasks={shown.tasks}
-                      onRenamed={onRenamed}
-                    />
-                  )}
+                  <TaskEditor
+                    key={`${shown.repoId}:${episode.index}:${episode.tasks.join("\n")}`}
+                    repoId={shown.repoId}
+                    episode={episode}
+                    knownTasks={shown.tasks}
+                    onRenamed={onRenamed}
+                  />
                 </div>
               </div>
               {/* The episode's robot data, full width under the list and
@@ -404,138 +348,8 @@ function EpisodeList({
             <span className="font-mono text-xs text-white/45">{formatSeconds(e.durationS)}</span>
           </div>
           <div className="truncate text-xs text-white/55">{e.tasks.join(" | ") || "—"}</div>
-          {e.mcap && (
-            <div className="flex items-center justify-between gap-2 text-xs text-white/40">
-              <span className="truncate">{formatStart(e.mcap.startTime)}</span>
-              <span className="shrink-0 font-mono">{formatBytes(e.mcap.sizeBytes)}</span>
-            </div>
-          )}
         </button>
       ))}
-    </div>
-  )
-}
-
-/** A camera's line in the details: size, rate and frame count when known. */
-function cameraSummary(camera: McapEpisodeDetails["cameras"][string]): string {
-  const parts: string[] = []
-  if (camera.width && camera.height) parts.push(`${camera.width}×${camera.height}`)
-  if (camera.fps) parts.push(`${Math.round(camera.fps)} fps`)
-  parts.push(`${camera.frames} ${camera.frames === 1 ? "frame" : "frames"}`)
-  return parts.join(", ")
-}
-
-/**
- * What one MCAP episode's file holds: when it was recorded, how big it is,
- * its task, its cameras and topics, with a link to download the file. The
- * file is not edited from here.
- */
-function McapDetails({
-  repoId,
-  episode,
-  details,
-}: {
-  repoId: string
-  episode: DatasetEpisode
-  details: McapEpisodeDetails
-}) {
-  const cameras = Object.entries(details.cameras)
-  const custom = Object.entries(details.custom)
-  const rows: [string, ReactNode][] = [
-    ["Recorded", formatStart(details.startTime)],
-    ["Duration", formatSeconds(episode.durationS)],
-    [
-      "File",
-      <span key="file" className="font-mono">
-        {details.file} ({formatBytes(details.sizeBytes)})
-      </span>,
-    ],
-    ...(details.operator ? ([["Operator", details.operator]] as [string, ReactNode][]) : []),
-    ...(cameras.length
-      ? ([
-          [
-            "Cameras",
-            <ul key="cameras" className="flex flex-col gap-0.5">
-              {cameras.map(([key, camera]) => (
-                <li key={key}>
-                  <span className="font-mono">{cameraLabel(key)}</span>{" "}
-                  <span className="text-white/45">{cameraSummary(camera)}</span>
-                </li>
-              ))}
-            </ul>,
-          ],
-          [
-            "Video",
-            details.codec
-              ? `${details.codec.toUpperCase()}, ${
-                  details.keyframeInterval > 1
-                    ? `a keyframe every ${details.keyframeInterval} frames`
-                    : "every frame a keyframe"
-                }`
-              : "—",
-          ],
-        ] as [string, ReactNode][])
-      : []),
-    ...(details.robotSerial || details.softwareVersion
-      ? ([
-          [
-            "Robot",
-            [details.robotSerial, details.softwareVersion && `Axol ${details.softwareVersion}`]
-              .filter(Boolean)
-              .join(", "),
-          ],
-        ] as [string, ReactNode][])
-      : []),
-    ...custom.map(([key, value]) => [key, value] as [string, ReactNode]),
-  ]
-  return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2 text-xs text-white/45">
-        <span>Task</span>
-        <span className="text-white/70">{episode.tasks.join(" | ") || "—"}</span>
-        {details.outcome === "failure" && <Badge variant="warning">Saved as failure</Badge>}
-      </div>
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">
-        {rows.map(([label, value]) => (
-          <div key={label} className="contents">
-            <dt className="text-white/45">{label}</dt>
-            <dd className="min-w-0 text-white/75">{value}</dd>
-          </div>
-        ))}
-      </dl>
-      <details className="text-xs">
-        <summary className="cursor-pointer text-white/45 hover:text-white/70">
-          Topics ({details.topics.length})
-        </summary>
-        <table className="mt-2 w-full text-left">
-          <thead className="text-white/40">
-            <tr>
-              <th className="pr-3 font-normal">Topic</th>
-              <th className="pr-3 font-normal">Type</th>
-              <th className="text-right font-normal">Messages</th>
-            </tr>
-          </thead>
-          <tbody className="font-mono text-white/70">
-            {details.topics.map((t) => (
-              <tr key={t.topic}>
-                <td className="pr-3 align-top">{t.topic}</td>
-                <td className="pr-3 align-top text-white/45">{t.type}</td>
-                <td className="text-right align-top">{t.messages}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </details>
-      <div>
-        <a
-          href={mcapDownloadUrl(repoId, episode.index)}
-          download={details.file}
-          className="inline-flex h-8 items-center gap-2 rounded-md border border-white/15 px-3 text-xs text-white/80 transition-colors hover:border-white/30 hover:bg-white/[0.04]"
-        >
-          <Download className="size-3.5" />
-          Download file
-        </a>
-      </div>
     </div>
   )
 }

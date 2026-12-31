@@ -408,12 +408,6 @@ A healthy episode has `0` pauses. If you see pauses, check that nothing else hea
 
 On Axol on Jelly, `/base/odom` gives Jelly's position and heading relative to where it was when the episode started. It also places Jelly in `/tf` (`world` to `jelly`). It is worked out from the wheel angles, so it drifts over distance, mostly when the base turns.
 
-## View episodes in the control panel
-
-Open **Datasets** in the control panel. MCAP recordings are listed with the LeRobot datasets, marked **MCAP**. Pick an episode to play every camera side by side, check its robot data (joints, commands, dropped samples) and see what the file holds: when it was recorded, its size, task, operator, cameras and topics. **Download file** saves the `.mcap` file to your computer. See [Datasets](/guides/control-panel#datasets).
-
-The page reads each file's index and the messages it needs, so a large file opens quickly. A take still being written, or a file cut short by a crash, is left out and counted. The files are never changed from the page.
-
 ## Check an episode
 
 Run [`axol mcap.check`](/cli/mcap-check) on a file to confirm it has every topic, its frame rates and gaps, a sound transform tree, and its calibration:

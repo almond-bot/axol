@@ -38,7 +38,6 @@ import {
   recordingCameraCount,
   type CameraSpec,
   type CommandSpec,
-  datasetFormat,
   type DatasetInfo,
   type EpisodeControlSpec,
   type FormValue,
@@ -353,18 +352,14 @@ export function OperationPanel({
       }
     }
     if (wantsDatasets && datasets.length > 0) {
-      // Collect data continues a recording of the format it records in; the
-      // LeRobot operations can't open an MCAP recording.
-      const wantsMcap = meta.id === "collect-data" && mcapRun
-      const offered = datasets.filter((d) => (datasetFormat(d) === "mcap") === wantsMcap)
-      merged.repo_id = offered.map((d) => ({
+      merged.repo_id = datasets.map((d) => ({
         value: d.repoId,
         label:
           d.episodes != null ? `${d.episodes} episode${d.episodes === 1 ? "" : "s"}` : undefined,
       }))
     }
     return Object.keys(merged).length > 0 ? merged : undefined
-  }, [wantsDatasets, datasets, hostSuggestions, meta.id, mcapRun, suggestedKeys, strictKeys])
+  }, [wantsDatasets, datasets, hostSuggestions, meta.id, suggestedKeys, strictKeys])
   const suggestionNotes = useMemo(() => {
     if (hostSuggestions.op !== meta.id) return []
     return suggestedKeys

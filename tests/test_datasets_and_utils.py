@@ -112,22 +112,25 @@ def test_a_root_with_no_name_is_never_listed_as_a_dataset(
     assert [d.repo_id for d in list_datasets(Path("."))] == ["org/ds"]
 
 
-def test_an_mcap_root_that_is_itself_a_recording_is_listed(tmp_path: Path) -> None:
+def test_an_mcap_root_that_is_itself_a_recording_resolves(tmp_path: Path) -> None:
     root = tmp_path / "takes"
     root.mkdir()
-    (root / "episode_000000.mcap").write_bytes(b"x" * 10)
-    (root / "episode_000001.mcap").write_bytes(b"y" * 5)
-    (root / "somm" / "pour").mkdir(parents=True)
-    (root / "somm" / "pour" / "episode_000000.mcap").write_bytes(b"z")
+    # A take still being written does not make the folder a recording.
+    (root / "episode_000000.mcap.partial").write_bytes(b"x")
+    assert dataset_dir(root, "takes") == root / "takes"
 
-    datasets = {d.repo_id: d for d in list_datasets(root)}
-
-    assert set(datasets) == {"takes", "somm/pour"}
-    assert datasets["takes"].format == "mcap"
-    assert datasets["takes"].root == str(root)
-    assert datasets["takes"].episodes == 2
-    assert datasets["takes"].size_bytes == 15
+    (root / "episode_000000.mcap").write_bytes(b"x")
     assert dataset_dir(root, "takes") == root
+    assert dataset_dir(root, "somm/pour") == root / "somm" / "pour"
+
+    # A real ``<root>/takes`` recording takes the name; the root steps aside.
+    child = root / "takes"
+    child.mkdir()
+    (child / "episode_000000.mcap").write_bytes(b"y")
+    assert dataset_dir(root, "takes") == child
+
+    # The listing covers LeRobot datasets only.
+    assert list_datasets(root) == []
 
 
 def test_lerobot_home_honors_environment(
