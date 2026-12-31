@@ -1,17 +1,14 @@
-"""Discovery of datasets on disk: LeRobot datasets and MCAP episode folders.
+"""Discovery of LeRobot datasets on disk.
 
 Shared by the serve backend (the ``/api/datasets`` listing behind the replay
-panel's dataset picker and the Datasets page) and the replay CLI (its
-"dataset not found" error lists what *is* available). Deliberately avoids
-importing ``lerobot`` — the serve process answers the listing on API latency,
-and a lerobot import costs seconds — so the default datasets root is resolved
-the same way ``lerobot.utils.constants.HF_LEROBOT_HOME`` does.
+panel's dataset picker) and the replay CLI (its "dataset not found" error
+lists what *is* available). Deliberately avoids importing ``lerobot`` — the
+serve process answers the listing on API latency, and a lerobot import costs
+seconds — so the default datasets root is resolved the same way
+``lerobot.utils.constants.HF_LEROBOT_HOME`` does.
 
-A LeRobot dataset is a directory holding ``meta/info.json``. An MCAP
-recording (Collect data's Recording format = mcap) is a directory holding
-``episode_NNNNNN.mcap`` files, one per episode, and nothing else marks it;
-see :mod:`.mcap.recorder`. Both are listed under the repo id they were
-recorded as (their path relative to the scanned root).
+:func:`dataset_dir` gives the folder of one dataset under a root, for LeRobot
+datasets and MCAP recordings alike. The listing covers LeRobot datasets only.
 """
 
 from __future__ import annotations
@@ -328,8 +325,8 @@ def dataset_dir(base: Path, repo_id: str) -> Path:
 
     Layouts from before the panel resolved this are kept working: when
     ``base`` is itself a dataset (every panel recording landed in the root
-    folder), it is addressed as ``base.name``, the id :func:`list_datasets`
-    lists it under, unless a real ``base/<base.name>`` dataset exists.
+    folder), it is addressed as ``base.name`` (the id :func:`list_datasets`
+    lists a LeRobot one under), unless a real ``base/<base.name>`` dataset exists.
     """
     base = Path(base).expanduser()
     if repo_id and repo_id == base.name and is_any_dataset_dir(base):
@@ -344,12 +341,8 @@ class DatasetInfo:
     """One dataset found on disk.
 
     ``repo_id`` is the path relative to the scanned root (the value
-    collect-data recorded it under and replay-dataset addresses it by).
-    ``format`` is ``lerobot`` or ``mcap``. For a LeRobot dataset,
-    ``episodes`` / ``fps`` come from ``meta/info.json`` when readable; for an
-    MCAP recording, ``episodes`` counts its files and ``size_bytes`` adds up
-    their sizes (the frame rate is in each file, which the listing does not
-    open).
+    collect-data recorded it under and replay-dataset addresses it by);
+    ``episodes`` / ``fps`` come from ``meta/info.json`` when readable.
     """
 
     repo_id: str
@@ -357,8 +350,6 @@ class DatasetInfo:
     episodes: int | None
     fps: int | None
     mtime: float
-    format: str = "lerobot"
-    size_bytes: int | None = None
 
 
 def _lerobot_info(child: Path, repo_id: str) -> DatasetInfo:
@@ -384,35 +375,12 @@ def _lerobot_info(child: Path, repo_id: str) -> DatasetInfo:
     )
 
 
-def _mcap_info(child: Path, repo_id: str, files: list[Path]) -> DatasetInfo:
-    size = 0
-    mtime = 0.0
-    for path in files:
-        try:
-            st = path.stat()
-        except OSError:
-            continue
-        size += st.st_size
-        mtime = max(mtime, st.st_mtime)
-    return DatasetInfo(
-        repo_id=repo_id,
-        root=str(child),
-        episodes=len(files),
-        fps=None,
-        mtime=mtime,
-        format="mcap",
-        size_bytes=size,
-    )
-
-
 def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetInfo]:
     """Datasets under ``base`` (default: the lerobot home), newest first.
 
     Scans at most ``max_depth`` directory levels — repo ids are
     ``name`` or ``org/name``, so two levels cover everything collect-data
     writes — and never descends into a dataset (episode trees are large).
-    MCAP recordings are listed beside LeRobot datasets, from a directory
-    listing alone (no file is opened).
 
     A ``base`` that is itself a dataset (the layout panel recordings made
     before the panel resolved each dataset's folder under the root) is
@@ -428,11 +396,8 @@ def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetI
     found: list[DatasetInfo] = []
     # ``root.name`` is empty for ``.`` or ``/``: such a root is never listed
     # as a dataset itself.
-    if root.name and is_any_dataset_dir(root) and dataset_dir(root, root.name) == root:
-        if is_dataset_dir(root):
-            found.append(_lerobot_info(root, root.name))
-        else:
-            found.append(_mcap_info(root, root.name, mcap_episode_files(root)))
+    if root.name and is_dataset_dir(root) and dataset_dir(root, root.name) == root:
+        found.append(_lerobot_info(root, root.name))
 
     def _scan(directory: Path, depth: int) -> None:
         try:
@@ -442,13 +407,8 @@ def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetI
         for child in children:
             if child.name.startswith(".") or child.name == "hub":
                 continue
-            repo_id = str(child.relative_to(root))
             if is_dataset_dir(child):
-                found.append(_lerobot_info(child, repo_id))
-                continue
-            files = mcap_episode_files(child)
-            if files:
-                found.append(_mcap_info(child, repo_id, files))
+                found.append(_lerobot_info(child, str(child.relative_to(root))))
             elif depth < max_depth:
                 _scan(child, depth + 1)
 

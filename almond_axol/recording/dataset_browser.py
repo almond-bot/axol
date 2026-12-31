@@ -1,4 +1,4 @@
-"""Read a dataset's episodes for the panel, and rename a LeRobot task.
+"""Read a LeRobot v3 dataset's episodes for the panel, and rename a task.
 
 The serve backend's dataset preview (``/api/datasets/episodes`` and friends)
 reads saved episodes straight off disk, including those of a dataset a
@@ -8,12 +8,6 @@ so a saved episode's files are complete and never written again, while the
 take in progress lives in the encoder's staging directory and is not listed
 yet. A ``meta/episodes`` file mid-write has no parquet footer; it is skipped
 and counted, not fatal.
-
-An MCAP recording (one ``episode_NNNNNN.mcap`` per episode) is browsed
-through the same functions: :func:`dataset_format` tells the two apart and
-:func:`read_episodes`, :func:`episode_video`, :func:`episode_preview` hand
-MCAP folders to :mod:`.mcap.browser`, which answers in the same shapes. MCAP
-episodes are read-only: :func:`rename_episode_task` refuses them.
 
 Like :mod:`.datasets`, nothing here imports ``lerobot``: the listing runs on
 API latency. It needs ``pyarrow`` (and ``pandas`` for ``meta/tasks.parquet``,
@@ -49,7 +43,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -139,26 +133,14 @@ def reload_tasks_from_disk(meta: Any, dataset_root: Path | str) -> None:
         )
 
 
-def dataset_format(root: Path) -> str:
-    """``lerobot`` or ``mcap`` for the dataset directory at ``root``."""
-    from .datasets import is_dataset_dir, is_mcap_dir
-
-    if is_dataset_dir(root):
-        return "lerobot"
-    if is_mcap_dir(root):
-        return "mcap"
-    raise DatasetBrowseError(f"not a dataset: {root}")
-
-
 def resolve_dataset(base: Path, repo_id: str) -> Path:
     """The dataset directory ``repo_id`` names under ``base``.
 
     ``repo_id`` is a path relative to ``base`` (what ``/api/datasets`` lists,
     see ``datasets.dataset_dir`` for a ``base`` that is itself a dataset);
-    anything escaping ``base``, or holding neither ``meta/info.json`` nor MCAP
-    episodes, is refused.
+    anything escaping ``base`` or not holding ``meta/info.json`` is refused.
     """
-    from .datasets import dataset_dir, is_any_dataset_dir
+    from .datasets import dataset_dir, is_dataset_dir
 
     parts = Path(repo_id).parts
     if not repo_id or Path(repo_id).is_absolute() or ".." in parts:
@@ -167,7 +149,7 @@ def resolve_dataset(base: Path, repo_id: str) -> Path:
     # listed under the link's name, not its target's), then resolve.
     base = Path(base).expanduser()
     root = dataset_dir(base, repo_id).resolve()
-    if not root.is_relative_to(base.resolve()) or not is_any_dataset_dir(root):
+    if not root.is_relative_to(base.resolve()) or not is_dataset_dir(root):
         raise DatasetBrowseError(f"dataset not found: {repo_id}")
     return root
 
@@ -188,11 +170,9 @@ class EpisodeSummary:
     duration_s: float
     tasks: list[str]
     videos: dict[str, EpisodeVideo] = field(default_factory=dict)
-    # An MCAP episode's file details (see ``mcap.browser.McapEpisodeFile``).
-    mcap: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+        return {
             "index": self.index,
             "length": self.length,
             "durationS": self.duration_s,
@@ -202,9 +182,6 @@ class EpisodeSummary:
                 for key, v in self.videos.items()
             },
         }
-        if self.mcap is not None:
-            out["mcap"] = self.mcap
-        return out
 
 
 @dataclass
@@ -213,25 +190,17 @@ class DatasetEpisodes:
     cameras: list[str]
     tasks: list[str]
     episodes: list[EpisodeSummary]
-    # meta/episodes files (or MCAP files) that could not be read: a save in
-    # progress, or a file cut short.
+    # meta/episodes files that could not be read (a save in progress).
     unreadable_files: int
-    format: str = "lerobot"
-    # MCAP recordings: the files' total size.
-    size_bytes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "format": self.format,
+        return {
             "fps": self.fps,
             "cameras": self.cameras,
             "tasks": self.tasks,
             "episodes": [e.to_dict() for e in self.episodes],
             "unreadableFiles": self.unreadable_files,
         }
-        if self.size_bytes is not None:
-            out["sizeBytes"] = self.size_bytes
-        return out
 
 
 def _load_info(root: Path) -> dict[str, Any]:
@@ -331,10 +300,6 @@ def _read_episode_rows(path: Path, wanted: set[str]) -> list[dict[str, Any]]:
 
 def read_episodes(root: Path) -> DatasetEpisodes:
     """Every readable saved episode of the dataset at ``root``, by index."""
-    if dataset_format(root) == "mcap":
-        from .mcap.browser import read_episodes as read_mcap_episodes
-
-        return read_mcap_episodes(root)
     info = _load_info(root)
     fps = int(info.get("fps") or 0)
     cameras = _camera_keys(info)
@@ -370,15 +335,7 @@ def read_episodes(root: Path) -> DatasetEpisodes:
 def episode_video(
     root: Path, episode_index: int, camera: str
 ) -> tuple[Path, EpisodeVideo]:
-    """The mp4 holding ``camera``'s frames for an episode, and their span.
-
-    An MCAP episode has no mp4 on disk: its frames are cut into one (every
-    frame, see :func:`episode_preview`) and that file is returned.
-    """
-    if dataset_format(root) == "mcap":
-        from .mcap.browser import episode_video as mcap_episode_video
-
-        return mcap_episode_video(root, episode_index, camera)
+    """The mp4 holding ``camera``'s frames for an episode, and their span."""
     for episode in read_episodes(root).episodes:
         if episode.index == episode_index:
             video = episode.videos.get(camera)
@@ -447,16 +404,7 @@ def episode_preview(
     predicted frames and cannot be decimated by copying). Cut in a
     low-priority child process (``preview_remux``), keyed on the source's
     path, size and mtime, so a re-encoded or replaced file is cut again.
-
-    An MCAP episode's cut is made from its video messages instead
-    (:func:`.mcap.browser.episode_preview`), in the same cache.
     """
-    if dataset_format(root) == "mcap":
-        from .mcap.browser import episode_preview as mcap_episode_preview
-
-        return mcap_episode_preview(
-            root, episode_index, camera, preview_fps, cache_dir=cache_dir
-        )
     info = _load_info(root)
     step = preview_step(int(info.get("fps") or 0), preview_fps)
     src, video = episode_video(root, episode_index, camera)
@@ -465,35 +413,6 @@ def episode_preview(
         f"{src}|{st.st_size}|{st.st_mtime_ns}|{video.from_timestamp!r}|"
         f"{video.to_timestamp!r}|{step}".encode()
     ).hexdigest()[:32]
-    return cached_cut(
-        key,
-        lambda tmp: [
-            sys.executable,
-            "-m",
-            "almond_axol.recording.preview_remux",
-            str(src),
-            tmp,
-            repr(video.from_timestamp),
-            repr(video.to_timestamp),
-            str(step),
-        ],
-        cache_dir=cache_dir,
-    )
-
-
-def cached_cut(
-    key: str,
-    command: Callable[[str], list[str]],
-    *,
-    cache_dir: Path | None = None,
-) -> Path:
-    """The cached mp4 for ``key``, cut by ``command(tmp_path)`` when missing.
-
-    One cut per key runs at a time; a second request for the same key waits
-    for it and gets the file. The child's last stderr line is the error
-    shown when it fails. Old cuts are dropped once the cache is over its
-    budget.
-    """
     cache = cache_dir if cache_dir is not None else preview_cache_dir()
     target = cache / f"{key}.mp4"
     with _preview_locks_guard:
@@ -508,7 +427,16 @@ def cached_cut(
         os.close(fd)
         try:
             done = subprocess.run(
-                command(tmp),
+                [
+                    sys.executable,
+                    "-m",
+                    "almond_axol.recording.preview_remux",
+                    str(src),
+                    tmp,
+                    repr(video.from_timestamp),
+                    repr(video.to_timestamp),
+                    str(step),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=_PREVIEW_TIMEOUT_S,
@@ -630,11 +558,6 @@ def rename_episode_task(
         raise DatasetBrowseError("task must not be empty")
     if len(task) > MAX_TASK_LENGTH:
         raise DatasetBrowseError(f"task is longer than {MAX_TASK_LENGTH} characters")
-    if dataset_format(root) == "mcap":
-        raise DatasetBrowseError(
-            "MCAP episodes can't be renamed: each file keeps the task it was "
-            "recorded with"
-        )
 
     info = _load_info(root)
     with dataset_metadata_lock(root, timeout=lock_timeout):
@@ -712,8 +635,6 @@ __all__ = [
     "MAX_TASK_LENGTH",
     "PreviewError",
     "METADATA_LOCK_FILENAME",
-    "cached_cut",
-    "dataset_format",
     "dataset_metadata_lock",
     "preview_step",
     "episode_preview",

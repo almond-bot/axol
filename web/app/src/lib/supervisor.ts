@@ -247,20 +247,6 @@ export interface UpdateTarget {
 /** Current step while an update is applying; null when not updating. */
 export type UpdatePhase = "upgrading" | "provisioning" | "restarting" | "rebooting"
 
-/** A safety fix an update carries: the release that first has it and what it prevents. */
-export interface SafetyFix {
-  /** The release that first carries the fix, e.g. "0.2.59". */
-  version: string
-  /** What could go wrong without it. */
-  title: string
-  /** What to do until the update is installed. */
-  action: string
-  /** The pull request, when known. */
-  pr: number | null
-  /** The release's notes. */
-  url: string
-}
-
 export interface UpdateStatus {
   /** Updatable: installed from git as a uv tool with uv available. */
   enabled: boolean
@@ -286,11 +272,6 @@ export interface UpdateStatus {
    * (on main) a different head commit.
    */
   updateAvailable: boolean
-  /**
-   * Safety fixes in releases newer than the installed version, oldest first.
-   * Empty when none or not yet known. Absent on older hosts.
-   */
-  safetyFixes?: SafetyFix[]
   /** Safe to restart now (no op running). */
   idle: boolean
   state: UpdateState
@@ -1584,10 +1565,7 @@ export async function sendEpisodeCommand(command: string): Promise<{ ok: boolean
 // Datasets on disk (the operation panels' shared repo-id picker)
 // ---------------------------------------------------------------------------
 
-/** How a dataset is stored: a LeRobot dataset, or one MCAP file per episode. */
-export type DatasetFormat = "lerobot" | "mcap"
-
-/** One dataset found on the serve host (see /api/datasets). */
+/** One LeRobot dataset found on the serve host (see /api/datasets). */
 export interface DatasetInfo {
   /** Repo id relative to the datasets root — accepted by dataset operations. */
   repoId: string
@@ -1595,17 +1573,6 @@ export interface DatasetInfo {
   root: string
   episodes: number | null
   fps: number | null
-  /** Missing on older hosts, which list LeRobot datasets only. */
-  format?: DatasetFormat
-  /** MCAP recordings: the files' total size. */
-  sizeBytes?: number | null
-}
-
-/** The format of a listed dataset (LeRobot when the host doesn't say). */
-export function datasetFormat(
-  dataset: { format?: DatasetFormat } | null | undefined
-): DatasetFormat {
-  return dataset?.format ?? "lerobot"
 }
 
 /** Datasets on the serve host, newest first. Empty on older hosts (404). */
@@ -1620,78 +1587,27 @@ export interface EpisodeVideoSpan {
   to: number
 }
 
-/** One recorded camera of an MCAP episode, as its metadata describes it. */
-export interface McapCamera {
-  topic: string
-  frames: number
-  fps: number | null
-  width: number | null
-  height: number | null
-}
-
-/** One topic of an MCAP episode and how many messages it holds. */
-export interface McapTopic {
-  topic: string
-  type: string
-  messages: number
-}
-
-/** An MCAP episode's file details (see recording/mcap/browser.py). */
-export interface McapEpisodeDetails {
-  file: string
-  sizeBytes: number
-  /** When the episode started, ISO 8601. */
-  startTime: string
-  uuid: string
-  operator: string
-  /** "success" or "failure" (a discarded take saved as one), or "". */
-  outcome: string
-  robotSerial: string
-  softwareVersion: string
-  codec: string
-  keyframeInterval: number
-  /** Keyed by camera (the video topic without /video). */
-  cameras: Record<string, McapCamera>
-  topics: McapTopic[]
-  /** The Episode metadata pairs saved with it. */
-  custom: Record<string, string>
-}
-
 /** One saved episode, as the dataset preview lists it. */
 export interface DatasetEpisode {
-  /** LeRobot's 0-based episode_index, or the MCAP file's number. */
+  /** LeRobot's 0-based episode_index. */
   index: number
   length: number
   durationS: number
   tasks: string[]
-  /** Keyed by camera feature (e.g. observation.images.overhead), or by the
-   *  MCAP camera (e.g. /head/left). */
+  /** Keyed by camera feature (e.g. observation.images.overhead). */
   videos: Record<string, EpisodeVideoSpan>
-  /** MCAP episodes only. */
-  mcap?: McapEpisodeDetails
 }
 
 export interface DatasetEpisodes {
   repoId: string
   root: string
-  /** Missing on older hosts (LeRobot). */
-  format?: DatasetFormat
   fps: number
   cameras: string[]
   /** Every task string in the dataset, in task_index order. */
   tasks: string[]
   episodes: DatasetEpisode[]
-  /** meta/episodes files (or MCAP files) that could not be read: a save in
-   *  progress, or a file cut short. */
+  /** meta/episodes files that could not be read (a save in progress). */
   unreadableFiles: number
-  /** MCAP recordings: the files' total size. */
-  sizeBytes?: number
-}
-
-/** The URL that downloads one MCAP episode's file. */
-export function mcapDownloadUrl(repoId: string, episode: number): string {
-  const q = new URLSearchParams({ repo_id: repoId, episode: String(episode) })
-  return apiUrl(`/api/datasets/mcap?${q}`)
 }
 
 /** A dataset's saved episodes (includes a live session's, once saved). */

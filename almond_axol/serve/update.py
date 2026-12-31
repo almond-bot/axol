@@ -110,7 +110,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Callable
 
-from .. import offline_bundle, safety_fixes
+from .. import offline_bundle
 from ..utils import reboot
 
 _logger = logging.getLogger(__name__)
@@ -140,11 +140,6 @@ _TAG_RE = re.compile(r"^v(\d+(?:\.\d+)*)$")
 # is polled, so without this every poll would spawn a git process; the check is
 # cheap and the indicator does not need to be more current than this.
 _REMOTE_DEBOUNCE_S = 60.0
-# Minimum seconds between attempts to fetch the newest release's list of
-# safety fixes (almond_axol/safety_fixes.json) after one failed. The list is
-# fetched once per release found; a fetch that fails while `ls-remote` works
-# (the raw file host is blocked, say) must not retry on every poll.
-_SAFETY_RETRY_S = 10 * 60.0
 # systemd's Restart=always uses this code like any other; chosen to make the
 # intentional self-restart recognizable in `journalctl`.
 _RESTART_EXIT_CODE = 0
@@ -512,18 +507,6 @@ class SelfUpdater:
         self._branches_checked_at = 0.0
         self._remote_checked_at = 0.0
         self._remote_task: asyncio.Task[None] | None = None
-        # Safety fixes the installed version lacks, from the newest release's
-        # almond_axol/safety_fixes.json; the release version that list was
-        # fetched for; and the release version and time of the last attempt,
-        # so a failed fetch is retried after a while, or at once for a newer
-        # release.
-        self._safety_fixes: list[safety_fixes.SafetyFix] = []
-        self._safety_for: str | None = None
-        self._safety_tried_for: str | None = None
-        self._safety_checked_at = 0.0
-        # One fetch at a time: a forced status check during a background
-        # fetch waits for it instead of answering with the old list.
-        self._safety_lock = asyncio.Lock()
         # Update lifecycle surfaced to the UI: "idle" | "updating" | "error".
         self._state = "idle"
         self._error: str | None = None
@@ -582,20 +565,6 @@ class SelfUpdater:
     def branch(self) -> str | None:
         """The branch a main or branch install tracks; ``None`` on release."""
         return self._branch
-
-    @property
-    def repo_url(self) -> str:
-        """Where this install's releases and branches live (see :meth:`_repo_url`)."""
-        return self._repo_url()
-
-    @property
-    def safety_fixes(self) -> list[safety_fixes.SafetyFix]:
-        """Safety fixes in releases newer than the installed version.
-
-        Empty until the newest release is known and its list fetched (see
-        :meth:`refresh_remote`), and when the install is up to date.
-        """
-        return list(self._safety_fixes)
 
     @property
     def release_install(self) -> bool:
@@ -692,10 +661,6 @@ class SelfUpdater:
             "remoteCommit": self._remote_commit,
             "mainCommit": self._main_commit,
             "updateAvailable": self._update_available(),
-            # Safety fixes the installed version lacks, oldest release first,
-            # so the UI can warn before the update. Empty when none or not
-            # yet known.
-            "safetyFixes": [fix.as_dict() for fix in self._safety_fixes],
             "idle": self._is_idle(),
             "state": self._state,
             # The channel being installed while updating; it differs from
@@ -807,13 +772,8 @@ class SelfUpdater:
         return True, None
 
     def _schedule_remote_refresh(self) -> None:
-        """Kick off a debounced ``git ls-remote --tags`` if the cache is stale.
-
-        Gated on a release install, not on ``enabled``: a release install
-        without ``uv`` can't update itself, but the panel still shows it the
-        newest release and the safety fixes it lacks.
-        """
-        if not self.release_install:
+        """Kick off a debounced ``git ls-remote --tags`` if the cache is stale."""
+        if not self.enabled:
             return
         if self._remote_task is not None and not self._remote_task.done():
             return
@@ -863,69 +823,6 @@ class SelfUpdater:
         elif tracked != _MAIN_BRANCH:
             # The branch was deleted (merged, say): nothing to update to.
             self._remote_commit = None
-        await self._refresh_safety()
-
-    async def _refresh_safety(self) -> None:
-        """Find the safety fixes the installed version lacks, once per release.
-
-        Fetches the newest release's ``almond_axol/safety_fixes.json`` (the
-        install's own copy cannot list fixes released after it) and keeps the
-        entries newer than the installed version. Runs once per newest
-        release found; a failed fetch (a 404 included) is retried after
-        ``_SAFETY_RETRY_S``. Logs the fixes when there are any, so the
-        service log warns too.
-        """
-        async with self._safety_lock:
-            await self._refresh_safety_locked()
-
-    async def _refresh_safety_locked(self) -> None:
-        # Snapshot the release this fetch is for: a concurrent refresh can
-        # find a newer one while the fetch is in flight.
-        tag, remote_version = self._remote_tag, self._remote_version
-        if remote_version is None or self._version is None:
-            return
-        if self._safety_for == remote_version:
-            return
-        current = safety_fixes.parse_version(self._version)
-        latest = safety_fixes.parse_version(remote_version)
-        if current is None or latest is None or latest <= current:
-            self._safety_fixes = []
-            self._safety_for = remote_version
-            return
-        now = time.monotonic()
-        if (
-            self._safety_tried_for == remote_version
-            and now - self._safety_checked_at < _SAFETY_RETRY_S
-        ):
-            return
-        self._safety_tried_for = remote_version
-        self._safety_checked_at = now
-        url = self._repo_url()
-        ref = tag or _MAIN_BRANCH
-        if safety_fixes.raw_url(url, ref) is None:
-            # Not a GitHub repository: there is no file to fetch.
-            self._safety_for = remote_version
-            return
-        fetched = await asyncio.to_thread(safety_fixes.fetch, url, ref)
-        if fetched is None or self._remote_version != remote_version:
-            # Failed, or a newer release appeared meanwhile: the next
-            # refresh fetches again.
-            return
-        self._safety_for = remote_version
-        self._safety_fixes = safety_fixes.missing(
-            fetched, self._version, remote_version
-        )
-        for line in safety_fixes.warning_lines(self._safety_fixes):
-            _logger.warning("self-update: %s", line)
-
-    async def latest_release(self) -> tuple[str, str] | None:
-        """``(tag, version)`` of the newest release on this install's repository.
-
-        A read-only ``git ls-remote``, for any install (a dev checkout too);
-        ``None`` when the repository can't be reached. Unlike
-        :meth:`refresh_remote`, it changes nothing on the updater.
-        """
-        return await self._resolve_latest_release(self._repo_url())
 
     async def branches(self, *, force: bool = False) -> list[str] | None:
         """Branch names on the repository, ``main`` first, for the picker.

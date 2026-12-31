@@ -378,7 +378,6 @@ def _run(cfg: ReplayDatasetConfig, stop_event: "threading.Event | None" = None) 
             + "\n".join(
                 f"  {d.repo_id}"
                 + (f"  ({d.episodes} episodes)" if d.episodes is not None else "")
-                + ("  (MCAP recording, not replayable)" if d.format == "mcap" else "")
                 for d in available
             )
             if available
