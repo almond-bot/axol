@@ -3,7 +3,7 @@ The Axol Brain: the board that shows the robot's state on an LED strip.
 
 The board sits at the end of the head's CAN bus (``can_alm_axol_h``). The host
 sends it a *state* and the board runs the animation. The firmware README
-(``hardware:circuits/designs/axol_brain/firmware/README.md``) is the spec:
+(``circuits:designs/axol_brain/firmware/README.md``) is the spec:
 
 - Commands go to **0x480** (byte 0 = opcode), status comes back on **0x481**,
   settings on **0x482**. Firmware updates use 0x480 / 0x483 / 0x484 (see

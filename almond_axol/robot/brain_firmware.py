@@ -3,7 +3,7 @@ Axol Brain firmware update over CAN.
 
 The board runs the jelly_legs update protocol on its own IDs: commands on
 **0x480**, replies on **0x483**, image data on **0x484**. Its firmware README
-(``hardware:circuits/designs/axol_brain/firmware``) is the spec. The shared
+(``circuits:designs/axol_brain/firmware``) is the spec. The shared
 client lives in :mod:`almond_axol.robot.lift_firmware`.
 
 The board drives only the lights, so nothing is locked during an update and it
