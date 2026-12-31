@@ -58,6 +58,22 @@ With `--hand_guided true`, while it runs:
 | `done`, then Enter | Solves, prints the result and saves the calibration when every camera passes. |
 | `quit`, then Enter | Stops without solving. |
 
+## calibration.cameras-recalculate
+
+Run `axol calibration.cameras-recalculate` to calculate a calibration again from the recordings it saved, for example after a software update. Nothing moves. The board comes from the saved calibration. See [Recalculate from saved recordings](/operations/camera-calibration#recalculate-from-saved-recordings).
+
+```bash
+axol calibration.cameras-recalculate
+axol calibration.cameras-recalculate --calibration E66138528F2B3F2A-20261219-01
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--calibration ID` | The last one recorded | The calibration to calculate again. |
+| `--checks.<name>` | | The pass limits, such as `--checks.median_px 0.5`. |
+| `--packages DIR` | `~/.almond/camera_calibration` | Folder of the evidence packages. |
+| `--output PATH` | `~/.almond/camera_calibration.json` | Where to save the calibration. |
+
 ## calibration.head-depth
 
 A camera calibration also measures how the head camera's two lenses sit against each other. The 3D scene uses this to read distances correctly. The correction is saved to `~/.almond/zed_stereo` when the calibration passes, and Teleop uses it from its next start.

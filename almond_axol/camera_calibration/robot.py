@@ -89,7 +89,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -119,6 +119,9 @@ from .recording import Phase, phases_json
 from .stance import STANCE_KEY, read_lidar
 from .stance import describe as describe_stance
 from .stance import to_metadata as stance_metadata
+
+if TYPE_CHECKING:
+    from .saved import SavedCalibration
 
 _logger = logging.getLogger(__name__)
 _SIDES = ("left", "right")
@@ -3349,6 +3352,7 @@ def solve_recordings(
     say: Callable[[str], None] = print,
     tree: Any = None,
     collect: Any = None,
+    source: SavedCalibration | None = None,
 ) -> Any:
     """Run the procedure (fit A, check B, save the file on PASS) on the two
     recordings a session saved in ``folder``, without the robot.
@@ -3356,6 +3360,10 @@ def solve_recordings(
     ``folder`` is where a run recorded (``episode_*.mcap``) or an evidence
     package (``recording_A.mcap`` and ``recording_B.mcap``, which stay in it).
     A run's folder whose recordings went into the package is deleted.
+
+    ``source`` is the finished calibration ``folder`` belongs to, when it is
+    calculated again: the result keeps its robot, date and expiry, and one
+    that fails doesn't replace a passing calibration.
     """
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
@@ -3392,8 +3400,27 @@ def solve_recordings(
                 wrist_camera=cfg.axol.wrist_camera,
             )
         )
-    collect = collect or collect_config()
-    codec = collect.mcap_video_codec
+    if source is None:
+        collect = collect or collect_config()
+        codec = collect.mcap_video_codec
+        details: dict[str, Any] = {
+            "robot_serial": hub_serial() or "",
+            "valid_days": cfg.valid_days,
+            "identity": {
+                "image_mode_setting": f"{collect.dataset_resolution} {collect.fps} fps {codec}"
+            },
+        }
+    else:
+        details = {
+            "robot_serial": source.robot_serial or hub_serial() or "",
+            "measured": (source.calibrated_at, source.due_at),
+            "keep_passing": True,
+            "identity": {
+                "image_mode_setting": source.image_mode_setting,
+                "recalculated_from": source.calibration_id,
+                "recalculated_with": _software_version(),
+            },
+        }
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}
     stance = None
     if getattr(cfg, "stance_from_lidar", False):
@@ -3410,17 +3437,13 @@ def solve_recordings(
             board=board,
             tree=tree,
             arm_joints=arm_joints,
-            robot_serial=hub_serial() or "",
             packages=Path(cfg.packages).expanduser(),
             calibration_path=Path(cfg.output).expanduser(),
             limits=cfg.checks,
-            valid_days=cfg.valid_days,
-            identity={
-                "image_mode_setting": f"{collect.dataset_resolution} {collect.fps} fps {codec}"
-            },
             progress=say,
             keep_recordings=keep,
             stance=stance,
+            **details,
         )
     except WrongHeadError as exc:
         raise StopRun(str(exc), str(exc)) from exc
