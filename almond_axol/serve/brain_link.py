@@ -32,7 +32,8 @@ _SEARCH_S = 10.0
 _REACHABLE_S = 1.5
 # Leave the strip alone this long after another process set it.
 _YIELD_S = 1.5
-_CLOSE_TIMEOUT_S = 5.0
+# A close waits for an open under way, which alone can take over 10 s.
+_CLOSE_TIMEOUT_S = 20.0
 
 # A motor has to stay faulted this long: motors read as unreachable for a
 # moment while they boot after a power cut.
