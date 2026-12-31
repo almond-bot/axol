@@ -5,8 +5,10 @@ the agent drives) is ticked at 120 Hz as the Teleop control loop ticks it
 (``arm_output`` once per tick), with Axol on Jelly v2's parcel gripper. The
 servo drives it through :class:`~almond_axol.servo.arm.SessionArm`: the
 page's gripper jog, whose Cartesian IK step moves the arm. The head camera
-renders the Teleop table, and the tracker runs on its own thread with a
-segmenter that knows the true mask.
+renders the Teleop table on its own thread (a render takes a good part of a
+second: on the servo's thread it would outlast the jog's command timeout
+and stop the arm once a frame), and the tracker runs on its own thread with
+a segmenter that knows the true mask.
 
 Checks: the gripper lines up over a static item; follows the item when it
 is pushed mid-servo; the operator's Stop halts the arm at once; and a
@@ -127,7 +129,7 @@ def test_jog_path_lines_up_and_follows_a_pushed_item(session: TeleopArbiter) -> 
         camera.move_box(RED, 0.0, -0.03)  # 3 cm to the robot's right
 
     pusher = threading.Thread(target=push, daemon=True)
-    with _Loop(session):
+    with camera.streaming(), _Loop(session):
         pusher.start()
         result = servo.run()
         pusher.join()
@@ -153,7 +155,7 @@ def test_jog_path_stop_halts_the_arm(session: TeleopArbiter) -> None:
         ServoTarget(approach=UP, standoff_m=0.03), stopped=stop.is_set,
     )  # fmt: skip
     threading.Timer(1.0, stop.set).start()
-    with _Loop(session):
+    with camera.streaming(), _Loop(session):
         result = servo.run()
         before = arm.tip()[0]
         time.sleep(0.3)
@@ -188,7 +190,7 @@ def test_jog_path_stops_when_the_headset_takes_the_arms(session: TeleopArbiter) 
         session, camera, Prompt(point=camera.pixel_of(top)),
         ServoTarget(approach=UP, standoff_m=0.03),
     )  # fmt: skip
-    with _Loop(session):
+    with camera.streaming(), _Loop(session):
         result = servo.run()
     servo._handle.close()  # noqa: SLF001
     assert result.outcome == "guard"
@@ -214,7 +216,7 @@ def test_jog_path_page_stop_motion_stops_the_servo(session: TeleopArbiter) -> No
     )
     pressed: list[bool] = []
     threading.Timer(1.0, lambda: pressed.append(session.cancel())).start()
-    with _Loop(session):
+    with camera.streaming(), _Loop(session):
         result = runner.run(
             session, "left", "overhead", Prompt(point=camera.pixel_of(top)),
             ServoTarget(approach=UP, standoff_m=0.03), sim=True,
