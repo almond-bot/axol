@@ -4,17 +4,56 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Minor and patch releases arrive in one pull request. Major releases get a
+    # pull request each, so a breaking upgrade (Pillow, pyarrow, cryptography)
+    # is evaluated on its own. Security fixes group separately so they are not
+    # held up by an unrelated failing update.
     groups:
+      python-security:
+        applies-to: security-updates
+        patterns: ["*"]
       python-dependencies:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # LeRobot 0.6.1 requires numpy<2.3. Proposing a newer numpy makes the
+      # lock unresolvable and fails the whole update run.
+      - dependency-name: numpy
+        versions: [">=2.3"]
+      # Deliberate pins (see the comments in pyproject.toml). Each moves by
+      # hand together with the validation it is tied to.
+      # Torch and torchvision: the pair JetPack supports; torchvision's exact
+      # torch requirement also makes a one-package bump unresolvable.
+      - dependency-name: torch
+      - dependency-name: torchvision
+      # LeRobot: the bindings use private APIs of the pinned release.
+      - dependency-name: lerobot
+      # The Mink IK stack: tests/test_mink_ik_parity.py compares against an
+      # exact numerical reference that moves with these versions.
+      - dependency-name: mujoco
+      - dependency-name: mink
+      - dependency-name: qpsolvers
+      - dependency-name: daqp
 
   - package-ecosystem: npm
     directory: /web
     schedule:
       interval: weekly
+    # Shipped (production) packages and build tooling (dev) arrive in separate
+    # pull requests, minor and patch only. Major releases get a pull request
+    # each.
     groups:
-      web-dependencies:
+      web-security:
+        applies-to: security-updates
         patterns: ["*"]
+      web-runtime:
+        dependency-type: production
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      web-tooling:
+        dependency-type: development
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: github-actions
     directory: /
