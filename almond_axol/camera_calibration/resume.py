@@ -94,8 +94,11 @@ def identity(collect: Any, board: Any, robot_serial: str) -> dict[str, Any]:
         name: int(getattr(cfg, "serial", 0) or 0)
         for name, cfg in sorted(collect.robot_config.cameras.items())
     }
+    from ..robot.head_presence import attached
+
     return {
         "robot_serial": robot_serial,
+        "motorized_head": attached(),
         "cameras": cameras,
         "image_mode": (
             f"{collect.dataset_resolution} {collect.fps} fps {collect.mcap_video_codec}"
@@ -223,6 +226,15 @@ def problems(
             f"Recording A was made on another robot (Axol hub "
             f"{manifest.get('robot_serial') or 'unknown'}). This robot's hub is "
             f"{current.get('robot_serial') or 'unknown'}."
+        )
+    # A run saved before this was noted had the fixed head.
+    before_head = bool(manifest.get("motorized_head", False))
+    if before_head != bool(current.get("motorized_head", False)):
+        out.append(
+            "Recording A was made with the motorized head, and it doesn't answer "
+            "now. Check the head's power and cable."
+            if before_head
+            else "The motorized head was added after Recording A."
         )
     then_cams = manifest.get("cameras") or {}
     now_cams = current.get("cameras") or {}

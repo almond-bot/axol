@@ -57,6 +57,7 @@ from .checks import (
     view_counts,
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
+from .head import CAD_LIMITS, has_angles, head_mount, motorized, mount_pose
 from .held import HELD, MIN_VIEWS, agreement, held_views
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
 from .recording import PLACED, Frame, Recording, read
@@ -77,7 +78,7 @@ _FRAMES = {
     "left_wrist": "left_wrist_camera_optical",
     "right_wrist": "right_wrist_camera_optical",
 }
-_MOUNTS = {"head": "root", "left_wrist": "left_w2", "right_wrist": "right_w2"}
+_WRIST_MOUNTS = {"left_wrist": "left_w2", "right_wrist": "right_w2"}
 # How far the head camera may tilt from its own IMU with the gripper step.
 HELD_HEAD_LEVEL_DEG = 1.5
 # The first placement number of each arm's held boards (held.py).
@@ -137,6 +138,37 @@ _JOINT_LABELS = (
 )
 
 
+class WrongHeadError(RuntimeError):
+    """A recording was made with another head than the robot model has. The
+    text is for the operator."""
+
+
+def mounts_for(tree: Any) -> dict[str, str]:
+    """``{solver camera: the link it is fixed to}`` on this robot model."""
+    return {"head": head_mount(tree), **_WRIST_MOUNTS}
+
+
+def _check_head(recording: Recording, tree: Any, label: str) -> None:
+    """Refuse a recording that doesn't say where the motorized head looked,
+    or one made with it for a robot without it."""
+    views = [
+        f
+        for camera in ("head_left", "head_right")
+        for f in recording.frames.get(camera, [])
+    ]
+    if motorized(tree):
+        if not all(has_angles(f.joints) for f in views):
+            raise WrongHeadError(
+                f"Recording {label} doesn't say where the motorized head looked. "
+                "Run Calibrate cameras again."
+            )
+    elif any(has_angles(f.joints) for f in views):
+        raise WrongHeadError(
+            f"Recording {label} was made with the motorized head, and it doesn't "
+            "answer now. Check the head's power and cable, then try again."
+        )
+
+
 @dataclass
 class SessionResult:
     passed: bool
@@ -182,7 +214,7 @@ def specs_for(recording: Recording, tree: Any) -> dict[str, CameraSpec]:
         lens = recording.lenses.get(camera)
         if lens is None or not recording.frames.get(camera):
             continue
-        frame, mount = _FRAMES[key], _MOUNTS[key]
+        frame, mount = _FRAMES[key], mounts_for(tree)[key]
         specs[key] = CameraSpec(
             key=key,
             label=_LABELS[key],
@@ -190,7 +222,8 @@ def specs_for(recording: Recording, tree: Any) -> dict[str, CameraSpec]:
             mount=mount,
             cad=tree.fk(mount, frame, {}),
             lens=lens,
-            moves=mount != "root",
+            moves=key != "head",
+            cad_limits=CAD_LIMITS if key == "head" and motorized(tree) else None,
         )
     return specs
 
@@ -263,17 +296,23 @@ def _shoulder_1_sign(tree: Any, pair: Sequence[str]) -> float:
 def head_imu_usable(recording: Recording, tree: Any) -> bool:
     """Whether the head camera's IMU readings in ``recording`` can level the
     fit: there are enough, and up is near where the drawing puts it."""
-    ups = [
-        f.up
+    seen = [
+        f
         for f in recording.frames.get("head_left", [])
         if f.phase in PLACED and f.up is not None
     ]
-    if len(ups) < _MIN_HEAD_LEVEL_VIEWS:
+    if len(seen) < _MIN_HEAD_LEVEL_VIEWS:
         return False
-    rotation = tree.fk("root", _FRAMES["head"], {})[:3, :3]
-    mean = np.mean([rotation @ (u / np.linalg.norm(u)) for u in ups], axis=0)
+    cad = tree.fk(head_mount(tree), _FRAMES["head"], {})
+    mean = np.mean(
+        [
+            (mount_pose(tree, f.joints) @ cad)[:3, :3] @ (f.up / np.linalg.norm(f.up))
+            for f in seen
+        ],
+        axis=0,
+    )
     off = float(np.degrees(np.arccos(np.clip(mean[2] / np.linalg.norm(mean), -1, 1))))
-    if off > _MAX_HEAD_IMU_DEG:
+    if off > (CAD_LIMITS[1] if motorized(tree) else _MAX_HEAD_IMU_DEG):
         _logger.warning(
             "The head camera's IMU puts up %.0f degrees from the drawing's; "
             "leveling on the wrist cameras' IMUs instead",
@@ -348,15 +387,15 @@ def fit(
     for camera, key in _SPEC_OF.items():
         if key not in specs:
             continue
-        mount = _MOUNTS[key]
+        mount = mounts_for(tree)[key]
         still = [f for f in recording.frames.get(camera, []) if f.phase in PLACED]
-        if mount == "root":
+        if key == "head":
             for frame in _spread_views(still):
                 views.append(
                     View(
                         key,
                         frame.placement,
-                        np.eye(4),
+                        mount_pose(tree, frame.joints),
                         frame.detection,
                         up=frame.up if head_up else None,
                     )
@@ -382,7 +421,7 @@ def fit(
                     "head",
                     # Apart from the table's placements and the other arm's.
                     _HELD_PLACEMENT[frame.phase] + frame.placement,
-                    np.eye(4),
+                    mount_pose(tree, frame.joints),
                     frame.detection,
                     joints=frame.joints,
                     held=link,
@@ -512,6 +551,8 @@ def run(
 
     progress("Reading Recording A")
     rec_a = read(path_a, board, arm_joints=dict(arm_joints), progress=progress)
+    _check_head(rec_a, tree, "A")
+    link_of = mounts_for(tree)
     stance_a = _stance(rec_a, stance, "A", progress)
     held_a = held_views(rec_a)
     progress("Fitting Recording A")
@@ -525,7 +566,7 @@ def run(
         "recording_a_sha256": rec_a.sha256,
         "board": _board_identity(board),
         "mounts": {
-            key: transform_entry(_MOUNTS[key], _FRAMES[key], value)
+            key: transform_entry(link_of[key], _FRAMES[key], value)
             for key, value in mounts_a.items()
         },
         "joint_offsets_rad": offsets_a,
@@ -541,6 +582,7 @@ def run(
 
     progress("Reading Recording B")
     rec_b = read(path_b, board, arm_joints=dict(arm_joints), progress=progress)
+    _check_head(rec_b, tree, "B")
     stereo = rec_a.stereo if rec_a.stereo is not None else np.eye(4)
     rig = Rig(tree, mounts_a, stereo, offsets_a, arms_a, axes_a)
     places = placements(rig, rec_b, board)
@@ -570,7 +612,7 @@ def run(
     offsets_b = dict(solution_b.joint_offsets)
     arms_b = dict(solution_b.arm_mounts)
     axes_b = dict(solution_b.joint_axes)
-    cad = {key: tree.fk(_MOUNTS[key], _FRAMES[key], {}) for key in _FRAMES}
+    cad = {key: tree.fk(link_of[key], _FRAMES[key], {}) for key in _FRAMES}
     cameras = [
         c
         for c in ("head_left", "head_right", "left_wrist", "right_wrist")
@@ -596,6 +638,7 @@ def run(
         joint_axes_a=axes_a,
         joint_axes_b=axes_b,
         nominal_axes={n: tree.joints[n].axis for n in axes_a},
+        motorized_head=motorized(tree),
     )
     if held_a:
         # Without it B is fitted another way, and the two can't be compared.
@@ -667,7 +710,7 @@ def run(
     write_json(folder / "corners_B.json", {"recording": "B", "frames": rec_b.corners})
     entries = [
         transform_entry(
-            _MOUNTS[key], _FRAMES[key], mounts_a[key], camera_serial=_serial(rec_a, key)
+            link_of[key], _FRAMES[key], mounts_a[key], camera_serial=_serial(rec_a, key)
         )
         for key in _FRAMES
         if key in mounts_a

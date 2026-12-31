@@ -118,8 +118,8 @@ MAX_CAMERA_DEG = 6.0
 # down, so a calibration made with that head stays outside.
 MAX_HEAD_CAMERA_MM = 60.0
 MAX_HEAD_CAMERA_DEG = 15.0
-# The motorized head's joints. A camera calibration is made with the head
-# straight ahead, where these are zero.
+# The motorized head's joints. Its camera is measured in the link they turn
+# (head_tilt); a camera measured in root is taken with both at zero.
 HEAD_JOINTS = ("head_pan_0", "head_tilt_0")
 MAX_ARM_MM = 10.0
 MAX_ARM_DEG = 5.0
@@ -246,6 +246,11 @@ def _head_between(tree: UrdfTree, parent: str, child: str) -> bool:
         return out
 
     return bool((above(parent) ^ above(child)) & set(HEAD_JOINTS))
+
+
+def _on_head(tree: UrdfTree, link: str) -> bool:
+    """Whether ``link`` rides on the motorized head."""
+    return _head_between(tree, tree.root, link)
 
 
 def measured_edge(
@@ -972,13 +977,18 @@ def select(
         # measured_edge judges the motorized head's camera.
         if nominal is not None and not _head_between(tree, entry.parent, entry.child):
             mm, deg = _difference(nominal, entry.matrix())
-            if mm > MAX_CAMERA_MM or deg > MAX_CAMERA_DEG:
+            max_mm, max_deg = (
+                (MAX_HEAD_CAMERA_MM, MAX_HEAD_CAMERA_DEG)
+                if _on_head(tree, entry.child)
+                else (MAX_CAMERA_MM, MAX_CAMERA_DEG)
+            )
+            if mm > max_mm or deg > max_deg:
                 skipped.append(
                     Skipped(
                         part,
                         "far",
                         f"it is {mm:.0f} mm and {deg:.1f} degrees from CAD, more "
-                        f"than {MAX_CAMERA_MM:g} mm or {MAX_CAMERA_DEG:g} degrees. "
+                        f"than {max_mm:g} mm or {max_deg:g} degrees. "
                         "Check the camera mount is tight, then calibrate again.",
                     )
                 )

@@ -34,6 +34,7 @@ from typing import Any
 import numpy as np
 
 from .board import Board, BoardConfig, Detection
+from .head import CAD_LIMITS, MOUNT, mount_pose
 from .file import DEFAULT_PATH, REPORTS_DIR, document, transform_entry, write
 from .optics import Lens
 from .solve import CameraSpec, Limits, Solution, View, rotation_spread, solve
@@ -147,6 +148,7 @@ def camera_specs(
             lens=Lens.from_intrinsics(intrinsics),
             serial=int(serial),
             moves=mount != "root" and slot != "overhead",
+            cad_limits=CAD_LIMITS if mount == MOUNT else None,
         )
     return specs, problems
 
@@ -164,6 +166,7 @@ def _spec_json(spec: CameraSpec) -> dict[str, Any]:
         "cad": spec.cad.tolist(),
         "serial": spec.serial,
         "moves": spec.moves,
+        "cad_limits": spec.cad_limits,
         "lens": {
             "width": lens.width,
             "height": lens.height,
@@ -191,6 +194,7 @@ def _spec_from_json(data: dict[str, Any]) -> CameraSpec:
         ),
         serial=data.get("serial"),
         moves=bool(data["moves"]),
+        cad_limits=tuple(data["cad_limits"]) if data.get("cad_limits") else None,
     )
 
 
@@ -477,8 +481,11 @@ class LiveSession:
         feeds: list[_Feed],
         tree: Any,
         arm_joints: dict[str, list[str]],
+        motor_head: Any = None,
     ) -> None:
         self.options = options
+        # The running motorized head (None: the head is fixed).
+        self.motor_head = motor_head
         self.board = Board(options.board)
         self.specs = specs
         self.feeds = {f.spec.key: f for f in feeds}
@@ -609,6 +616,12 @@ class LiveSession:
         feed = self.feeds.get("head")
         if spec is None or feed is None:
             return
+        if self.motor_head is not None and not self.motor_head.running:
+            from ..robot.head import HeadError
+
+            raise HeadError(
+                f"The head stopped: {self.motor_head.fault or 'no reason given'}"
+            )
         with feed.lock:
             frame, perf, detection = feed.frame, feed.perf, feed.detection
         here = [
@@ -624,7 +637,14 @@ class LiveSession:
         ):
             return
         self._head_used.add(perf)
-        view = View("head", self.placement, np.eye(4), detection, self.captures)
+        joints = {} if self.motor_head is None else self.motor_head.joints()
+        view = View(
+            "head",
+            self.placement,
+            mount_pose(self.tree, joints),
+            detection,
+            self.captures,
+        )
         self.views.append(view)
         self.images[id(view)] = self._save_image(frame, f"{self.captures:03d}_head")
 

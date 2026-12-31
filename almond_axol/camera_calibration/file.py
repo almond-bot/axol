@@ -23,7 +23,8 @@ of every episode. It is JSON::
 Each transform is the child frame's pose in the parent frame (it maps child
 coordinates into parent coordinates): translation in metres and a unit
 quaternion ``x, y, z, w``. Frame names are the robot's URDF links. Only the
-measured frames are listed; everything else comes from the URDF.
+measured frames are listed; everything else comes from the URDF. The head
+camera's parent is ``head_tilt`` on a robot with the motorized head.
 
 ``camera_serial`` (optional) names the camera that was measured. A transform
 whose camera has since been swapped is not used. ``due_at`` (optional) is when

@@ -43,6 +43,7 @@ from typing import Any
 import numpy as np
 
 from .board import Board
+from .head import CAD_LIMITS, mount_pose
 from .held import HELD
 from .optics import Lens
 from .poses import Coverage, distinct, in_edge, tilted_views
@@ -237,10 +238,9 @@ class Rig:
         self.joint_axes = dict(joint_axes or {})
 
     def camera(self, key: str, joints: Mapping[str, float]) -> np.ndarray:
-        if key == "head_left":
-            return self.mounts["head"]
-        if key == "head_right":
-            return self.mounts["head"] @ self.stereo
+        if key.startswith("head"):
+            head = mount_pose(self.tree, joints) @ self.mounts["head"]
+            return head @ self.stereo if key == "head_right" else head
         side = key.split("_", 1)[0]
         if self.offsets:
             joints = {n: v + self.offsets.get(n, 0.0) for n, v in joints.items()}
@@ -672,6 +672,7 @@ def judge(
     joint_axes_a: Mapping[str, np.ndarray] | None = None,
     joint_axes_b: Mapping[str, np.ndarray] | None = None,
     nominal_axes: Mapping[str, np.ndarray] | None = None,
+    motorized_head: bool = False,
 ) -> Outcome:
     """Every check on Recording B. ``stereo`` holds the head eye-to-eye
     transform: ``factory``, and ``A`` and ``B`` from :func:`fit_stereo`
@@ -825,12 +826,16 @@ def judge(
                 False,
             )
         mm, deg = change(cad[key], mounts_a[key])
+        max_mm, max_deg = L.max_cad_mm, L.max_cad_deg
+        if key == "head" and motorized_head:
+            # The model's place for this camera is an estimate.
+            max_mm, max_deg = max(max_mm, CAD_LIMITS[0]), max(max_deg, CAD_LIMITS[1])
         out.add(
             "distance from CAD",
             label,
             f"{mm:.1f} mm, {deg:.2f} deg",
-            f"<= {L.max_cad_mm} mm, {L.max_cad_deg} deg",
-            mm <= L.max_cad_mm and deg <= L.max_cad_deg,
+            f"<= {max_mm} mm, {max_deg} deg",
+            mm <= max_mm and deg <= max_deg,
         )
     if stereo is None:
         out.add(
@@ -1473,12 +1478,20 @@ def level_and_reach(
             if f.phase in PLACED and f.up is not None
         ]
 
-    head = rig.mounts.get("head")
-    if head is not None:
-        head = head.copy()
-        head[:3, :] = lean @ head[:3, :]
     seen = ups("head_left")
-    up = _level_tilt(head[:3, :3], [u for _f, u in seen]) if head is not None else None
+    # Where the motorized head looked (a fixed head ignores it).
+    gaze: Mapping[str, float] = seen[0][0].joints if seen else {}
+    head = up = None
+    if "head" in rig.mounts:
+        head = rig.camera("head_left", gaze)
+        head[:3, :] = lean @ head[:3, :]
+        up = _level_tilt(
+            lean,
+            [
+                rig.camera("head_left", f.joints)[:3, :3] @ (u / np.linalg.norm(u))
+                for f, u in seen
+            ],
+        )
     if up is None or head is None:
         checks.append(
             Check("head camera level", "head_left", "no IMU readings", "report", None)
@@ -1534,12 +1547,12 @@ def level_and_reach(
             continue
         point = np.append(np.asarray(pose["point"], np.float64), 1.0)
         in_wrist = np.linalg.inv(nominal.camera(key, q)) @ point
-        in_head = np.linalg.inv(nominal.camera("head_left", {})) @ point
+        in_head = np.linalg.inv(nominal.camera("head_left", gaze)) @ point
 
         def apart(r: Rig, in_wrist=in_wrist, in_head=in_head, key=key, q=q):
-            return (r.camera(key, q) @ in_wrist - r.camera("head_left", {}) @ in_head)[
-                :3
-            ]
+            return (
+                r.camera(key, q) @ in_wrist - r.camera("head_left", gaze) @ in_head
+            )[:3]
 
         moved = apart(rig)
         row = {

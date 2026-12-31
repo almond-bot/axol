@@ -323,38 +323,3 @@ def test_head_readings_go_out_on_tf() -> None:
         topics["/tf"][1][4],
         quaternion_xyzw(tree.joints["head_tilt_0"].transform(-0.2)[:3, :3]),
     )
-
-
-def test_the_check_by_hand_holds_the_head_or_does_not_start(presence) -> None:
-    from almond_axol.cli.calibration_cameras import _head_held_straight
-
-    with (
-        patch("almond_axol.robot.head.hold_straight_ahead") as start,
-        patch("almond_axol.robot.head.release") as stop,
-    ):
-        with _head_held_straight():
-            pass
-        start.assert_not_called()
-        held = head_presence.hold(True)
-        with _head_held_straight():
-            stop.reset_mock()
-        stop.assert_called_once_with(start.return_value)
-        start.return_value = None
-        with pytest.raises(SystemExit), _head_held_straight():
-            raise AssertionError("must not measure")
-        head_presence.release(held)
-
-
-def test_the_full_calibration_refuses_the_motorized_head(presence) -> None:
-    from almond_axol.cli import calibration_cameras as cli
-
-    held = head_presence.hold(True)
-    try:
-        with (
-            patch.object(cli, "_run_procedure") as run,
-            pytest.raises(SystemExit, match="motorized head"),
-        ):
-            cli.main([])
-        run.assert_not_called()
-    finally:
-        head_presence.release(held)

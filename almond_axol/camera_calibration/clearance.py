@@ -158,8 +158,10 @@ class Clearance:
         self.wall_parts_m = wall_parts_m
         self.wall_tool_m = wall_tool_m
         found = shapes(self.tree.xml)
-        # The body's boxes in the base frame, each with its margin.
+        # The body's shapes in the base frame, each with its margin: boxes,
+        # and spheres (the motorized head's) as boxes of no size with a radius.
         self.body: list[tuple[np.ndarray, np.ndarray, float]] = []
+        rounds: list[float] = []
         for link in BODY_LINKS:
             if not self.tree.has_link(link):
                 continue
@@ -168,6 +170,13 @@ class Clearance:
             for s in found.get(link, []):
                 if isinstance(s, Box):
                     self.body.append((in_base @ s.pose, s.half, margin))
+                    rounds.append(0.0)
+                else:
+                    pose = np.eye(4)
+                    pose[:3, 3] = s.center
+                    self.body.append((in_base @ pose, np.zeros(3), margin))
+                    rounds.append(s.radius)
+        self._box_round = np.array(rounds)
         self.parts: dict[str, list[Sphere]] = {
             side: [
                 s
@@ -238,7 +247,11 @@ class Clearance:
             "bji,pbj->pbi", self._box_rot, centers[:, None, :] - self._box_pos[None]
         )
         outside = np.maximum(np.abs(local) - self._box_half[None], 0.0)
-        gaps = np.linalg.norm(outside, axis=2) - self._radius[side][:, None]
+        gaps = (
+            np.linalg.norm(outside, axis=2)
+            - self._radius[side][:, None]
+            - self._box_round[None]
+        )
         gaps[self._mounted[side]] = np.inf
         return gaps
 
