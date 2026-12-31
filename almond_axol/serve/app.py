@@ -56,6 +56,7 @@ from ..utils.certs import ACCEPT_PAGE_HTML
 from ..utils.state_files import mark_privileged_service
 from ..utils.sudo import prime_sudo
 from .battery_link import BatteryLink
+from .brain_link import Activity, BrainLink
 from .bundle_upload import BundleStore, UploadError
 from .commands import (
     COMMANDS,
@@ -1199,6 +1200,10 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             device_presence(device)["present"] for device in JELLY_DEVICES
         ),
     )
+    # The Axol Brain's lights, where fitted: shows what this server is doing
+    # for as long as it runs. Its thread starts with the server, like the
+    # battery link's.
+    brain = BrainLink(lambda: _activity())
     runs = DiagnosticsRunStore(hub)
     # ZED devices are exclusive. Hold this across preview capture and operation
     # startup so both paths make their idle check while owning one reservation.
@@ -1502,6 +1507,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             from ..cli.can.setup import setup_detected_hubs
 
             try:
+                # Every pass may reset the hub that carries the head's bus.
+                await asyncio.to_thread(brain.pause)
                 if hub_only:
                     result = await asyncio.to_thread(
                         functools.partial(
@@ -1517,6 +1524,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                     await asyncio.to_thread(release_jelly)
                     result = await asyncio.to_thread(setup_detected_hubs)
             finally:
+                brain.resume()
                 if jelly_released:
                     safety.resume()
             refreshed = await asyncio.to_thread(_attached_hub_state)
@@ -4592,6 +4600,21 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         except Exception:  # noqa: BLE001 - a status read never fails
             return None
 
+    def _activity() -> Activity:
+        """What the lights show. Read from the brain link's thread."""
+        session = runner.current()
+        failed = session is not None and session.status == "error"
+        return Activity(
+            running=runner.is_running(),
+            holding_still=_idle_teleop(),
+            helper_running=_diagnostic_session_active(),
+            locked_out=runner.hardware_cleanup_lockout(),
+            motor_fault=bool(robot.motor_faults()),
+            command=session.command_id if session is not None else None,
+            failed_id=session.id if session is not None and failed else None,
+            episode=runner.policy_state(),
+        )
+
     def _idle_teleop() -> bool:
         """The running operation is Teleop with its arm motors off: nothing
         moves, so anything else that needs the robot may stop it."""
@@ -5430,6 +5453,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
     async def _startup() -> None:
         # Poll the paired packs and, on a Jelly, pair them by itself.
         battery.start()
+        brain.start()
         # Keep the idle links connected (a no-op unless keep_ready is on).
         keeper.start()
 
@@ -5458,6 +5482,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         await asyncio.to_thread(robot.shutdown)
         await asyncio.to_thread(jelly.shutdown)
         await asyncio.to_thread(safety.shutdown)
+        await asyncio.to_thread(brain.shutdown)
         await asyncio.to_thread(scene_hub.shutdown)
         await asyncio.to_thread(lidar_hub.shutdown)
         clear_process_hubs(lidar_hub, scene_hub)

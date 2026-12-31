@@ -1,0 +1,42 @@
+---
+title: "brain"
+description: "Check, test, set up or update the Axol Brain's status lights."
+---
+
+The Axol Brain shows what the robot is doing on an LED strip. While `axol serve` runs, it sets the lights for you.
+
+| Light | Meaning |
+|---|---|
+| White fill | The board is starting |
+| Dim white, breathing | `axol serve` is not running, or can't reach the board |
+| Solid soft blue | Ready, nothing is running |
+| Solid green | An operation is running. The arms may move. |
+| Red, slow pulse | An episode is being recorded |
+| Blue, moving | The episode is being saved |
+| Red, fast flash | A motor fault, or an operation failed in the last 30 s |
+| Purple bar | The board's firmware is being updated |
+
+<Warning>
+  Dark lights don't mean the robot is safe to approach. The E-Stop cuts power to the lights, and a blown fuse or a loose wire looks the same.
+</Warning>
+
+```bash
+axol brain.status                          # what the lights show, and their settings
+axol brain.set recording                   # show a state until Ctrl-C
+axol brain.set --color 255 80 0            # show a color until Ctrl-C
+axol brain.config --leds 40                # set the number of LEDs
+axol brain.config --brightness 200         # set the brightness, 1 to 255
+axol brain.update                          # show the running firmware
+axol brain.update --firmware firmware.bin  # install a build
+```
+
+| Command | What it does |
+|---|---|
+| `brain.status` | Prints what the lights show, the supply voltage, the firmware version and the strip's settings. |
+| `brain.set` | Shows `idle`, `running`, `recording`, `saving`, `error` or a color. `axol serve` takes over again about 2 s after you press Ctrl-C. |
+| `brain.config` | Sets `--leds` (1 to 300), `--strip` (`rgb` or `rgbw`) and `--brightness`. The board keeps them when power is off. |
+| `brain.update` | Installs the build's `firmware.bin` file. If the new firmware doesn't start correctly, the board goes back to the old one within 15 s. `--force` reinstalls the same build. |
+
+`--channel` picks the CAN interface. By default the commands use the head's bus, `can_alm_axol_h`.
+
+The board must already run its firmware, installed once over USB with its partition table. See the Axol Brain firmware README in the hardware repo.

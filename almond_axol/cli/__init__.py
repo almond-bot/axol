@@ -27,6 +27,7 @@ from . import mcap_synthetic as mcap_synthetic_cmd
 from . import migrate_dataset as migrate_dataset_cmd
 from . import provision as provision_cmd
 from . import realsim as realsim_cmd
+from . import brain as brain_cmd
 from . import safety as safety_cmd
 from . import safety_update as safety_update_cmd
 from . import serve as serve_cmd
@@ -224,6 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     battery_cmd.add_parser(subparsers)
     safety_update_cmd.add_parser(subparsers)
     mantis_update.add_parser(subparsers)
+    brain_cmd.add_parser(subparsers)
     set_can_id.add_parser(subparsers)
     set_zero_pos.add_parser(subparsers)
     motor_info.add_parser(subparsers)

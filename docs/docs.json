@@ -208,6 +208,12 @@
                 ]
               },
               {
+                "group": "Status lights",
+                "pages": [
+                  "cli/brain"
+                ]
+              },
+              {
                 "group": "Battery",
                 "pages": [
                   "cli/battery"
