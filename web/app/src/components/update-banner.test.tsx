@@ -216,6 +216,71 @@ describe("UpdateBanner", () => {
     expect(container.textContent).not.toContain("safety fix")
   })
 
+  it("offers the release to a branch install that is current but lacks a fix", () => {
+    const fix = {
+      version: "0.2.59",
+      title: "Jelly's lift could keep moving with the legs uneven.",
+      action: "Don't use the lift until you update.",
+      pr: 563,
+      url: "https://github.com/almond-bot/axol/releases/tag/v0.2.59",
+    }
+    let switched = 0
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            version: "0.2.58",
+            remoteVersion: "0.3.0",
+            updateAvailable: false,
+            channel: "main",
+            commit: "1111111aaaa",
+            remoteCommit: "1111111aaaa",
+            safetyFixes: [fix],
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+          onSwitchToRelease={() => switched++}
+        />
+      )
+    )
+    expect(container.textContent).toContain("The latest release has a safety fix")
+    expect(container.textContent).toContain("main 1111111 \u2192 v0.3.0")
+    expect(container.textContent).toContain(
+      "This update contains a safety fix. Update as soon as you can."
+    )
+    expect((container.querySelector("a") as HTMLAnchorElement).textContent).toBe("Release notes")
+    expect(button().textContent).toBe("Switch to release")
+    button().click()
+    expect(switched).toBe(1)
+
+    // A release install that can't update itself: the warning, no button.
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            enabled: false,
+            version: "0.2.58",
+            remoteVersion: "0.3.0",
+            updateAvailable: false,
+            safetyFixes: [fix],
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain("The latest release has a safety fix")
+    expect(container.querySelector("button")).toBeNull()
+  })
+
   it("counts several safety fixes and stays amber without any", () => {
     const fix = (version: string) => ({
       version,

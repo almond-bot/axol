@@ -362,30 +362,43 @@ function ConfirmButton({
 /**
  * The System tab's update line: what is available or installing, and the
  * **Update** button. Red, with each fix and what to do until then, when the
- * update carries a safety fix the installed version lacks.
+ * installed version lacks a safety fix. A main or branch install that is
+ * current with its branch but lacks a released fix gets **Switch to release**
+ * instead, since only the release is known to carry it.
  */
 function UpdateNotice({
   update,
   updating,
   busy,
   onUpdate,
+  onSwitchToRelease,
 }: {
   update: UpdateStatus
   updating: boolean
   busy: boolean
   onUpdate: () => void
+  onSwitchToRelease: () => void
 }) {
+  // Nothing newer on the installed channel, but a released safety fix is
+  // missing: offer the release instead.
+  const safetyOnly = !updating && !update.updateAvailable
+  // A release install that can't update itself has no button to offer.
+  const offerRelease = safetyOnly && installedTarget(update).channel !== "release"
   // While a switch or a bundle installs, the notice follows what is being
   // installed, not the installed channel.
   const to: UpdateTarget =
     updating && update.target
       ? { channel: update.target, branch: update.targetBranch ?? null }
-      : installedTarget(update)
+      : safetyOnly
+        ? { channel: "release" }
+        : installedTarget(update)
   const fileVersion = updating && update.source === "bundle" ? (update.targetVersion ?? null) : null
   const safety = safetyNotice(update, to, fileVersion)
   const text = updating
     ? installingText(update)
-    : `${availableText(update)} Updating stops Teleop and restarts the robot computer's software.`
+    : safetyOnly
+      ? `${releaseTag(update.remoteVersion)} is the latest release. Switching stops Teleop and restarts the robot computer's software.`
+      : `${availableText(update)} Updating stops Teleop and restarts the robot computer's software.`
   return (
     <div
       role={safety ? "alert" : undefined}
@@ -398,9 +411,15 @@ function UpdateNotice({
     >
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1">{text}</span>
-        {!updating && (
-          <Button variant="outline" size="sm" disabled={busy} onClick={onUpdate}>
-            {busy ? <Loader2 className="animate-spin" /> : <Download />} Update
+        {!updating && (!safetyOnly || offerRelease) && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={safetyOnly ? onSwitchToRelease : onUpdate}
+          >
+            {busy ? <Loader2 className="animate-spin" /> : <Download />}{" "}
+            {safetyOnly ? "Switch to release" : "Update"}
           </Button>
         )}
       </div>
@@ -579,9 +598,16 @@ export function TeleopSettings({
               {info ? `${info.hostname} · ${info.lanIp}` : "–"}
             </span>
           </div>
-          {update && (updating || update.updateAvailable) && (
-            <UpdateNotice update={update} updating={updating} busy={busy} onUpdate={onUpdate} />
-          )}
+          {update &&
+            (updating || update.updateAvailable || (update.safetyFixes?.length ?? 0) > 0) && (
+              <UpdateNotice
+                update={update}
+                updating={updating}
+                busy={busy}
+                onUpdate={onUpdate}
+                onSwitchToRelease={() => onSwitchChannel({ channel: "release" })}
+              />
+            )}
           {mismatch && !updating && !update?.updateAvailable && (
             <p role="status" className="text-amber-200">
               {mismatch.local

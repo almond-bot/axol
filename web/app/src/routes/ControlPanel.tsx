@@ -2368,18 +2368,23 @@ export default function ControlPanel() {
   // shows in the header pill, and on the pages that need it.
   const notices = (
     <>
-      {update && (update.updateAvailable || switchTo || fromFileVersion) && (
-        <UpdateBanner
-          update={update}
-          switchTo={switchTo}
-          fromFileVersion={fromFileVersion}
-          updating={updating}
-          phase={updatePhase}
-          blocked={hostBusy}
-          busyReason={updateBusyReason}
-          onUpdate={() => void handleUpdate()}
-        />
-      )}
+      {update &&
+        (update.updateAvailable ||
+          switchTo ||
+          fromFileVersion ||
+          (update.safetyFixes?.length ?? 0) > 0) && (
+          <UpdateBanner
+            update={update}
+            switchTo={switchTo}
+            fromFileVersion={fromFileVersion}
+            updating={updating}
+            phase={updatePhase}
+            blocked={hostBusy}
+            busyReason={updateBusyReason}
+            onUpdate={() => void handleUpdate()}
+            onSwitchToRelease={() => void handleUpdate({ channel: "release" })}
+          />
+        )}
 
       {mismatch && !updating && !update?.updateAvailable && (
         <VersionMismatchBanner mismatch={mismatch} />

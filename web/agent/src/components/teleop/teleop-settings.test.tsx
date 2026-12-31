@@ -403,6 +403,36 @@ describe("TeleopSettings", () => {
     expect(container.textContent).not.toContain("This update contains")
   })
 
+  it("offers the release to a branch install that is current but lacks a fix", async () => {
+    const calls = await render({
+      update: update({
+        channel: "main",
+        branch: "main",
+        commit: "1111111aaaa",
+        remoteCommit: "1111111aaaa",
+        updateAvailable: false,
+        safetyFixes: [
+          {
+            version: "0.2.59",
+            title: "Jelly's lift could keep moving with the legs uneven.",
+            action: "Don't use the lift until you update.",
+            pr: 563,
+            url: "https://github.com/almond-bot/axol/releases/tag/v0.2.59",
+          },
+        ],
+      }),
+    })
+    await open("System")
+    expect(container.textContent).toContain("v0.2.56 is the latest release.")
+    expect(container.textContent).toContain(
+      "This update contains a safety fix. Update as soon as you can."
+    )
+    expect(button("Update")).toBeUndefined()
+    await act(async () => button("Switch to release")!.click())
+    expect(calls.onSwitchChannel).toHaveBeenCalledWith({ channel: "release" })
+    expect(calls.onUpdate).not.toHaveBeenCalled()
+  })
+
   it("follows a switch or a bundle while it installs", async () => {
     const fix = (version: string) => ({
       version,

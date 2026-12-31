@@ -17,8 +17,9 @@ function branchName(target: UpdateTarget): string {
 }
 
 /** The banner's heading, for an update within the installed channel or a switch to `to`. */
-function title(update: UpdateStatus, to: UpdateTarget): string {
+function title(update: UpdateStatus, to: UpdateTarget, safetyOnly: boolean): string {
   const from = installedTarget(update)
+  if (safetyOnly) return "The latest release has a safety fix"
   if (!sameTarget(from, to)) {
     return to.channel === "release"
       ? "Switching to the latest release"
@@ -50,6 +51,7 @@ export function UpdateBanner({
   blocked,
   busyReason,
   onUpdate,
+  onSwitchToRelease,
 }: {
   update: UpdateStatus
   /** The channel or branch being switched to, while a switch applies. */
@@ -64,16 +66,24 @@ export function UpdateBanner({
   /** Why a restart is currently unsafe, e.g. "Stop the running operation" (no period). */
   busyReason?: string
   onUpdate: () => void
+  /** Switch a main or branch install to the latest release, when only that carries a missing safety fix. */
+  onSwitchToRelease?: () => void
 }) {
   const hint = busyReason ?? "The Host Computer is busy"
   const updatingLabel = (phase && PHASE_LABEL[phase]) || "Updating…"
-  const to = switchTo ?? installedTarget(update)
+  // Nothing newer on the installed channel and no switch or file install, but
+  // a released safety fix is missing: the banner offers the release instead.
+  const safetyOnly = !updating && !update.updateAvailable && !switchTo && !fromFileVersion
+  const to = switchTo ?? (safetyOnly ? { channel: "release" as const } : installedTarget(update))
   const change = describeChange(update, to)
   const { link, linkLabel } = change
   const jump = fromFileVersion
     ? `${releaseTag(update.version)} → ${releaseTag(fromFileVersion)}`
     : change.jump
   const safety = safetyNotice(update, to, fromFileVersion)
+  // A release install with nothing to install (it can't update itself) gets
+  // the warning and the link, but no button.
+  const offerRelease = safetyOnly && installedTarget(update).channel !== "release"
   const tone = safety
     ? {
         box: "border-red-400/30 bg-red-400/[0.07] text-red-200/85",
@@ -97,7 +107,7 @@ export function UpdateBanner({
     >
       <div className="flex min-w-0 flex-col gap-0.5">
         <span className={cn("font-medium", tone.title)}>
-          {fromFileVersion ? "Installing an update from a file" : title(update, to)}
+          {fromFileVersion ? "Installing an update from a file" : title(update, to, safetyOnly)}
         </span>
         <span className={cn("font-mono", tone.muted)}>{jump}</span>
         {safety && (
@@ -127,16 +137,18 @@ export function UpdateBanner({
             <ExternalLink />
           </a>
         )}
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={onUpdate}
-          disabled={blocked || updating}
-          title={blocked ? `${hint} first` : undefined}
-        >
-          {updating ? <Loader2 className="animate-spin" /> : <Download />}
-          {updating ? updatingLabel : "Update"}
-        </Button>
+        {(!safetyOnly || offerRelease) && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={safetyOnly ? (onSwitchToRelease ?? onUpdate) : onUpdate}
+            disabled={blocked || updating}
+            title={blocked ? `${hint} first` : undefined}
+          >
+            {updating ? <Loader2 className="animate-spin" /> : <Download />}
+            {updating ? updatingLabel : safetyOnly ? "Switch to release" : "Update"}
+          </Button>
+        )}
       </div>
     </div>
   )
