@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling==1.32.0"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -17,7 +17,7 @@ dependencies = [
     # API-sensitive dependencies inside the release lines validated here so
     # reinstalling the same Axol version cannot silently cross a breaking
     # upstream boundary; widen these caps deliberately after CI/hardware tests.
-    "aiortc>=1.14.0,<1.15", # WebRTC transport for headset camera video (pulls av)
+    "aiortc>=1.14.0,<1.19", # WebRTC transport for headset camera video (pulls av)
     # Jelly's LiTime battery packs report their BMS over Bluetooth LE
     # (almond_axol/robot/battery_packs.py). BlueZ over D-Bus on Linux.
     "bleak>=1.1,<4",
@@ -27,7 +27,7 @@ dependencies = [
     # The robot agent on OpenAI models (almond_axol.agent.openai_client).
     "openai>=3.69,<4",
     "draccus>=0.11.6,<0.12",
-    "fastapi>=0.135.2,<0.136",
+    "fastapi>=0.135.2,<0.170",
     # jax.export serialization (kinematics/aot.py: the IK solve is exported
     # once, so later starts skip re-tracing it).
     "flatbuffers>=24.3.25,<26",
@@ -47,7 +47,7 @@ dependencies = [
     # container writer, and the ROS 2 message reader that scripts/mcap_check.py
     # and the tests decode episodes with. Both are pure Python (MIT).
     "mcap>=1.6.0,<2",
-    "mcap-ros2-support>=0.6.0,<0.7",
+    "mcap-ros2-support>=0.6.0,<0.8",
     "numpy>=2.2.6,<2.3",
     "pydantic>=2.12.5,<3",
     # Our PyPI-published fork of pyroki (github.com/almond-bot-research/pyroki,
@@ -104,7 +104,7 @@ lerobot = [
     "jsonlines>=4,<5",
     "pandas>=2,<3",
     "pyarrow>=21,<30",
-    "wandb>=0.24,<0.28",
+    "wandb>=0.24,<0.33",
     # Keep hosted installs on the pair validated by this lock. PyTorch 2.11's
     # aarch64 wheel pulls a CUDA 13 runtime that is not compatible with the
     # JetPack generation deployed on customer robots.
@@ -115,7 +115,7 @@ lerobot = [
     # exhaustion advisories (CVE-2026-111750 and others).
     "aiohttp>=3.14.4,<4",
 ]
-sim = ["viser>=1.0.24,<1.1"]
+sim = ["viser>=1.0.24,<1.2"]
 # SAM 3 (Meta's Segment Anything 3, through Hugging Face transformers) for the
 # agent's visual servoing (almond_axol/servo). Loaded only while a servo runs.
 # The weights (facebook/sam3) are gated: accept the SAM License on Hugging Face
