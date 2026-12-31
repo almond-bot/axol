@@ -24,7 +24,6 @@ import json
 import sys
 
 from .. import safety_fixes
-from ..serve.update import SelfUpdater
 
 # Exit status when the installed version lacks a safety fix.
 SAFETY_EXIT_CODE = 2
@@ -54,6 +53,11 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
 
 async def gather(*, offline: bool) -> dict[str, object]:
     """Everything the command prints, as one JSON-ready mapping."""
+    # Imported here, not at module load: the CLI registers every command up
+    # front, and the updater lives in the server package, whose import pulls
+    # in the control panel stack. Every other `axol` command stays light.
+    from ..serve.update import SelfUpdater
+
     updater = SelfUpdater(lambda: True)
     out: dict[str, object] = {
         "version": updater.version,
