@@ -308,9 +308,22 @@ def test_resolve_dataset_stays_under_the_base(tmp_path: Path) -> None:
     base = tmp_path / "base"
 
     assert resolve_dataset(base, "org/ds") == (base / "org" / "ds").resolve()
-    for bad in ("", "../outside", "/etc", "org/missing"):
+    for bad in ("", "../outside", "/etc", "org/missing", "base"):
         with pytest.raises(DatasetBrowseError):
             resolve_dataset(base, bad)
+
+
+def test_resolve_dataset_finds_a_base_that_is_itself_a_dataset(tmp_path: Path) -> None:
+    # A Dataset root that holds one dataset directly (how panel recordings
+    # landed before the panel resolved each dataset's folder) is addressed
+    # by its folder name, the id the Datasets page lists it under.
+    base = _make_dataset(tmp_path, "lerobot", ["pick"], shared=False)
+    inside = _make_dataset(base, "org/ds", ["place"], shared=False)
+
+    assert resolve_dataset(base, "lerobot") == base.resolve()
+    assert resolve_dataset(base, "org/ds") == inside.resolve()
+    with pytest.raises(DatasetBrowseError):
+        resolve_dataset(base, "org/missing")
 
 
 def test_rename_waits_for_a_save_holding_the_lock(tmp_path: Path) -> None:

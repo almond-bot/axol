@@ -153,18 +153,19 @@ def dataset_format(root: Path) -> str:
 def resolve_dataset(base: Path, repo_id: str) -> Path:
     """The dataset directory ``repo_id`` names under ``base``.
 
-    ``repo_id`` is a path relative to ``base`` (what ``/api/datasets`` lists);
+    ``repo_id`` is a path relative to ``base`` (what ``/api/datasets`` lists,
+    see ``datasets.dataset_dir`` for a ``base`` that is itself a dataset);
     anything escaping ``base``, or holding neither ``meta/info.json`` nor MCAP
     episodes, is refused.
     """
-    from .datasets import is_dataset_dir, is_mcap_dir
+    from .datasets import dataset_dir, is_any_dataset_dir
 
     parts = Path(repo_id).parts
     if not repo_id or Path(repo_id).is_absolute() or ".." in parts:
         raise DatasetBrowseError(f"invalid dataset id: {repo_id!r}")
     base = base.resolve()
-    root = (base / repo_id).resolve()
-    if not root.is_relative_to(base) or not (is_dataset_dir(root) or is_mcap_dir(root)):
+    root = dataset_dir(base, repo_id).resolve()
+    if not root.is_relative_to(base) or not is_any_dataset_dir(root):
         raise DatasetBrowseError(f"dataset not found: {repo_id}")
     return root
 
