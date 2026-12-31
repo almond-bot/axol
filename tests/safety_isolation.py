@@ -51,6 +51,18 @@ class NoSafetyBoard:
         pass
 
 
+class NoBrain:
+    """Inert stand-in for ``serve.brain_link.BrainLink``: no Axol Brain."""
+
+    def __init__(self, *_args: object) -> None:
+        pass
+
+    def start(self) -> None:
+        pass
+
+    pause = resume = shutdown = start
+
+
 _patch: mock._patch | None = None  # type: ignore[type-arg]
 
 

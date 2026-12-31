@@ -178,6 +178,7 @@ Every operation runs from the control panel or the CLI:
 - [`safety.status` / `safety.stop` / `safety.start`](https://docs.almond.bot/cli/safety) — software E-Stop on a Jelly with a safety board
 - [`safety.update`](https://docs.almond.bot/cli/safety-update) — update the safety board's firmware over CAN
 - [`mantis.update`](https://docs.almond.bot/cli/mantis-update) — Mantis rig firmware over CAN
+- [`brain.status` / `brain.set` / `brain.config` / `brain.update`](https://docs.almond.bot/cli/brain) — the Axol Brain's status lights
 - [`motor.info`](https://docs.almond.bot/cli/motor-info)
 - [`motor.health`](https://docs.almond.bot/cli/motor-health)
 - [`diag.arm-cycle`](https://docs.almond.bot/cli/diag-arm-cycle)
