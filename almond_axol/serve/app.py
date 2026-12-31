@@ -3712,7 +3712,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
 
     @app.get("/api/datasets")
     async def get_datasets() -> dict[str, Any]:
-        """LeRobot datasets on this host, newest first.
+        """Datasets on this host, newest first: LeRobot and MCAP recordings.
 
         Scans the shared ``recording.root`` setting when set (the directory
         collect-data writes to), otherwise the LeRobot cache dir — the same
@@ -3728,6 +3728,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                     "root": d.root,
                     "episodes": d.episodes,
                     "fps": d.fps,
+                    "format": d.format,
+                    "sizeBytes": d.size_bytes,
                 }
                 for d in found
             ]
@@ -3738,6 +3740,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
     # Reads the files a recording session has already closed, so it works on
     # the dataset a live session is recording into (its snapshot names it as
     # ``dataset``); the take in progress is not listed until it is saved.
+    # An MCAP recording answers the same routes (``recording.mcap.browser``),
+    # read-only, with each episode's file details under ``mcap``.
 
     @app.get("/api/datasets/episodes", response_model=None)
     async def get_dataset_episodes(repo_id: str) -> dict[str, Any] | JSONResponse:
@@ -3832,6 +3836,28 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         except ImportError as exc:
             return JSONResponse({"error": str(exc)}, status_code=501)
         return FileResponse(path, media_type="video/mp4")
+
+    @app.get("/api/datasets/mcap", response_model=None)
+    async def get_dataset_mcap(
+        repo_id: str, episode: int
+    ) -> FileResponse | JSONResponse:
+        """One MCAP episode's file, to download it (for Foxglove or a script)."""
+        from ..recording.dataset_browser import DatasetBrowseError, dataset_format
+        from ..recording.mcap.browser import episode_path
+
+        def _resolve() -> Path:
+            root = _dataset_root(repo_id)
+            if dataset_format(root) != "mcap":
+                raise DatasetBrowseError(f"{repo_id} is not an MCAP recording")
+            return episode_path(root, episode)
+
+        try:
+            path = await asyncio.to_thread(_resolve)
+        except DatasetBrowseError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        return FileResponse(
+            path, media_type="application/octet-stream", filename=path.name
+        )
 
     @app.put("/api/datasets/episodes/{episode}/task", response_model=None)
     async def put_episode_task(

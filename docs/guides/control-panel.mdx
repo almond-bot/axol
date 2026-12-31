@@ -707,6 +707,14 @@ The menu next to the scrub bar sets the playback rate: **15 fps** (the default),
 
 During a recording session, the page follows the dataset being recorded and selects each take once it is saved. You can review earlier takes and fix a mistyped task without stopping the session.
 
+### MCAP recordings
+
+A folder of [MCAP episodes](/operations/mcap) is listed with the LeRobot datasets, marked **MCAP**. Each file is one episode. The list shows when each episode was recorded and how big its file is. Pick an episode to play its cameras and check its robot data, as for a LeRobot episode.
+
+Beside the player, the page shows what the file holds: the task, the operator, the cameras with their size and frame rate, the video codec, the robot and software version, the episode metadata, and every topic with its message count. An episode saved as a failure is marked **Saved as failure**. Press **Download file** to save the `.mcap` file to your computer, for Foxglove or a script.
+
+MCAP files are not changed from the page, so there is no task editor. A file still being written, or cut short by a crash, is left out of the list and counted above it.
+
 ### Check an episode's robot data
 
 Under the videos, **Robot data** shows what the episode recorded, so you can check a teleop or Mantis take before you train on it. Everything follows the scrub bar. Click a chart to move to that moment.
@@ -717,6 +725,8 @@ Under the videos, **Robot data** shows what the episode recorded, so you can che
 - **Show commanded** adds what the robot was told to do, drawn see-through. A gap between the two lines is the arm lagging its command.
 
 Gripper poses are in the robot's frame, at the gripper mount. For a joint episode, the panel works them out from the recorded joints. The 3D view uses the Axol version set under **Axol settings → Robot**.
+
+For an MCAP episode, the charts and the 3D view use `/joint_states` and `/joint_command`, at about 60 samples per second. The checks count dropped samples in `/joint_states`.
 
 ## Pilot
 

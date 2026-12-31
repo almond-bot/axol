@@ -1,13 +1,14 @@
 import type { ReactNode } from "react"
 import { Link } from "react-router-dom"
 import { ArrowRight, CircleAlert, Database, Loader2, Plug, Square } from "lucide-react"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ElapsedTime, OperationIcon, StartupBar } from "@/components/operation-launcher"
 import type { HardwareNotice } from "@/lib/hardware-status"
 import { STATUS_DOT_CLASS, type StatusDot } from "@/lib/jelly-view"
 import type { CatalogEntry } from "@/lib/operation-catalog"
 import type { StartupView } from "@/lib/operation-progress"
-import type { DatasetInfo, OperationId } from "@/lib/supervisor"
+import { datasetFormat, type DatasetInfo, type OperationId } from "@/lib/supervisor"
 import { cn } from "@/lib/utils"
 
 /** The first thing on Home until the Host Computer is connected. */
@@ -200,6 +201,7 @@ export function RecentDatasets({ datasets }: { datasets: DatasetInfo[] }) {
                 <span className="min-w-0 flex-1 truncate font-mono text-sm text-white/80">
                   {d.repoId}
                 </span>
+                {datasetFormat(d) === "mcap" && <Badge variant="neutral">MCAP</Badge>}
                 {d.episodes != null && (
                   <span className="shrink-0 text-xs text-white/45">
                     {d.episodes} episode{d.episodes === 1 ? "" : "s"}

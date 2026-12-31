@@ -36,6 +36,7 @@ from .dataset_browser import (
     DatasetBrowseError,
     _find_episode_row,
     _load_info,
+    dataset_format,
 )
 
 SIDES = ("left", "right")
@@ -154,7 +155,15 @@ def to_json(value: Any) -> str:
 
 
 def read_episode_data(root: Path, episode_index: int) -> dict[str, Any]:
-    """One saved episode's state, actions, gripper poses and checks."""
+    """One saved episode's state, actions, gripper poses and checks.
+
+    An MCAP episode answers in the same shape from its ``/joint_states`` and
+    ``/joint_command`` messages (:func:`.mcap.browser.read_episode_data`).
+    """
+    if dataset_format(root) == "mcap":
+        from .mcap.browser import read_episode_data as read_mcap_episode_data
+
+        return read_mcap_episode_data(root, episode_index)
     import pyarrow.parquet as pq
 
     info = _load_info(root)
