@@ -94,6 +94,24 @@ def test_a_root_that_is_itself_a_dataset_is_listed_and_resolved(tmp_path: Path) 
     ]
 
 
+def test_a_root_with_no_name_is_never_listed_as_a_dataset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # ``Path(".").name`` is "": a plain folder scanned as ``.`` must not show
+    # up as a nameless dataset, and a dataset scanned as ``.`` is addressed
+    # by nothing the panel could send back.
+    monkeypatch.chdir(tmp_path)
+    inside = _dataset(tmp_path, "org/ds", 1, 30)
+
+    assert [(d.repo_id, d.root) for d in list_datasets(Path("."))] == [
+        ("org/ds", str(Path("org/ds")))
+    ]
+    assert inside.is_dir()
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "meta" / "info.json").write_text("{}")
+    assert [d.repo_id for d in list_datasets(Path("."))] == ["org/ds"]
+
+
 def test_an_mcap_root_that_is_itself_a_recording_is_listed(tmp_path: Path) -> None:
     root = tmp_path / "takes"
     root.mkdir()

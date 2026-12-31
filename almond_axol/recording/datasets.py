@@ -332,7 +332,7 @@ def dataset_dir(base: Path, repo_id: str) -> Path:
     lists it under, unless a real ``base/<base.name>`` dataset exists.
     """
     base = Path(base).expanduser()
-    if repo_id == base.name and is_any_dataset_dir(base):
+    if repo_id and repo_id == base.name and is_any_dataset_dir(base):
         child = base / repo_id
         if not is_any_dataset_dir(child):
             return base
@@ -426,7 +426,9 @@ def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetI
         return []
 
     found: list[DatasetInfo] = []
-    if dataset_dir(root, root.name) == root:
+    # ``root.name`` is empty for ``.`` or ``/``: such a root is never listed
+    # as a dataset itself.
+    if root.name and is_any_dataset_dir(root) and dataset_dir(root, root.name) == root:
         if is_dataset_dir(root):
             found.append(_lerobot_info(root, root.name))
         else:
