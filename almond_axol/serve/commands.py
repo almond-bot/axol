@@ -320,12 +320,92 @@ def _collect_dagger() -> type:
 # another size (the web form's showWhen).
 _OTHER_BOARD = {"key": "board.size", "equals": "Other size"}
 _CUSTOM_LIMITS = {"key": "pass_limits", "equals": "Custom"}
+_PASS_LIMIT_FIELDS: dict[str, dict[str, Any]] = {
+    # Form-only: shows the limits below. The command never sees it.
+    "pass_limits": {
+        "formOnly": True,
+        "type": "select",
+        "label": "Pass limits",
+        "help": "Standard uses Almond's limits. Custom changes them for "
+        "this run, and the result lists every limit you changed.",
+        "options": ["Standard", "Custom"],
+        "default": "Standard",
+    },
+    "checks.max_cad_mm": {
+        "label": "Distance from CAD (mm)",
+        "help": "How far each camera may sit from its place in the robot model.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+    "checks.max_cad_deg": {
+        "label": "Angle from CAD (degrees)",
+        "help": "How far each camera may turn from its angle in the robot model.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+    "checks.arm_translation_rmse_mm": {
+        "label": "Arm accuracy (mm)",
+        "help": "How far each arm's tool point may be, on average, from "
+        "where the head camera sees it.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+    "checks.arm_rotation_rmse_deg": {
+        "label": "Arm accuracy (degrees)",
+        "help": "How far each arm's tool point may turn, on average, from "
+        "what the head camera sees.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+    "checks.max_joint_offset_deg": {
+        "label": "Joint offset (degrees)",
+        "help": "The largest zero offset allowed on any arm joint. More "
+        "than this means the joint needs zeroing again.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+    "checks.max_arm_mount_deg": {
+        "label": "Arm mount turn (degrees)",
+        "help": "How far each arm may sit turned on the shoulder bar. More "
+        "than this means a loose or bent arm mount.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+    "checks.head_level_deg": {
+        "label": "Head camera level (degrees)",
+        "help": "How far the head camera may tilt from level by its own motion sensor.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+    "checks.median_px": {
+        "label": "Reprojection median (px)",
+        "help": "The typical error of each camera's view of the board.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+    "checks.p95_px": {
+        "label": "Reprojection p95 (px)",
+        "help": "The error that 95% of board corners stay under.",
+        "showWhen": _CUSTOM_LIMITS,
+    },
+}
 
 
 def _calibration_cameras() -> type:
     from ..cli.calibration_cameras import CameraCalibrationCmdConfig
 
     return CameraCalibrationCmdConfig
+
+
+def _calibration_cameras_recalculate() -> type:
+    from ..cli.calibration_cameras_recalculate import RecalculateCmdConfig
+
+    return RecalculateCmdConfig
+
+
+def _saved_calibration_suggestions() -> list[dict[str, Any]]:
+    """This robot's calibrations whose recordings are still saved, the last
+    measured first."""
+    from ..camera_calibration.file import REPORTS_DIR
+    from ..camera_calibration.saved import listed
+    from ..robot.identity import hub_serial
+
+    return [
+        {"value": item.calibration_id, "label": item.describe()}
+        for item in listed(REPORTS_DIR, hub_serial() or "")
+    ]
 
 
 def _calibration_resume_suggestions() -> list[dict[str, Any]]:
@@ -1100,69 +1180,32 @@ COMMANDS: dict[str, CommandDef] = {
                 "help": "Adds a step with the board in each parallel gripper, to line "
                 "up both arms with the head camera.",
             },
-            # Form-only: shows the limits below. The command never sees it.
-            "pass_limits": {
-                "formOnly": True,
-                "type": "select",
-                "label": "Pass limits",
-                "help": "Standard uses Almond's limits. Custom changes them for "
-                "this run, and the result lists every limit you changed.",
-                "options": ["Standard", "Custom"],
-                "default": "Standard",
-            },
-            "checks.max_cad_mm": {
-                "label": "Distance from CAD (mm)",
-                "help": "How far each camera may sit from its place in the robot "
-                "model.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
-            "checks.max_cad_deg": {
-                "label": "Angle from CAD (degrees)",
-                "help": "How far each camera may turn from its angle in the robot "
-                "model.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
-            "checks.arm_translation_rmse_mm": {
-                "label": "Arm accuracy (mm)",
-                "help": "How far each arm's tool point may be, on average, from "
-                "where the head camera sees it.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
-            "checks.arm_rotation_rmse_deg": {
-                "label": "Arm accuracy (degrees)",
-                "help": "How far each arm's tool point may turn, on average, from "
-                "what the head camera sees.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
-            "checks.max_joint_offset_deg": {
-                "label": "Joint offset (degrees)",
-                "help": "The largest zero offset allowed on any arm joint. More "
-                "than this means the joint needs zeroing again.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
-            "checks.max_arm_mount_deg": {
-                "label": "Arm mount turn (degrees)",
-                "help": "How far each arm may sit turned on the shoulder bar. More "
-                "than this means a loose or bent arm mount.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
-            "checks.head_level_deg": {
-                "label": "Head camera level (degrees)",
-                "help": "How far the head camera may tilt from level by its own "
-                "motion sensor.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
-            "checks.median_px": {
-                "label": "Reprojection median (px)",
-                "help": "The typical error of each camera's view of the board.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
-            "checks.p95_px": {
-                "label": "Reprojection p95 (px)",
-                "help": "The error that 95% of board corners stay under.",
-                "showWhen": _CUSTOM_LIMITS,
-            },
+            **_PASS_LIMIT_FIELDS,
             "web_prompts": {},
+        },
+    ),
+    # Reads saved files only: no CAN bus, no motors, no cameras.
+    "calibration.cameras-recalculate": CommandDef(
+        "calibration.cameras-recalculate",
+        "calibration.cameras-recalculate",
+        "Recalculate cameras",
+        "Calculate the camera calibration again from recordings you already made. "
+        "Use it after a software update that changes the calibration. Nothing "
+        "moves, and you don't need the board.",
+        "Diagnostics",
+        "draccus",
+        _calibration_cameras_recalculate,
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="calibration",
+        field_suggestions={"calibration": _saved_calibration_suggestions},
+        form_fields={
+            "calibration": {
+                "label": "Calibration",
+                "help": "The calibration to calculate again. Leave it empty to use "
+                "the last one you recorded.",
+            },
+            **_PASS_LIMIT_FIELDS,
         },
     ),
     "lift.home": CommandDef(

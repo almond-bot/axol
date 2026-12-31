@@ -141,6 +141,11 @@ _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
         "calibration_cameras",
         "Measure where the head and wrist cameras sit, for MCAP recordings.",
     ),
+    "calibration.cameras-recalculate": (
+        "calibration_cameras_recalculate",
+        "Calculate the camera calibration again from its saved recordings, "
+        "without the robot moving.",
+    ),
     "waypoints": (
         "waypoints",
         "Teach waypoints by hand, then replay them as straight-line moves.",

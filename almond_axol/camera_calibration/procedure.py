@@ -186,6 +186,8 @@ class SessionResult:
     arm_accuracy: dict[str, Any] = field(default_factory=dict)
     # A failed run that replaced a saved passing calibration: that one's ID.
     replaced: str | None = None
+    # A failed run that left a saved passing calibration in use: that one's ID.
+    kept: str | None = None
 
 
 def tool_points(tree: Any, gripper: str) -> dict[str, tuple[str, np.ndarray]]:
@@ -528,18 +530,24 @@ def run(
     progress: Callable[[str], None] = print,
     keep_recordings: bool = False,
     stance: np.ndarray | None = None,
+    measured: tuple[str, str] | None = None,
+    keep_passing: bool = False,
 ) -> SessionResult:
     """Fit A, lock it, check B, write the package and the calibration file.
 
-    A failed calibration is written too (its file says ``fail``), unless the
-    file at ``calibration_path`` already holds a usable passing calibration for
-    this robot, which it keeps.
+    A failed calibration is written too (its file says ``fail``). With
+    ``keep_passing`` it isn't when the file at ``calibration_path`` already
+    holds a usable passing calibration for this robot.
 
     ``keep_recordings`` leaves the recordings where they are (they belong to
     another package); otherwise they are moved into this one.
 
     Each recording is leveled on the stance saved with it (``stance.py``);
     ``stance`` stands in for a recording saved without one.
+
+    ``measured`` is ``(calibrated_at, due_at)`` of the calibration these
+    recordings were made for, when it is calculated again. The date says which
+    arm zeroing the calibration belongs to, so it stays the measurement's.
     """
     limits = limits or ProcedureLimits()
     now = datetime.now(UTC).replace(microsecond=0)
@@ -548,6 +556,9 @@ def run(
     folder.mkdir(parents=True, exist_ok=False)
     calibrated_at = utc_text(now)
     due_at = due_after(calibrated_at, valid_days)
+    if measured is not None:
+        calibrated_at = measured[0] or calibrated_at
+        due_at = measured[1]
 
     progress("Reading Recording A")
     rec_a = read(path_a, board, arm_joints=dict(arm_joints), progress=progress)
@@ -957,7 +968,10 @@ def run(
     write_json(folder / "package.json", package)
     written = None
     replaced = None
-    if entries and calibration_path is not None:
+    kept = None
+    if keep_passing and not passed and calibration_path is not None:
+        kept = _saved_pass(calibration_path, robot_serial)
+    if entries and calibration_path is not None and kept is None:
         replaced = None if passed else _saved_pass(calibration_path, robot_serial)
         written = write(doc, calibration_path)
         if passed and head_depth is not None:
@@ -978,6 +992,7 @@ def run(
         offsets_a,
         accuracy,
         replaced,
+        kept,
     )
 
 
@@ -1155,6 +1170,8 @@ def report(result: SessionResult) -> list[str]:
             f"{result.intrinsics.get('result', 'FAIL')}."
         )
     lines.append(f"Evidence package: {result.package}")
+    if result.kept is not None:
+        lines.append(f"The passing calibration {result.kept} stays in use.")
     if result.file is not None and result.passed:
         lines.append(f"Saved the calibration to {result.file}.")
     elif result.file is not None:

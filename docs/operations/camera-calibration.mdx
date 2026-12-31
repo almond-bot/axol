@@ -225,9 +225,32 @@ It also refuses to record Recording B when Recording A is more than 24 hours old
 
 Each recording takes about 16 GB of disk space, so the robot keeps the recordings of one stopped run only. A run that starts over deletes them when it saves its own Recording A. Until then, you can still continue the last run.
 
-### Check saved recordings again
+## Recalculate from saved recordings
 
-You can also check two saved recordings by hand. The run prints the folder they're in ("Both recordings are saved in …"). On the robot, run this with that folder and the same board settings as the run:
+Every finished calibration keeps its two recordings. After a software update that changes how the calibration is calculated, you can calculate it again from them. The robot doesn't move, and you don't need the board.
+
+1. Open **Recalculate cameras**, next to **Calibrate cameras**.
+2. Leave **Calibration** empty to use the last one you recorded, or pick another from the list. The list shows each calibration's date, board and result.
+3. Press **Run**.
+
+On the command line, run:
+
+```bash
+sudo axol calibration.cameras-recalculate
+```
+
+To pick a calibration, add `--calibration <calibration-id>`.
+
+- If the result passes, it replaces the calibration in use. Teleop uses it the next time it starts.
+- If the result fails, a passing calibration stays in use.
+- The result keeps the date of the recordings, and their expiry date if they have one. An expired calibration can't be calculated again.
+- Each result gets its own evidence package. It shares the recordings, so it uses little disk space.
+
+Run **Calibrate cameras** instead when a camera was moved, remounted or replaced, or an arm was zeroed again. The saved recordings show the robot as it was.
+
+### Check a stopped run's recordings
+
+You can also check the two recordings of a run that stopped before its result. The run prints the folder they're in ("Both recordings are saved in …"). On the robot, run this with that folder and the same board settings as the run:
 
 ```bash
 sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --board.size "12 x 9 squares, 30 mm"
@@ -235,7 +258,7 @@ sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --boar
 
 For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration the same way the run does.
 
-`--recordings` also takes a finished run's evidence package folder, for example to check a run again with a changed limit. That package keeps its recordings, and the new package shares them without using more disk space.
+`--recordings` also takes a finished run's evidence package folder. A result that fails then replaces the calibration in use, so use **Recalculate cameras** for a finished run.
 
 ## Read the result
 
@@ -293,7 +316,7 @@ On the command line, change any limit with `--checks.<name>`. For example:
 
 The reprojection RMS and the head camera's epipolar residual are always reported, not judged.
 
-The tool saves every calibration to `~/.almond/camera_calibration.json`, replacing the one saved before. A failed calibration is saved too, marked as failed:
+**Calibrate cameras** saves every calibration to `~/.almond/camera_calibration.json`, replacing the one saved before. A failed calibration is saved too, marked as failed:
 
 - Data collection uses it only when **Allow failed camera calibration** is on (`--allow_failed_camera_calibration true`). See [Camera mounts](/operations/mcap#camera-mounts).
 - With that setting off, recordings place the cameras from CAD until a calibration passes, even if the one it replaced had passed.

@@ -89,6 +89,15 @@ describe("calibrationTools", () => {
     ])
   })
 
+  it("lists the recalculation after the camera calibration", () => {
+    const withAgain = [spec("calibration.cameras-recalculate"), ...commands]
+    expect(calibrationTools(withAgain, { onJelly: false }).map((e) => e.spec.id)).toEqual([
+      "tune.factory",
+      "calibration.cameras",
+      "calibration.cameras-recalculate",
+    ])
+  })
+
   it("leaves the lift out without Jelly", () => {
     expect(calibrationTools(commands, { onJelly: false }).map((e) => e.spec.id)).toEqual([
       "tune.factory",
