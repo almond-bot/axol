@@ -128,7 +128,7 @@ axol tune.factory --raw-dir ~/factory-raw   # keep the raw sweeps too
 axol tune.factory --profile standard  # the quicker sweep
 ```
 
-## calibration.push
+## calibration.push {#calibration-push}
 
 Uploads this computer's calibration file (`~/.almond/calibration.json`) under the robot's ID. Turn on both arms first, so that Axol can read the ID from its motors. It merges with what is already stored: a value this computer has replaces the stored one, and every other value is kept.
 
@@ -139,7 +139,7 @@ axol calibration.push --dry-run
 axol calibration.push
 ```
 
-## calibration.pull
+## calibration.pull {#calibration-pull}
 
 Downloads a robot's uploaded calibration into `~/.almond/factory_calibration.json`. This includes friction, link masses and centers of mass, so a custom gripper's weight comes along. It needs no key. [`can.setup`](/cli/can-setup) runs it at the end, so a new computer gets its robot's calibration during setup. Run it by hand to refresh:
 
