@@ -132,7 +132,7 @@ class HeldClearance:
                 pts[:, None, :] - inner._box_pos[None],  # noqa: SLF001
             )
             out = np.maximum(np.abs(local) - inner._box_half[None], 0.0)  # noqa: SLF001
-            gaps = np.linalg.norm(out, axis=2).min(axis=0)
+            gaps = np.linalg.norm(out, axis=2).min(axis=0) - inner._box_round  # noqa: SLF001
             need = np.where(self.head, BOARD_HEAD_M, BOARD_BODY_M)
             worst = min(worst, float((gaps - need).min()))
         for centres, radii, need in (
@@ -355,7 +355,7 @@ def agreement(
             q = {n: v + rig.offsets.get(n, 0.0) for n, v in frame.joints.items()}
             grip = fk_turned(rig.tree, "root", link, q, rig.arm_mounts, rig.joint_axes)
             groups.setdefault(frame.placement, []).append(
-                (grip, rig.mounts["head"] @ seen)
+                (grip, rig.camera("head_left", frame.joints) @ seen)
             )
         off, turned = [], []
         for pairs in groups.values():

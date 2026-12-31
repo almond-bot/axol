@@ -7,7 +7,8 @@ robot's ``root`` frame:
 
 - a wrist camera's mount is the arm's last link (``<side>_w2``), whose pose
   comes from the joint readings and the URDF;
-- the head camera's mount is ``root`` itself.
+- the head camera's mount is ``root`` itself, or the last link of the
+  motorized head, posed by the head's own readings (``head.py``).
 
 The unknowns are each camera's pose in its mount and each placement's pose in
 ``root``. One least-squares solve over every view finds them all by
@@ -127,7 +128,11 @@ class CameraSpec:
     cad: np.ndarray  # CAD pose of ``frame`` in ``mount`` (4x4)
     lens: Lens
     serial: int | None = None
-    moves: bool = True  # False for a camera fixed to root (the head)
+    # False for the head camera: no arm carries it.
+    moves: bool = True
+    # How far (mm, degrees) the result may be from ``cad``, when Limits'
+    # numbers don't fit this camera.
+    cad_limits: tuple[float, float] | None = None
 
 
 @dataclass
@@ -775,7 +780,9 @@ def solve(
         tilts.update(state.tilts)
     for key, spec in specs.items():
         seen = [
-            placements[v.placement] @ np.linalg.inv(board_in_camera[id(v)])
+            np.linalg.inv(v.mount_pose)
+            @ placements[v.placement]
+            @ np.linalg.inv(board_in_camera[id(v)])
             for v in used
             if v.camera == key and not spec.moves and v.held is None
         ]
@@ -865,14 +872,15 @@ def solve(
                 f"reprojection error {result.rms_px:.2f} px is above "
                 f"{limits.max_rms_px:g} px"
             )
-        if (
-            result.change_mm > limits.max_change_mm
-            or result.change_deg > limits.max_change_deg
-        ):
+        max_mm, max_deg = spec.cad_limits or (
+            limits.max_change_mm,
+            limits.max_change_deg,
+        )
+        if result.change_mm > max_mm or result.change_deg > max_deg:
             result.problems.append(
                 f"{result.change_mm:.0f} mm and {result.change_deg:.1f} degrees from "
-                f"CAD, more than {limits.max_change_mm:g} mm or "
-                f"{limits.max_change_deg:g} degrees. Check the camera mount is tight"
+                f"CAD, more than {max_mm:g} mm or "
+                f"{max_deg:g} degrees. Check the camera mount is tight"
             )
         if spec.moves:
             result.turn_deg = rotation_spread([v.mount_pose[:3, :3] for v in mine])

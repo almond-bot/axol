@@ -757,6 +757,10 @@ async def _parked_jelly(say: Callable[[str], None]):
         ) from exc
 
 
+# How often the motorized head's readings go to the recorder (s).
+_HEAD_PERIOD_S = 0.02
+
+
 class BoardSizeError(StopRun):
     """The board on the table doesn't match the board's settings."""
 
@@ -1298,8 +1302,11 @@ class RobotSession:
         limits: ProcedureLimits | None = None,
         saved: set[str] | None = None,
         on_saved: Callable[[str], None] | None = None,
+        motor_head: Any = None,
     ) -> None:
         self.web_prompts = web_prompts
+        # The running motorized head, held still for the run (None: fixed).
+        self.motor_head = motor_head
         # The checks the recordings must pass: each wrist camera's views are
         # counted as they come, against these.
         self.limits = limits or ProcedureLimits()
@@ -1361,7 +1368,6 @@ class RobotSession:
         self.work = work
         self.say = say
         self.arms = _Arms(robot, solver, plan)
-        self.head_in_root = tree.fk("root", "head_camera_left_optical", {})
         self.camera_in_gripper = {
             side: tree.fk(f"{side}_gripper", f"{side}_wrist_camera_optical", {})
             for side in _SIDES
@@ -1389,6 +1395,26 @@ class RobotSession:
             await _ask_web(text, button)
         else:
             await _ask(f"{text} Press Enter to {button.lower()}. ")
+
+    @property
+    def head_in_root(self) -> np.ndarray:
+        """The head camera in root by the robot model, where the head looks."""
+        joints = {} if self.motor_head is None else self.motor_head.joints()
+        return self.tree.fk("root", "head_camera_left_optical", joints)
+
+    def _check_motor_head(self) -> None:
+        """Stop the run when the motorized head let go: its camera moved.
+
+        Raises:
+            StopRun: The head stopped.
+        """
+        if self.motor_head is None or self.motor_head.running:
+            return
+        why = self.motor_head.fault or "It gave no reason."
+        raise StopRun(
+            f"The head stopped: {why} This recording wasn't saved.",
+            f"The head stopped: {why}",
+        )
 
     def _sides(self) -> list[str]:
         return [side for side in _SIDES if getattr(self.robot, side) is not None]
@@ -2713,7 +2739,9 @@ class RobotSession:
 
         Raises:
             RecordingFailed: The recorder reported a capture error.
+            StopRun: The motorized head stopped.
         """
+        self._check_motor_head()
         poll = getattr(self.recorder, "poll_capture_error", None)
         if self._recording is None or not callable(poll):
             return
@@ -2770,6 +2798,7 @@ class RobotSession:
                 await self._held_phase(phases)
             if wall:
                 await self._wall_phase(placements + 1, wall, phases, first=label == "A")
+            self._check_motor_head()
         except BaseException:
             # Already stopping (a Stop, an error, a contact): the recorder and
             # relay may be gone too, and their errors mustn't hide why.
@@ -2938,6 +2967,21 @@ def _pin_to_control_core() -> Callable[[], None]:
     return restore
 
 
+async def _publish_head(recorder: Any, head: Any) -> None:
+    """Send the motorized head's readings to the recorder until cancelled, as
+    Collect data's control loop does (``/head/joint_states`` and ``/tf``)."""
+    from ..recording.mcap.rings import pack_tick
+
+    offset = time.perf_counter() - time.monotonic()
+    while True:
+        recorder.publish(
+            pack_tick(None, head=head, perf_minus_monotonic=offset),
+            {},
+            time.perf_counter(),
+        )
+        await asyncio.sleep(_HEAD_PERIOD_S)
+
+
 async def run_robot_session(
     cfg: Any,
     board: Board,
@@ -2947,10 +2991,28 @@ async def run_robot_session(
 ) -> Any:
     """Record A and B on this robot and run the procedure on them.
 
+    See :func:`_run_robot_session`. A motorized head is held still, looking at
+    the table, until both recordings are made.
+    """
+    with contextlib.ExitStack() as holding:
+        return await _run_robot_session(cfg, board, holding, plan=plan, say=say)
+
+
+async def _run_robot_session(
+    cfg: Any,
+    board: Board,
+    holding: contextlib.ExitStack,
+    *,
+    plan: RobotPlan | None = None,
+    say: Callable[[str], None] = print,
+) -> Any:
+    """Record A and B on this robot and run the procedure on them.
+
     ``cfg`` is the calibration command's config (arms, kinematics, output
     paths, limits). With ``cfg.resume``, the last run that stopped is
     continued (see :mod:`.resume`): only Recording B is recorded, or, with
-    both saved, they are only checked.
+    both saved, they are only checked. ``holding`` releases the motorized head
+    this starts.
     """
     from ..cli.collect_data import (
         _start_mcap_recorder,
@@ -2961,12 +3023,15 @@ async def run_robot_session(
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
+    from ..robot.head import HeadError
+    from ..robot.head_presence import attached
     from ..robot.identity import hub_serial
     from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..synthetic.motion import ArmKinematics
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
     from . import resume
+    from .head import looking_down
 
     plan = plan or RobotPlan(
         wall=bool(getattr(cfg, "wall", False)),
@@ -3010,6 +3075,19 @@ async def run_robot_session(
             "The gripper step needs the parallel gripper on both arms. Turn off "
             "Gripper step, then run the calibration again."
         )
+    if plan.held and attached():
+        raise StopRun(
+            "The gripper step doesn't work with the motorized head. It needs the "
+            "head camera's exact place in the robot model. Turn off Gripper step, "
+            "then run the calibration again.",
+            "The gripper step doesn't work with the motorized head.",
+        )
+    try:
+        motor_head = holding.enter_context(looking_down())
+    except HeadError as exc:
+        raise StopRun(str(exc), str(exc)) from exc
+    if motor_head is not None:
+        say("The head looks down at the table and stays there for the whole run.")
     collect.robot_config.apply_detected_stereo(stereo_serials())
     codec = collect.mcap_video_codec
     say(f"Image mode: {collect.dataset_resolution} at {collect.fps} fps, {codec}.")
@@ -3100,7 +3178,7 @@ async def run_robot_session(
         recorder = _start_mcap_recorder(
             collect,
             SimpleNamespace(axol=robot),
-            SimpleNamespace(jelly=None),
+            SimpleNamespace(jelly=None, head=motor_head),
             relay,
             expected,
             work,
@@ -3148,6 +3226,7 @@ async def run_robot_session(
     # stays on the control core, off the cores the recorder and the cameras
     # need. The relay, the recorder and the motor core set their own.
     restore_cores = _pin_to_control_core()
+    publishing: asyncio.Task[None] | None = None
     try:
         async with _parked_jelly(say), robot:
             robot.reset_command_state()
@@ -3171,7 +3250,10 @@ async def run_robot_session(
                 limits=getattr(cfg, "checks", None),
                 saved=set(resume.saved(work)),
                 on_saved=on_saved,
+                motor_head=motor_head,
             )
+            if motor_head is not None:
+                publishing = asyncio.create_task(_publish_head(recorder, motor_head))
             session.resume_within_h = hours
             # The panel's Stop is a SIGINT. asyncio's handler cancels the run;
             # note it first, so an error raised on the way out (the camera
@@ -3189,10 +3271,14 @@ async def run_robot_session(
             finally:
                 signal.signal(signal.SIGINT, previous)
     finally:
+        if publishing is not None:
+            publishing.cancel()
         try:
             recorder.close()
             relay.shutdown()
             restore_cores()
+            # The arms are off. The check that follows doesn't need the head.
+            holding.close()
         finally:
             # A run that saved nothing leaves nothing behind.
             resume.discard_if_unsaved(work)
@@ -3276,7 +3362,7 @@ def solve_recordings(
     from ..robot.identity import hub_serial
     from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from . import resume
-    from .procedure import run
+    from .procedure import WrongHeadError, run
 
     folder = Path(folder).expanduser()
     # A run's session file says which file is which recording.
@@ -3317,24 +3403,27 @@ def solve_recordings(
                 "The lidar gave no steady reading of how the robot stands. "
                 "Checking the recordings with the robot taken as standing straight."
             )
-    result = run(
-        paths[-2],
-        paths[-1],
-        board=board,
-        tree=tree,
-        arm_joints=arm_joints,
-        robot_serial=hub_serial() or "",
-        packages=Path(cfg.packages).expanduser(),
-        calibration_path=Path(cfg.output).expanduser(),
-        limits=cfg.checks,
-        valid_days=cfg.valid_days,
-        identity={
-            "image_mode_setting": f"{collect.dataset_resolution} {collect.fps} fps {codec}"
-        },
-        progress=say,
-        keep_recordings=keep,
-        stance=stance,
-    )
+    try:
+        result = run(
+            paths[-2],
+            paths[-1],
+            board=board,
+            tree=tree,
+            arm_joints=arm_joints,
+            robot_serial=hub_serial() or "",
+            packages=Path(cfg.packages).expanduser(),
+            calibration_path=Path(cfg.output).expanduser(),
+            limits=cfg.checks,
+            valid_days=cfg.valid_days,
+            identity={
+                "image_mode_setting": f"{collect.dataset_resolution} {collect.fps} fps {codec}"
+            },
+            progress=say,
+            keep_recordings=keep,
+            stance=stance,
+        )
+    except WrongHeadError as exc:
+        raise StopRun(str(exc), str(exc)) from exc
     if not keep and resume.load(folder) is not None:
         # The recordings are in the evidence package now.
         resume.discard(folder)

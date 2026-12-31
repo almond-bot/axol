@@ -302,7 +302,7 @@ def test_round_trip_through_the_calibration_solver(home: Path) -> None:
     through the calibration solver, then built into the model: FK of every
     camera frame at the reported joints is where the camera really is."""
     import tests.test_calibration_procedure as procedure
-    from almond_axol.camera_calibration.procedure import _FRAMES, _MOUNTS, fit
+    from almond_axol.camera_calibration.procedure import _FRAMES, fit, mounts_for
 
     rig = procedure.ProcedureTest
     rig.setUpClass()
@@ -314,7 +314,7 @@ def test_round_trip_through_the_calibration_solver(home: Path) -> None:
         calibrated_at="2026-12-01T18:15:00Z",
         status="pass",
         transforms=[
-            transform_entry(_MOUNTS[key], _FRAMES[key], pose)
+            transform_entry(mounts_for(tree)[key], _FRAMES[key], pose)
             for key, pose in mounts.items()
         ],
         joint_offsets_rad=dict(solution.joint_offsets),
@@ -331,7 +331,7 @@ def test_round_trip_through_the_calibration_solver(home: Path) -> None:
         for frame in rig.offset_recording.frames[key]:
             q = dict(frame.joints)
             true_q = {n: v + offsets.get(n, 0.0) for n, v in q.items()}
-            want = tree.fk("root", _MOUNTS[key], true_q) @ truth[key]
+            want = tree.fk("root", mounts_for(tree)[key], true_q) @ truth[key]
             got = calibrated_tree.fk("root", _FRAMES[key], q)
             worst_mm = max(worst_mm, _mm(want, got))
             worst_deg = max(worst_deg, _deg(want, got))
@@ -344,7 +344,7 @@ def test_round_trip_through_the_calibration_solver(home: Path) -> None:
         }
         true_q = {n: v + offsets.get(n, 0.0) for n, v in q.items()}
         for key in ("left_wrist", "right_wrist"):
-            want = tree.fk("root", _MOUNTS[key], true_q) @ truth[key]
+            want = tree.fk("root", mounts_for(tree)[key], true_q) @ truth[key]
             got = calibrated_tree.fk("root", _FRAMES[key], q)
             worst_mm = max(worst_mm, _mm(want, got))
             worst_deg = max(worst_deg, _deg(want, got))

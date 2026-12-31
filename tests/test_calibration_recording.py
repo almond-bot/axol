@@ -240,6 +240,32 @@ class RecordingReaderTest(unittest.TestCase):
         self.assertIsNotNone(ref.stereo)
         self.assertEqual(set(ref.lenses), {"head_left", "head_right", "left_wrist"})
 
+    def test_the_motorized_heads_angles_ride_with_the_arms(self) -> None:
+        """They are read the same through the index and without it."""
+        real = messages.joint_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            write = writer.EpisodeFile.write
+
+            def both(file, topic, schema, data, stamp) -> None:
+                write(file, topic, schema, data, stamp)
+                if topic == "/joint_states":
+                    t = (stamp - _ns(0.0)) / 1e9
+                    names = ["head_pan_0", "head_tilt_0"]
+                    head = real(stamp, names, [0.01 * t, -0.8])
+                    write(file, rec.HEAD_STATES, schema, head, stamp)
+
+            with patch.object(writer.EpisodeFile, "write", both):
+                path = write_recording(Path(tmp) / "head.mcap", self.board)
+            out = read(path, self.board, arm_joints=ARM, workers=0)
+            self.assert_same(out, _reference(path, self.board))
+        frames = [f for fs in out.frames.values() for f in fs]
+        self.assertTrue(frames)
+        for frame in frames:
+            t = (frame.stamp_ns - _ns(0.0)) / 1e9
+            self.assertAlmostEqual(frame.joints["head_pan_0"], 0.01 * t, places=6)
+            self.assertAlmostEqual(frame.joints["head_tilt_0"], -0.8)
+
     def test_in_process(self) -> None:
         self.assert_same(
             read(self.path, self.board, arm_joints=ARM, workers=0), self.reference

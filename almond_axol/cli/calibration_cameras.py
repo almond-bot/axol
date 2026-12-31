@@ -36,9 +36,7 @@ run without the robot (it writes nothing unless ``--save_from_report true``).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -212,7 +210,18 @@ def _open_cameras(
     return feeds, devices
 
 
-def _run(cfg: CameraCalibrationCmdConfig) -> None:
+def _run_by_hand(cfg: CameraCalibrationCmdConfig) -> None:
+    from ..camera_calibration.head import looking_down
+    from ..robot.head import HeadError
+
+    try:
+        with looking_down() as motor_head:
+            _run(cfg, motor_head)
+    except HeadError as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def _run(cfg: CameraCalibrationCmdConfig, motor_head: Any = None) -> None:
     from ..camera_calibration.board import Board
     from ..camera_calibration.session import (
         LiveSession,
@@ -275,6 +284,7 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
                 side: urdf_arm_joint_names(is_left=side == "left")
                 for side in ("left", "right")
             },
+            motor_head,
         )
         robot = Axol(
             config=cfg.axol,
@@ -396,42 +406,6 @@ def _run_sim(cfg: CameraCalibrationCmdConfig) -> None:
         print(line)
 
 
-def _refuse_motorized_head() -> None:
-    """The full procedure measures the board on a table 40 cm away, which the
-    head camera can't see with the head straight ahead, and the file has no
-    place for another angle. Say so before anything moves."""
-    from ..robot.head_presence import attached
-
-    if attached():
-        raise SystemExit(
-            "Camera calibration doesn't support the motorized head yet. Looking "
-            "straight ahead, its camera can't see the board on the table. The "
-            "calibration already on this robot stays in use."
-        )
-
-
-@contextlib.contextmanager
-def _head_held_straight() -> Iterator[None]:
-    """Hold the motorized head straight ahead for the quick check by hand, so
-    its camera is where the model has it. Does nothing on a robot without one.
-    """
-    from ..robot.head import HeadConfig, hold_straight_ahead, release
-    from ..robot.head_presence import attached
-
-    head = None
-    if attached():
-        head = hold_straight_ahead(HeadConfig())
-        if head is None:
-            raise SystemExit(
-                "The head can't be held still, so its camera can't be checked. "
-                "Check the message above, then try again."
-            )
-    try:
-        yield
-    finally:
-        release(head)
-
-
 def main(argv: list[str]) -> None:
     cfg = parse(CameraCalibrationCmdConfig, argv, fallback_overlay=_settings_overlay())
     logging.basicConfig(level=getattr(logging, cfg.log_level), force=True)
@@ -463,10 +437,8 @@ def main(argv: list[str]) -> None:
         )
     try:
         if cfg.hand_guided:
-            with _head_held_straight():
-                _run(cfg)
+            _run_by_hand(cfg)
         else:
-            _refuse_motorized_head()
             _run_procedure(cfg)
     except KeyboardInterrupt:
         print("\nStopped. Nothing was saved.")

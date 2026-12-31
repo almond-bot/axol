@@ -21,7 +21,12 @@ Each calibration records which [joint zeroing](/cli/motor-set-zero-pos#zeroing-r
 - For the [gripper step](#the-gripper-step): tape that holds the board to the gripper.
 - About 30 minutes. The wall step and the gripper step add about 10 minutes each.
 
-The full calibration doesn't support the motorized head yet: with the head straight ahead, its camera can't see the board on the table.
+If Axol has the motorized head:
+
+- [Zero the head](/cli/motor-set-zero-pos#motorized-head) first. Calibrate the cameras again after you zero it again.
+- When the run starts, the head turns to look down at the table. It stays there until both recordings are made, then turns back. Keep your hands away from it.
+- If the head stops during the run, the run stops too. Check the head's power and cable, then run it again.
+- The [gripper step](#the-gripper-step) doesn't work with the motorized head.
 
 ## The board
 
@@ -109,7 +114,7 @@ Keep your hands and body out of the head camera's view of the board while the ar
 
 ### The gripper step
 
-The gripper step lines up both arms with the head camera. Turn it on when the fingertips don't land where the head camera sees an item, or when the two arms end at different heights for the same target. Turn on **Gripper step** before you press **Run**. On the command line, add `--gripper true`. It needs the parallel gripper on both arms.
+The gripper step lines up both arms with the head camera. Turn it on when the fingertips don't land where the head camera sees an item, or when the two arms end at different heights for the same target. Turn on **Gripper step** before you press **Run**. On the command line, add `--gripper true`. It needs the parallel gripper on both arms. It doesn't work with the motorized head.
 
 The step takes the head camera to sit where it does in the robot model. Check that its mount is tight and straight first. Use the smallest rigid board you have, because it gives the arms more room.
 
@@ -249,7 +254,7 @@ A calibration passes only if every check passes:
 | Views where both eyes see the board, in A and in B | 10 or more each | Head camera |
 | Cross-camera error, median and 95th percentile | 1.5 px and 5 px or less | Head camera |
 | Repeatability of the transform between the two eyes, A against B | 0.5 degrees, 2.5 mm and 2% of the baseline or less | Head camera |
-| Distance from CAD | 25 mm and 6 degrees or less | Each camera |
+| Distance from CAD | 25 mm and 6 degrees or less. 60 mm and 15 degrees or less for the camera in the motorized head | Each camera |
 | [Joint offset](#joint-offsets) | 5 degrees or less | Each fitted arm joint |
 | [Arm mount](#arm-mounts) | 8 degrees or less | Each arm |
 | [Head camera level](#level-and-reach-check) | 0.75 degrees or less from its IMU, or 1.5 degrees or less with the gripper step | Head camera |
@@ -412,7 +417,7 @@ Teleop leaves part of a calibration out in these cases:
 | An arm mount turns the arm over 8 degrees | Leaves out that arm's mount, joint offsets and wrist camera position. | Check the arm's mounting bolts, then calibrate again. |
 | A joint axis is tilted over 3 degrees | Leaves out that arm's mount, joint offsets, joint axes and wrist camera position. | Calibrate the cameras again. |
 | An arm's accuracy is over 10 mm or 5 degrees | Leaves out that arm's joint offsets and wrist camera position. | Check that the wrist camera mount and the gripper are tight, then calibrate again. |
-| A camera is more than 25 mm or 6 degrees from CAD | Leaves that camera at its CAD position. | Check the camera mount is tight, then calibrate again. |
+| A camera is more than 25 mm or 6 degrees from CAD (60 mm or 15 degrees in the motorized head) | Leaves that camera at its CAD position. | Check the camera mount is tight, then calibrate again. |
 | A camera was swapped after calibrating | Leaves that camera at its CAD position. | Calibrate the cameras again. |
 
 Teleop doesn't use the file at all in these cases:
@@ -446,7 +451,7 @@ The sim run takes about 40 minutes on an 8-core computer, most of it rendering v
 
 ## Quick check by hand
 
-`axol calibration.cameras --hand_guided true` is a shorter session without the two recordings or an evidence package. The arms go limp, and you move each wrist camera around the board by hand. It saves a calibration when every camera passes its own checks: enough views, an average error of 3 px or less, and within 25 mm and 6 degrees of CAD. Every run keeps a report folder, `~/.almond/camera_calibration/run-<time>/`, and `--from_report <folder>` solves a saved run again without the robot.
+`axol calibration.cameras --hand_guided true` is a shorter session without the two recordings or an evidence package. The arms go limp, and you move each wrist camera around the board by hand. It saves a calibration when every camera passes its own checks: enough views, an average error of 3 px or less, and within 25 mm and 6 degrees of CAD (60 mm and 15 degrees in the motorized head). Every run keeps a report folder, `~/.almond/camera_calibration/run-<time>/`, and `--from_report <folder>` solves a saved run again without the robot.
 
 ## Use your own calibration
 

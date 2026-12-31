@@ -60,6 +60,8 @@ CAMERAS = {
     "left_wrist": "/wrist/left",
     "right_wrist": "/wrist/right",
 }
+# The motorized head's readings, on a robot that has one.
+HEAD_STATES = "/head/joint_states"
 # An arm is still when no joint moves faster than this (rad/s), measured
 # over _SPEED_SPAN_S so encoder noise doesn't count as motion ...
 _STILL_RAD_S = 0.02
@@ -696,6 +698,7 @@ class _Scan:
     stamps: dict[str, np.ndarray]
     infos: dict[str, Any]
     joints: _JointStates
+    head: _JointStates
     stereo: np.ndarray | None
     # Each wrist/head IMU's (log time, ax, ay, az, |gyro|) and frame id, and
     # every static transform's (parent, rotation), for the up finder.
@@ -712,7 +715,7 @@ def _scan(
     topic_camera: dict[str, str],
     info_camera: dict[str, str],
 ) -> _Scan:
-    joints = _JointStates()
+    joints, head = _JointStates(), _JointStates()
     infos: dict[str, Any] = {}
     stereo = None
     imu_camera = {topic: key for key, topic in IMUS.items()}
@@ -735,14 +738,21 @@ def _scan(
 
     def done(stamps: dict[str, np.ndarray]) -> _Scan:
         return _Scan(
-            stamps, infos, joints, stereo, dict(imu_samples), imu_frames, statics
+            stamps, infos, joints, head, stereo, dict(imu_samples), imu_frames, statics
         )
 
     if index is None:
         frame_times: dict[str, list[int]] = defaultdict(list)
         for topic, message, decoder in _messages(
             path,
-            [*topic_camera, *info_camera, "/joint_states", "/tf_static", *imu_camera],
+            [
+                *topic_camera,
+                *info_camera,
+                "/joint_states",
+                HEAD_STATES,
+                "/tf_static",
+                *imu_camera,
+            ],
         ):
             if topic in topic_camera:
                 frame_times[topic_camera[topic]].append(message.log_time)
@@ -750,6 +760,8 @@ def _scan(
                 infos[info_camera[topic]] = decoder(message.data)
             elif topic == "/joint_states":
                 joints.add(message.log_time, message.data, decoder)
+            elif topic == HEAD_STATES:
+                head.add(message.log_time, message.data, decoder)
             elif topic == "/tf_static":
                 static(decoder(message.data))
             elif topic in imu_camera:
@@ -773,6 +785,8 @@ def _scan(
         infos[key] = decoder(data)
     for log_time, data, decoder in index.messages("/joint_states"):
         joints.add(log_time, data, decoder)
+    for log_time, data, decoder in index.messages(HEAD_STATES):
+        head.add(log_time, data, decoder)
     for _t, data, decoder in index.messages("/tf_static"):
         static(decoder(data))
     for topic, key in imu_camera.items():
@@ -813,6 +827,7 @@ def read(
         *(f"{prefix}/video" for prefix in CAMERAS.values()),
         *(f"{prefix}/camera_info" for prefix in CAMERAS.values()),
         "/joint_states",
+        HEAD_STATES,
         "/tf_static",
         *IMUS.values(),
     ]
@@ -895,11 +910,18 @@ def _read(
         finder = ups.get(key)
         return finder.at(stamp) if finder is not None else None
 
+    head_times = np.asarray(scan.head.times, dtype=np.int64)
+    head_q = np.asarray(scan.head.positions, dtype=np.float64)
+
     def joints_at(stamp: int) -> dict[str, float]:
         i = int(np.clip(np.searchsorted(times, stamp), 1, len(times) - 1))
         w = (stamp - times[i - 1]) / max(times[i] - times[i - 1], 1)
         row = (1 - w) * q[i - 1] + w * q[i]
-        return {n: float(row[c]) for n, c in column.items()}
+        out = {n: float(row[c]) for n, c in column.items()}
+        # The motorized head's angles ride along with the arms' readings.
+        for c, name in enumerate(scan.head.names):
+            out[name] = float(np.interp(stamp, head_times, head_q[:, c]))
+        return out
 
     # Moments to look at: the arm's still spans in a table or wall phase (for
     # every camera) or with the board in its gripper (for the head camera), and every frame of a head phase (the board moves by hand).
