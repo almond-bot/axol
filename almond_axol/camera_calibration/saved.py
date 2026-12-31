@@ -125,14 +125,22 @@ def _packages(packages: Path, robot_serial: str) -> list[SavedCalibration]:
         found.append((made, item.calibration_id, item))
     found.sort(key=lambda row: row[:2], reverse=True)
     items = [item for _, _, item in found]
-    # Packages with the same recordings were measured at the same time: when
-    # the first of them was made.
-    measured: dict[tuple[str, str], str] = {}
+    # Packages with the same recordings are one measurement: the first of them
+    # says when it was made and when it expires.
+    first: dict[tuple[str, str], SavedCalibration] = {}
     for item in items:
-        before = measured.get(item.recordings)
-        if before is None or _when(item.calibrated_at) < _when(before):
-            measured[item.recordings] = item.calibrated_at
-    return [replace(item, calibrated_at=measured[item.recordings]) for item in items]
+        before = first.get(item.recordings)
+        # Made last first, so on the same date the earlier package wins.
+        if before is None or _when(item.calibrated_at) <= _when(before.calibrated_at):
+            first[item.recordings] = item
+    return [
+        replace(
+            item,
+            calibrated_at=first[item.recordings].calibrated_at,
+            due_at=first[item.recordings].due_at,
+        )
+        for item in items
+    ]
 
 
 def _when(text: str) -> datetime:

@@ -106,6 +106,17 @@ class ListTest(_Folder):
             saved.find(self.packages, "HUB1", "old").folder, self.packages / "old"
         )
 
+    def test_the_first_packages_expiry_counts(self) -> None:
+        # Checked again with --recordings, which dates its result anew.
+        due = "2026-12-20T00:00:00Z"
+        _package(self.packages, "old", at="2026-12-01T00:00:00Z", made=1, due=due)
+        _package(self.packages, "again", at="2026-12-30T00:00:00Z", made=2)
+        for calibration_id in ("", "again", "old"):
+            item = saved.find(self.packages, "HUB1", calibration_id)
+            self.assertEqual(
+                (item.calibrated_at, item.due_at), ("2026-12-01T00:00:00Z", due)
+            )
+
     def test_what_cant_be_calculated_again_is_left_out(self) -> None:
         _package(self.packages, "half", recordings="A")
         _package(self.packages, "other", robot="HUB2", sha="x")
