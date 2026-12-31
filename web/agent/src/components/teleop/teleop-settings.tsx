@@ -396,9 +396,11 @@ function UpdateNotice({
   const safety = safetyNotice(update, to, fileVersion)
   const text = updating
     ? installingText(update)
-    : safetyOnly
+    : offerRelease
       ? `${releaseTag(update.remoteVersion)} is the latest release. Switching stops Teleop and restarts the robot computer's software.`
-      : `${availableText(update)} Updating stops Teleop and restarts the robot computer's software.`
+      : safetyOnly
+        ? `${releaseTag(update.remoteVersion)} is the latest release. This robot computer can't install updates itself. Run the install command on it.`
+        : `${availableText(update)} Updating stops Teleop and restarts the robot computer's software.`
   return (
     <div
       role={safety ? "alert" : undefined}

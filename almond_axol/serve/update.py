@@ -521,6 +521,9 @@ class SelfUpdater:
         self._safety_for: str | None = None
         self._safety_tried_for: str | None = None
         self._safety_checked_at = 0.0
+        # One fetch at a time: a forced status check during a background
+        # fetch waits for it instead of answering with the old list.
+        self._safety_lock = asyncio.Lock()
         # Update lifecycle surfaced to the UI: "idle" | "updating" | "error".
         self._state = "idle"
         self._error: str | None = None
@@ -867,6 +870,10 @@ class SelfUpdater:
         ``_SAFETY_RETRY_S``. Logs the fixes when there are any, so the
         service log warns too.
         """
+        async with self._safety_lock:
+            await self._refresh_safety_locked()
+
+    async def _refresh_safety_locked(self) -> None:
         # Snapshot the release this fetch is for: a concurrent refresh can
         # find a newer one while the fetch is in flight.
         tag, remote_version = self._remote_tag, self._remote_version

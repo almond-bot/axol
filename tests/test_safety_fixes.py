@@ -118,6 +118,9 @@ class TestHelpers:
             "https://raw.githubusercontent.com/fork/axol/main/almond_axol/safety_fixes.json"
         )
         assert safety_fixes.raw_url("git@github.com:fork/axol.git", "main") is not None
+        assert safety_fixes.raw_url("ssh://git@github.com/fork/axol.git", "main") == (
+            "https://raw.githubusercontent.com/fork/axol/main/almond_axol/safety_fixes.json"
+        )
         assert safety_fixes.raw_url("https://gitlab.example/axol.git", "main") is None
 
     def test_fetch_reads_the_file_and_fails_soft(self, monkeypatch) -> None:

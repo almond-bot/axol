@@ -35,7 +35,7 @@ RELEASES_URL = "https://github.com/almond-bot/axol/releases"
 _FETCH_TIMEOUT_S = 10.0
 _VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)*)$")
 _GITHUB_RE = re.compile(
-    r"^(?:https?://|git@)github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$"
+    r"^(?:https?://|ssh://git@|git@)github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$"
 )
 
 

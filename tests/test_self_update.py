@@ -305,6 +305,26 @@ def test_safety_fetch_overtaken_by_a_newer_release_is_not_cached(monkeypatch) ->
     asyncio.run(exercise())
 
 
+def test_concurrent_safety_refreshes_share_one_fetch(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        updater._remote_tag, updater._remote_version = "v2.0.0", "2.0.0"
+        fetches: list[str] = []
+
+        def fetch(url, ref, **kwargs):
+            fetches.append(ref)
+            time.sleep(0.05)
+            return [update.safety_fixes.SafetyFix("1.5.0", "Slow list.", "Wait.")]
+
+        monkeypatch.setattr(update.safety_fixes, "fetch", fetch)
+        # A forced status check during the background fetch waits for it.
+        await asyncio.gather(updater._refresh_safety(), updater._refresh_safety())
+        assert fetches == ["v2.0.0"]
+        assert [f.version for f in updater.safety_fixes] == ["1.5.0"]
+
+    asyncio.run(exercise())
+
+
 def test_latest_release_and_repo_url(monkeypatch) -> None:
     async def exercise() -> None:
         updater = _updater(monkeypatch, index=False)
