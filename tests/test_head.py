@@ -282,6 +282,8 @@ class ZeroFileTest(HeadCase):
 class HeadRunTest(HeadCase):
     def test_start_holds_then_turns_to_straight_ahead(self) -> None:
         with self.running() as head:
+            # start() can return just before the first command goes out.
+            self.assertTrue(until(lambda: self.pan.targets and self.tilt.targets))
             # The first command is where the head already was.
             self.assertAlmostEqual(self.pan.targets[0][0], 40 * DEG, delta=1 * DEG)
             self.assertAlmostEqual(self.tilt.targets[0][0], 0.0, delta=1 * DEG)
