@@ -336,7 +336,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'lerobot'", specifier = ">=3.14.4,<4" },
-    { name = "aiortc", specifier = ">=1.17.1,<1.19" },
+    { name = "aiortc", specifier = ">=1.18.0,<1.19" },
     { name = "almond-pyroki", specifier = ">=0.1.1,<0.2" },
     { name = "anyio", specifier = ">=4.14.2,<5" },
     { name = "bleak", specifier = ">=1.1,<4" },

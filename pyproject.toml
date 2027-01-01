@@ -19,7 +19,9 @@ dependencies = [
     # upstream boundary; widen these caps deliberately after CI/hardware tests.
     # WebRTC transport for headset camera video (pulls av). Before 1.17.1 its
     # DTLS handshake never completes with cryptography 51, so no video arrives.
-    "aiortc>=1.17.1,<1.19",
+    # video/hw_video.py implements its encoder interface, which 1.18 changed;
+    # tests/test_hw_video.py runs that encoder without a Jetson.
+    "aiortc>=1.18.0,<1.19",
     # Jelly's LiTime battery packs report their BMS over Bluetooth LE
     # (almond_axol/robot/battery_packs.py). BlueZ over D-Bus on Linux.
     "bleak>=1.1,<4",
