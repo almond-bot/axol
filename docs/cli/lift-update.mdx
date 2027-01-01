@@ -24,7 +24,7 @@ If the new firmware is never confirmed, the board goes back to the previous firm
 - The lift must be idle. The command waits up to 10 s for a move or a pending position save to finish, and saving needs the 24 V supply on.
 
 <Warning>
-  The board must already run lift firmware 0.9 or newer, installed once over USB with its partition table. See the Jelly Legs firmware README in the circuits-py repo. Older firmware doesn't answer this command and must be updated over USB. Flashing the board over SWD erases the partition table, so it then needs the USB install again before it can update over CAN.
+  The board must already run lift firmware 0.9 or newer, installed once over USB with its partition table. Older firmware doesn't answer this command and must be updated over USB. For the USB install, email [support@almond.bot](mailto:support@almond.bot). Flashing the board over SWD erases the partition table, so it then needs the USB install again before it can update over CAN.
 </Warning>
 
 <Note>

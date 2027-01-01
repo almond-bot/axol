@@ -248,7 +248,7 @@ When it opens on an idle robot, the page starts Teleop with the arm motors off (
 
 ## Deployment
 
-Two Vercel projects deploy from this directory. `npm ci` installs from the committed `package-lock.json` in both, so a new release outside a peer range (react 19.3.0 vs `@react-three/fiber`'s `<19.3`) can't break a deploy: bump dependencies deliberately and commit the lockfile. The lockfile carries every platform's optional binaries (rollup, tailwind oxide, lightningcss), so one generated on macOS installs fine on the Linux build machine.
+Two Vercel projects deploy from this directory. `npm ci` installs from the committed `package-lock.json` in both, so a new release outside a peer range can't break a deploy: bump dependencies deliberately and commit the lockfile. The lockfile carries every platform's optional binaries (rollup, tailwind oxide, lightningcss), so one generated on macOS installs fine on the Linux build machine.
 
 | Site             | Vercel root directory | Config                                                    | Output                                               |
 | ---------------- | --------------------- | --------------------------------------------------------- | ---------------------------------------------------- |

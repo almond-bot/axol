@@ -15,6 +15,6 @@ repos:
       name: prettier (web)
       entry: prettier --write
       language: node
-      additional_dependencies: ["prettier@3.8.1"]
+      additional_dependencies: ["prettier@3.10.3"]
       files: ^web/.*\.(ts|tsx|css|json)$
       exclude: ^web/package-lock\.json$

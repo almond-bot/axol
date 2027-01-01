@@ -9,6 +9,7 @@ from ..teleop import warm as ik_warm
 from ..utils.dotenv import load_local_env
 from . import agent_script as agent_script_cmd
 from . import battery as battery_cmd
+from . import brain as brain_cmd
 from . import calibration as calibration_cmd
 from . import hub as hub_cmd
 from . import (
@@ -27,7 +28,6 @@ from . import mcap_synthetic as mcap_synthetic_cmd
 from . import migrate_dataset as migrate_dataset_cmd
 from . import provision as provision_cmd
 from . import realsim as realsim_cmd
-from . import brain as brain_cmd
 from . import safety as safety_cmd
 from . import safety_update as safety_update_cmd
 from . import serve as serve_cmd
