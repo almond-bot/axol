@@ -45,6 +45,7 @@ from collections.abc import Callable
 from typing import Any
 
 import av
+from aiortc.codecs.base import EncoderConfig
 from aiortc.codecs.h264 import H264Encoder
 from aiortc.mediastreams import VIDEO_TIME_BASE, convert_timebase
 
@@ -410,7 +411,7 @@ class JetsonH264Encoder:
     """aiortc-compatible H.264 encoder backed by the Jetson NVENC pipeline.
 
     Mirrors ``aiortc.codecs.h264.H264Encoder``'s interface (``encode`` /
-    ``pack`` / ``target_bitrate``) and reuses its RTP packetizer. The
+    ``pack`` / ``reset``, aiortc 1.18's) and reuses its RTP packetizer. The
     pipeline is started lazily from the first frame's dimensions and
     restarted if they change; on any pipeline failure the encoder degrades
     to aiortc's software ``H264Encoder`` for the rest of the session.
@@ -420,16 +421,24 @@ class JetsonH264Encoder:
         self._pipeline: _GstH264Pipeline | None = None
         self._fallback: H264Encoder | None = None
         self._packer: H264Encoder | None = None
-        self._target_bitrate = 0  # informational only; NVENC bitrate is fixed
 
+    # ``config.target_bitrate`` is ignored on the hardware path: REMB feedback
+    # can't retune a gst-launch pipeline, and the LAN link comfortably carries
+    # the fixed NVENC bitrate.
     def encode(
-        self, frame: av.frame.Frame, force_keyframe: bool = False
+        self,
+        frame: av.frame.Frame,
+        *,
+        config: EncoderConfig,
+        force_keyframe: bool = False,
     ) -> tuple[list[bytes], int]:
         assert isinstance(frame, av.VideoFrame)
         if self._fallback is not None:
-            return self._fallback.encode(frame, force_keyframe)
+            return self._fallback.encode(
+                frame, config=config, force_keyframe=force_keyframe
+            )
         try:
-            return self._hw_encode(frame)
+            return self._hw_encode(frame, config.max_payload_size)
         except Exception as exc:  # noqa: BLE001 - degrade, don't kill the track
             _logger.warning(
                 "hardware H.264 encode failed (%s); falling back to software", exc
@@ -438,9 +447,13 @@ class JetsonH264Encoder:
                 self._pipeline.close()
                 self._pipeline = None
             self._fallback = H264Encoder()
-            return self._fallback.encode(frame, force_keyframe)
+            return self._fallback.encode(
+                frame, config=config, force_keyframe=force_keyframe
+            )
 
-    def _hw_encode(self, frame: av.VideoFrame) -> tuple[list[bytes], int]:
+    def _hw_encode(
+        self, frame: av.VideoFrame, max_payload_size: int
+    ) -> tuple[list[bytes], int]:
         timestamp = convert_timebase(frame.pts, frame.time_base, VIDEO_TIME_BASE)
 
         if self._pipeline is not None and (
@@ -475,30 +488,28 @@ class JetsonH264Encoder:
             # drained (below) on the next call, so latency still can't build.
             _logger.debug("hw encoder missed the AU deadline; skipping a frame")
             return [], timestamp
-        payloads = H264Encoder._packetize(au)
+        payloads = H264Encoder._packetize(au, max_payload_size=max_payload_size)
         # Drain anything else queued (startup burst, recovered hiccup) so
         # queued latency never persists; extra AUs ride along under this
         # frame's timestamp, which momentarily speeds up playback rather
         # than lagging it.
         while (extra := pipeline.pop_au()) is not None:
-            payloads += H264Encoder._packetize(extra)
+            payloads += H264Encoder._packetize(extra, max_payload_size=max_payload_size)
         return payloads, timestamp
 
-    def pack(self, packet: Any) -> tuple[list[bytes], int]:
-        """Pre-encoded passthrough (unused here; kept for interface parity)."""
+    def pack(self, packet: Any, *, config: EncoderConfig) -> tuple[list[bytes], int]:
+        """Packetize a pre-encoded access unit (``PrecodedVideoTrack``)."""
         if self._packer is None:
             self._packer = H264Encoder()
-        return self._packer.pack(packet)
+        return self._packer.pack(packet, config=config)
 
-    @property
-    def target_bitrate(self) -> int:
-        return self._target_bitrate
-
-    @target_bitrate.setter
-    def target_bitrate(self, bitrate: int) -> None:
-        # REMB feedback can't retune a gst-launch pipeline; the LAN link
-        # comfortably carries the fixed NVENC bitrate, so just record it.
-        self._target_bitrate = bitrate
+    def reset(self) -> None:
+        """Drop the pipeline's state before frames from a different source."""
+        if self._pipeline is not None:
+            self._pipeline.close()
+            self._pipeline = None
+        if self._fallback is not None:
+            self._fallback.reset()
 
 
 _install_lock = threading.Lock()
