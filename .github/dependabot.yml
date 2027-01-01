@@ -42,6 +42,14 @@ updates:
     directory: /web
     schedule:
       interval: weekly
+    ignore:
+      # App.tsx sets the headset's offline font on troika-three-text, and
+      # drei's <Text> must use that same copy. Move it when drei does.
+      - dependency-name: troika-three-text
+        versions: [">=0.53"]
+      # v6 ships only WOFF2, which troika's font parser can't read.
+      - dependency-name: "@fontsource/inter"
+        versions: [">=6"]
     # Shipped (production) packages and build tooling (dev) arrive in separate
     # pull requests, minor and patch only. Major releases get a pull request
     # each.

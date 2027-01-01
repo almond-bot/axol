@@ -72,8 +72,7 @@ export function headingOnTable(view: MapView, yaw: number): number {
 }
 
 export type MapPick =
-  | { kind: "waypoint"; name: string; x: number; y: number }
-  | { kind: "spot"; x: number; y: number }
+  { kind: "waypoint"; name: string; x: number; y: number } | { kind: "spot"; x: number; y: number }
 
 /**
  * What a trigger pull at map point (x, y) picks: the nearest waypoint within

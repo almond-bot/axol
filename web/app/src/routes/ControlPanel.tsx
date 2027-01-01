@@ -190,13 +190,7 @@ type OpSettings = Record<OperationId, Record<string, FormValue>>
 
 /** The pages of the control panel, one per sidebar item. */
 type ControlView =
-  | "overview"
-  | "operations"
-  | "datasets"
-  | "request-teleoperator"
-  | "devices"
-  | "settings"
-  | "logs"
+  "overview" | "operations" | "datasets" | "request-teleoperator" | "devices" | "settings" | "logs"
 
 const CONTROL_VIEWS: Record<string, ControlView> = {
   "": "overview",

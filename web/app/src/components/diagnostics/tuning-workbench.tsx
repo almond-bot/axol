@@ -2821,8 +2821,7 @@ export function TuningWorkbench({
   const scores = meta ? scoreRows(meta, armed ? arm : null) : null
   const legend = meta ? (isA4Run(meta) ? A4_LEGEND : SCORE_LEGEND[meta.kind]) : null
   const perJoint = (meta?.metrics as Record<string, unknown> | undefined)?.per_joint as
-    | Record<string, Record<string, unknown>>
-    | undefined
+    Record<string, Record<string, unknown>> | undefined
 
   /* --- compare mode ------------------------------------------------ */
   const comparing = compareIds.length === 2
