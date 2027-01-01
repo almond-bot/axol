@@ -28,9 +28,11 @@ afterEach(() => {
 })
 
 // The head camera arrives as a side-by-side stereo track, as on the robot.
-const feeds = ["overhead", "left_arm"].map(
-  (name): Feed => ({ name, stream: {} as MediaStream, leftHalf: name === "overhead" })
-)
+const feeds = ["overhead", "left_arm"].map((name): Feed => ({
+  name,
+  stream: {} as MediaStream,
+  leftHalf: name === "overhead",
+}))
 
 /** The panels in a view of known size, with the layout kept as the page keeps it. */
 function View({ onDown, notices }: { onDown: () => void; notices?: Record<string, string> }) {

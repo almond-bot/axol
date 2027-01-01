@@ -6,6 +6,9 @@ lists what *is* available). Deliberately avoids importing ``lerobot`` — the
 serve process answers the listing on API latency, and a lerobot import costs
 seconds — so the default datasets root is resolved the same way
 ``lerobot.utils.constants.HF_LEROBOT_HOME`` does.
+
+:func:`dataset_dir` gives the folder of one dataset under a root, for LeRobot
+datasets and MCAP recordings alike. The listing covers LeRobot datasets only.
 """
 
 from __future__ import annotations
@@ -281,6 +284,58 @@ def is_dataset_dir(path: Path) -> bool:
     return (path / "meta" / "info.json").is_file()
 
 
+MCAP_SUFFIX = ".mcap"
+
+
+def mcap_episode_files(path: Path) -> list[Path]:
+    """The finished ``*.mcap`` files directly in ``path``, by name.
+
+    A take still being written is ``*.mcap.partial`` and is not listed.
+    """
+    try:
+        with os.scandir(path) as entries:
+            return sorted(
+                Path(entry.path)
+                for entry in entries
+                if entry.name.endswith(MCAP_SUFFIX)
+                and not entry.name.startswith(".")
+                and entry.is_file()
+            )
+    except OSError:
+        return []
+
+
+def is_mcap_dir(path: Path) -> bool:
+    """True when ``path`` holds MCAP episodes (and is not a LeRobot dataset)."""
+    return not is_dataset_dir(path) and bool(mcap_episode_files(path))
+
+
+def is_any_dataset_dir(path: Path) -> bool:
+    """True when ``path`` is one dataset's folder, LeRobot or MCAP."""
+    return is_dataset_dir(path) or is_mcap_dir(path)
+
+
+def dataset_dir(base: Path, repo_id: str) -> Path:
+    """The folder of the dataset ``repo_id`` names under ``base``.
+
+    ``base`` is the folder datasets live in (the panel's **Dataset root**
+    setting, or the LeRobot home), and the dataset's own folder is
+    ``base/<repo_id>``: what collect-data writes to and what the commands'
+    ``--root`` names. The folder need not exist yet.
+
+    Layouts from before the panel resolved this are kept working: when
+    ``base`` is itself a dataset (every panel recording landed in the root
+    folder), it is addressed as ``base.name`` (the id :func:`list_datasets`
+    lists a LeRobot one under), unless a real ``base/<base.name>`` dataset exists.
+    """
+    base = Path(base).expanduser()
+    if repo_id and repo_id == base.name and is_any_dataset_dir(base):
+        child = base / repo_id
+        if not is_any_dataset_dir(child):
+            return base
+    return base / repo_id
+
+
 @dataclass
 class DatasetInfo:
     """One dataset found on disk.
@@ -297,18 +352,52 @@ class DatasetInfo:
     mtime: float
 
 
+def _lerobot_info(child: Path, repo_id: str) -> DatasetInfo:
+    episodes: int | None = None
+    fps: int | None = None
+    info_path = child / "meta" / "info.json"
+    try:
+        info = json.loads(info_path.read_text())
+        episodes = int(info.get("total_episodes"))
+        fps = int(info.get("fps"))
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        mtime = info_path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return DatasetInfo(
+        repo_id=repo_id,
+        root=str(child),
+        episodes=episodes,
+        fps=fps,
+        mtime=mtime,
+    )
+
+
 def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetInfo]:
     """Datasets under ``base`` (default: the lerobot home), newest first.
 
     Scans at most ``max_depth`` directory levels — repo ids are
     ``name`` or ``org/name``, so two levels cover everything collect-data
     writes — and never descends into a dataset (episode trees are large).
+
+    A ``base`` that is itself a dataset (the layout panel recordings made
+    before the panel resolved each dataset's folder under the root) is
+    listed under its folder name, the id :func:`dataset_dir` resolves back
+    to it, and the scan goes on below it so datasets recorded under it
+    since are listed too (its own ``meta``, ``data`` and ``videos`` folders
+    hold no dataset, so the scan passes through them at no real cost).
     """
-    root = base if base is not None else lerobot_home()
+    root = Path(base).expanduser() if base is not None else lerobot_home()
     if not root.is_dir():
         return []
 
     found: list[DatasetInfo] = []
+    # ``root.name`` is empty for ``.`` or ``/``: such a root is never listed
+    # as a dataset itself.
+    if root.name and is_dataset_dir(root) and dataset_dir(root, root.name) == root:
+        found.append(_lerobot_info(root, root.name))
 
     def _scan(directory: Path, depth: int) -> None:
         try:
@@ -319,28 +408,7 @@ def list_datasets(base: Path | None = None, max_depth: int = 2) -> list[DatasetI
             if child.name.startswith(".") or child.name == "hub":
                 continue
             if is_dataset_dir(child):
-                episodes: int | None = None
-                fps: int | None = None
-                info_path = child / "meta" / "info.json"
-                try:
-                    info = json.loads(info_path.read_text())
-                    episodes = int(info.get("total_episodes"))
-                    fps = int(info.get("fps"))
-                except (OSError, ValueError, TypeError):
-                    pass
-                try:
-                    mtime = info_path.stat().st_mtime
-                except OSError:
-                    mtime = 0.0
-                found.append(
-                    DatasetInfo(
-                        repo_id=str(child.relative_to(root)),
-                        root=str(child),
-                        episodes=episodes,
-                        fps=fps,
-                        mtime=mtime,
-                    )
-                )
+                found.append(_lerobot_info(child, str(child.relative_to(root))))
             elif depth < max_depth:
                 _scan(child, depth + 1)
 

@@ -7,9 +7,7 @@
 import { SurfaceModel, type SurfaceJob, type SurfaceResult } from "@/lib/scene-surface"
 
 export type SurfaceWorkerRequest =
-  | { type: "put"; job: SurfaceJob }
-  | { type: "remove"; key: string }
-  | { type: "clear" }
+  { type: "put"; job: SurfaceJob } | { type: "remove"; key: string } | { type: "clear" }
 
 export interface SurfaceWorkerReply {
   type: "results"

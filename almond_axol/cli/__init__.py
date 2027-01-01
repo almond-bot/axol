@@ -32,7 +32,6 @@ from . import safety as safety_cmd
 from . import safety_update as safety_update_cmd
 from . import serve as serve_cmd
 from . import station_marker as station_marker_cmd
-from . import version as version_cmd
 from . import web_install as web_install_cmd
 from .can import driver as can_driver
 from .can import enable as can_enable
@@ -141,6 +140,11 @@ _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
     "calibration.cameras": (
         "calibration_cameras",
         "Measure where the head and wrist cameras sit, for MCAP recordings.",
+    ),
+    "calibration.cameras-recalculate": (
+        "calibration_cameras_recalculate",
+        "Calculate the camera calibration again from its saved recordings, "
+        "without the robot moving.",
     ),
     "waypoints": (
         "waypoints",
@@ -267,7 +271,6 @@ def build_parser() -> argparse.ArgumentParser:
     mcap_check_cmd.add_parser(subparsers)
     mcap_synthetic_cmd.add_parser(subparsers)
     serve_cmd.add_parser(subparsers)
-    version_cmd.add_parser(subparsers)
 
     # Register the draccus + diagnostics commands as bare subparsers purely so
     # they show up in ``axol --help``; their real parsing happens in the

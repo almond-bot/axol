@@ -18,8 +18,8 @@
   },
   "devDependencies": {
     "@vitest/coverage-v8": "^4.1.12",
-    "jsdom": "^26.1.0",
-    "prettier": "^3.8.1",
+    "jsdom": "^31.3.0",
+    "prettier": "^3.10.3",
     "vitest": "^4.1.12"
   },
   "dependencies": {

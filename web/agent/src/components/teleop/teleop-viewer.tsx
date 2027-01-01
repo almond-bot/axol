@@ -1277,8 +1277,7 @@ function OdometryFrame({ robot, children }: { robot: URDFRobot; children: React.
     const g = group.current
     if (!g) return
     const joint = robot.joints.base_x as
-      | (Object3D & { origPosition?: Vector3 | null; origQuaternion?: Quaternion | null })
-      | undefined
+      (Object3D & { origPosition?: Vector3 | null; origQuaternion?: Quaternion | null }) | undefined
     const parent = joint?.parent
     if (joint && parent) {
       parent.updateWorldMatrix(true, false)

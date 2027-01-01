@@ -13,14 +13,7 @@ import { parseNavStatus, type NavStatus } from "@/lib/nav-protocol"
  * map, or adding to a saved map (`updating`).
  */
 export type LidarMapState =
-  | "starting"
-  | "mapping"
-  | "updating"
-  | "initializing"
-  | "ok"
-  | "weak"
-  | "lost"
-  | "error"
+  "starting" | "mapping" | "updating" | "initializing" | "ok" | "weak" | "lost" | "error"
 
 export interface LidarMapStatus {
   /** The saved map shown, or null for a live map. */

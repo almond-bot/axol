@@ -136,15 +136,20 @@ def reload_tasks_from_disk(meta: Any, dataset_root: Path | str) -> None:
 def resolve_dataset(base: Path, repo_id: str) -> Path:
     """The dataset directory ``repo_id`` names under ``base``.
 
-    ``repo_id`` is a path relative to ``base`` (what ``/api/datasets`` lists);
+    ``repo_id`` is a path relative to ``base`` (what ``/api/datasets`` lists,
+    see ``datasets.dataset_dir`` for a ``base`` that is itself a dataset);
     anything escaping ``base`` or not holding ``meta/info.json`` is refused.
     """
+    from .datasets import dataset_dir, is_dataset_dir
+
     parts = Path(repo_id).parts
     if not repo_id or Path(repo_id).is_absolute() or ".." in parts:
         raise DatasetBrowseError(f"invalid dataset id: {repo_id!r}")
-    base = base.resolve()
-    root = (base / repo_id).resolve()
-    if not root.is_relative_to(base) or not (root / "meta" / "info.json").is_file():
+    # Match the id against the base as configured (a symlinked base is
+    # listed under the link's name, not its target's), then resolve.
+    base = Path(base).expanduser()
+    root = dataset_dir(base, repo_id).resolve()
+    if not root.is_relative_to(base.resolve()) or not is_dataset_dir(root):
         raise DatasetBrowseError(f"dataset not found: {repo_id}")
     return root
 

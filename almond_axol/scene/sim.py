@@ -58,6 +58,20 @@ class WorldRenderer:
         max_range: float = 10.0,
     ) -> tuple[np.ndarray, np.ndarray]:
         """``(depth f32[h, w] m, rgb u8[h, w, 3])``; 0 depth where nothing is hit."""
+        depth, rgb, _boxes = self.render_boxes(T_world_cam, K, width, height, max_range)
+        return depth, rgb
+
+    def render_boxes(
+        self,
+        T_world_cam: np.ndarray,
+        K: tuple[float, float, float, float],
+        width: int,
+        height: int,
+        max_range: float = 10.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """:meth:`render`'s depth and rgb, and which box (its index in the
+        world's boxes at construction) each pixel shows, ``-1`` where none:
+        the true mask for the sim servo (:class:`~almond_axol.servo.sim`)."""
         fx, fy, cx, cy = K
         u, v = np.meshgrid(
             np.arange(width, dtype=np.float64), np.arange(height, dtype=np.float64)
@@ -118,7 +132,8 @@ class WorldRenderer:
         depth = np.where(hit, best, 0.0).astype(np.float32).reshape(height, width)
         pts = o + d * np.where(hit, best, 0.0)[:, None]
         rgb = self._shade(pts, d, kind, sub, hit)
-        return depth, rgb.reshape(height, width, 3)
+        boxes = np.where(hit & (kind == 4), sub, -1).reshape(height, width)
+        return depth, rgb.reshape(height, width, 3), boxes
 
     def _shade(
         self,

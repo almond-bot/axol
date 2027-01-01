@@ -5,7 +5,7 @@ description: "Measure where the cameras sit on your Axol so Teleop and MCAP epis
 
 Teleop and MCAP episodes place each camera and each arm on the robot. Without a camera calibration, those positions come from CAD. **Calibrate cameras** measures where the head camera and each wrist camera sit on your Axol, and how far some arm joints read from their true angle. It saves the result. Teleop uses it the next time it starts, and episodes use it from the next episode on.
 
-Calibrate after you fit the Camera Kit, and after the arms are zeroed. Calibrate again after you move, remount or replace a camera, or after an arm is re-zeroed. See [Calibrate again](#calibrate-again).
+Calibrate after you fit the Camera Kit, and after the arms are zeroed. Calibrate again after you move, remount or replace a camera, or after an arm is re-zeroed.
 
 Each calibration records which [joint zeroing](/cli/motor-set-zero-pos#zeroing-record) each arm was on. When an arm is re-zeroed later:
 
@@ -193,9 +193,11 @@ When an arm can't reach enough views on its own, the run asks you to guide its w
 
 1. Press **Start**. The arms float.
 2. Point the wrist camera at the whole board from a new angle, and hold the arm still. After about a second the motors lock it in place, and the control panel shows **Arm locked. You can let go.**
-3. Take your hands off the arm. A hand on it can bend it a little, which makes the calibration less accurate. After about two seconds the board's outline turns green in the control panel, and the arm floats again. Stay close so you can catch it if it drifts.
+3. Take your hands off the arm and don't touch it. After about two seconds the board's outline turns green in the control panel, and the arm floats again. Stay close so you can catch it if it drifts.
 4. Repeat from new angles until **Views**, **Tilted views** and **Grid squares** all have a check. Aim so the board lands in the amber areas, and point the camera at the board from each side for the tilted views.
 5. Lift the arm at least 20 cm above the table, clear of the board, and press **Continue**.
+
+A view is taken only while the motors hold the arm, never while it floats in your hands. A hand on a floating arm bends it a little, so its joints no longer say where the camera is. The two seconds start again each time the arm moves, so a push on a locked arm delays the view. Views taken by hand go into the same checks as the views the arm takes on its own, the [arm accuracy check](#arm-accuracy-check) included.
 
 There is no time limit. If the view isn't added, the arm floats again after about 6 seconds. Hold it still until it locks again, then take your hands off. If the panel shows **Board not seen** from every angle, check that the wrist camera's lens is clean and the board is well lit. To end the run, press **Stop**.
 
@@ -223,9 +225,32 @@ It also refuses to record Recording B when Recording A is more than 24 hours old
 
 Each recording takes about 16 GB of disk space, so the robot keeps the recordings of one stopped run only. A run that starts over deletes them when it saves its own Recording A. Until then, you can still continue the last run.
 
-### Check saved recordings again
+## Recalculate from saved recordings
 
-You can also check two saved recordings by hand. The run prints the folder they're in ("Both recordings are saved in …"). On the robot, run this with that folder and the same board settings as the run:
+Every finished calibration keeps its two recordings. After a software update that changes how the calibration is calculated, you can calculate it again from them. The robot doesn't move, and you don't need the board.
+
+1. Open **Recalculate cameras**, next to **Calibrate cameras**.
+2. Leave **Calibration** empty to use the last one you recorded, or pick another from the list. The list shows each calibration's date, board and result.
+3. Press **Run**.
+
+On the command line, run:
+
+```bash
+sudo axol calibration.cameras-recalculate
+```
+
+To pick a calibration, add `--calibration <calibration-id>`.
+
+- If the result passes, it replaces the calibration in use. Teleop uses it the next time it starts.
+- If the result fails, a passing calibration stays in use.
+- The result keeps the date of the recordings, and their expiry date if they have one. An expired calibration can't be calculated again.
+- Each result gets its own evidence package. It shares the recordings, so it uses little disk space.
+
+Run **Calibrate cameras** instead when a camera was moved, remounted or replaced, or an arm was zeroed again. The saved recordings show the robot as it was.
+
+### Check a stopped run's recordings
+
+You can also check the two recordings of a run that stopped before its result. The run prints the folder they're in ("Both recordings are saved in …"). On the robot, run this with that folder and the same board settings as the run:
 
 ```bash
 sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --board.size "12 x 9 squares, 30 mm"
@@ -233,7 +258,7 @@ sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --boar
 
 For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration the same way the run does.
 
-`--recordings` also takes a finished run's evidence package folder, for example to check a run again with a changed limit. That package keeps its recordings, and the new package shares them without using more disk space.
+`--recordings` also takes a finished run's evidence package folder. A result that fails then replaces the calibration in use, so use **Recalculate cameras** for a finished run.
 
 ## Read the result
 
@@ -291,7 +316,7 @@ On the command line, change any limit with `--checks.<name>`. For example:
 
 The reprojection RMS and the head camera's epipolar residual are always reported, not judged.
 
-The tool saves every calibration to `~/.almond/camera_calibration.json`, replacing the one saved before. A failed calibration is saved too, marked as failed:
+**Calibrate cameras** saves every calibration to `~/.almond/camera_calibration.json`, replacing the one saved before. A failed calibration is saved too, marked as failed:
 
 - Data collection uses it only when **Allow failed camera calibration** is on (`--allow_failed_camera_calibration true`). See [Camera mounts](/operations/mcap#camera-mounts).
 - With that setting off, recordings place the cameras from CAD until a calibration passes, even if the one it replaced had passed.
@@ -309,7 +334,7 @@ To fix a failed check:
 | Arm mount | Check the arm's mounting bolts and bracket on the shoulder bar, then calibrate again. |
 | Factory intrinsics | Clean the lens, check the board, and calibrate again. If the same camera fails again, contact Almond support. |
 | Head camera level | Check that the head camera mount is tight and the robot stands on a level floor, then calibrate again. |
-| Arm accuracy | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the robot was calibrated on a release before v0.3.0 while another calibration was in use, see [Calibrations made before v0.3.0](#calibrations-made-before-v030). If the same arm fails again, contact Almond support. |
+| Arm accuracy | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the same arm fails again, contact Almond support. |
 
 ### Joint offsets
 
@@ -396,40 +421,6 @@ Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `
 
 Keep each package with the episodes recorded under that calibration.
 
-## Calibrate again
-
-Calibrating again is safe, and you can do it as often as you like. Each run measures the cameras and the joint offsets from the start, and the result replaces the saved calibration, whether it passed or failed. After a failed run, Teleop and episodes place the cameras and the arms from CAD until a run passes.
-
-A saved calibration that is in use doesn't change the result of a new run. Episodes add the saved file's joint offsets to the joint positions they write, and a calibration run takes them back out before it measures. When a calibration was in use, the run's output says `took the saved calibration's joint offsets out of the joint readings`.
-
-Calibrate again when:
-
-| Change | Why |
-|---|---|
-| You move, remount or replace a camera | The camera sits somewhere else. |
-| An arm is re-zeroed | Teleop stops using that arm's joint offsets and wrist camera position until you calibrate again. |
-| The motorized head is zeroed again | The head camera sits somewhere else. |
-| The calibration in use was made on a release before v0.3.0, while another calibration was in use | Its joint offsets can be wrong. See below. Calibrate once more on v0.3.0 or later. |
-| A calibration expired | You set `--valid_days`, and the `due_at` time has passed. |
-
-Running a failed calibration again without changing anything rarely makes it pass. Fix the cause the [result](#read-the-result) names first, then run it again.
-
-### Calibrations made before v0.3.0
-
-Releases before v0.3.0 read the joint positions with the saved calibration's offsets still added. A robot calibrated again while a calibration was in use measured only the difference from the saved file:
-
-- The new file could hold joint offsets near zero. The run passed, but Teleop then placed the arms without the offsets.
-- The run could fail the arm accuracy check, with arm errors of 20 to 30 mm against the 10 mm limit, with the cameras and the arms in good order.
-
-A robot calibrated once on those releases, with no calibration in use, is not affected.
-
-If the calibration in use was made on a release before v0.3.0 while another calibration was in use:
-
-1. Update to v0.3.0 or later. See [Updates](/guides/control-panel#updates).
-2. Run **Calibrate cameras** once. The run reads the arms' own joint positions whatever calibration is in use, so one run is enough, and you don't need to remove the saved file first.
-
-To find which release made a calibration, open its evidence package folder in `~/.almond/camera_calibration/` and read `software_version` under `identity` in `package.json`. The folder is named by the calibration ID, which the result shows.
-
 ## How Teleop uses the calibration
 
 When Teleop starts, it reads `~/.almond/camera_calibration.json`. It uses the file only when it passed, names this robot and hasn't expired. The 3D scene, the arm planner, the IK solver and the [agent](/guides/agent) then place the cameras and the arms from it:
@@ -466,10 +457,10 @@ Data collection drives the arms with the CAD positions. Its episodes use the cal
 
 ## How episodes use the calibration
 
-At the start of every episode, `collect-data` reads `~/.almond/camera_calibration.json`. It uses the file only when it passed and names this robot. The robot is named by its Axol hub serial.
+At the start of every episode, `collect-data` reads `~/.almond/camera_calibration.json`. It uses the file only when it passed, names this robot and hasn't expired. The robot is named by its Axol hub serial. With **Allow failed camera calibration** on, a failed calibration is used too, for test recordings only.
 
 - Each measured camera is placed from the file. A lookup between the two frames in the file gives the file's values.
-- The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, `/ee_pose`, `/joint_command` and `/ee_target`. Measured and commanded positions are then in the same terms. The `joint_offsets_rad` metadata lists the offsets. Subtract them before you send recorded commands back to a robot.
+- The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, `/ee_pose`, `/joint_command` and `/ee_target`. Measured and commanded positions are then in the same terms. The `joint_offsets_rad` metadata lists the offsets. Subtract them before you send recorded commands back to a robot. See [Joint offsets in episodes](/operations/mcap#joint-offsets-in-episodes).
 - The file's arm mounts turn each arm's first joint on `/tf`, and its joint axes set the axes those joints turn about. The end-effector poses follow both.
 - A camera that was swapped after calibrating keeps its CAD position until you calibrate again.
 - A calibration stays in use until you replace it. To make calibrations expire, for example to enforce a recalibration schedule, run `axol calibration.cameras` with `--valid_days`. The file then gets a `due_at` time, and after it episodes use the CAD positions until you calibrate again.

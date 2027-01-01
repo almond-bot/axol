@@ -2,7 +2,8 @@
   "setup": [
     "uv sync --extra lerobot --extra sim",
     "source .venv/bin/activate",
-    "axol provision"
+    "axol rt.install",
+    "axol ik.warm"
   ],
   "teardown": [],
   "run": [

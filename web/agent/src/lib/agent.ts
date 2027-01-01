@@ -380,10 +380,7 @@ export class AgentSocket {
   /** Send a request; false when the robot isn't connected. */
   send(
     message:
-      | { type: "send"; text: string }
-      | { type: "stop" }
-      | { type: "reset" }
-      | { type: "open" }
+      { type: "send"; text: string } | { type: "stop" } | { type: "reset" } | { type: "open" }
   ): boolean {
     const ws = this.ws
     if (!ws || ws.readyState !== WebSocket.OPEN) return false

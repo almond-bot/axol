@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -88,6 +90,90 @@ def test_place_target_needs_depth() -> None:
     frame = camera.render()
     empty = np.zeros(frame.rgb.shape[:2], bool)
     assert place_target(empty, frame, UP) is None
+
+
+def test_sim_camera_ids_are_the_renderers_boxes() -> None:
+    """The ids come from the same pass as the depth: a box pixel is one the
+    renderer drew as that box, and nothing else is."""
+    from almond_axol.scene.sim import WorldRenderer
+
+    clock, camera, *_ = _setup()
+    frame = camera.render()
+    ids = camera.ids(frame.seq)
+    assert ids is not None and ids.shape == frame.depth.shape
+    T_world_cam = camera.T_world_torso @ camera.T_torso_cam
+    depth, rgb, boxes = WorldRenderer(camera.world).render_boxes(
+        T_world_cam, camera.K, *camera.dims
+    )
+    assert np.array_equal(depth, frame.depth) and np.array_equal(rgb, frame.rgb)
+    assert np.array_equal(boxes, ids)
+    for item in (RED, GREEN, BLUE):
+        shown = ids == item
+        assert shown.sum() > 100
+        assert np.all(frame.depth[shown] > 0)
+        # The box's top, seen through the camera, lies where the ids say.
+        x, y = camera.pixel_of(camera.box_top(item))
+        assert ids[round(y), round(x)] == item
+
+
+def test_sim_camera_frame_is_one_scene_when_a_box_moves_mid_render() -> None:
+    """A box pushed while a frame renders (a test's pusher thread) doesn't
+    mix the old depth with the new ids: the frame shows the scene as it was."""
+    clock, camera, *_ = _setup()
+    before = camera.render()
+    shown = int((camera.ids(before.seq) == RED).sum())
+    renderer = camera._renderer  # noqa: SLF001
+    original = renderer.render_boxes
+    moved = []
+
+    def render_boxes(*args, **kwargs):
+        if not moved:
+            moved.append(True)
+            camera.move_box(RED, 0.0, -0.03)
+        return original(*args, **kwargs)
+
+    renderer.render_boxes = render_boxes  # type: ignore[method-assign]
+    during = camera.render()
+    assert moved
+    assert np.array_equal(during.depth, before.depth)
+    assert int((camera.ids(during.seq) == RED).sum()) == shown
+    after = camera.render()
+    assert not np.array_equal(after.depth, before.depth)
+    assert int((camera.ids(after.seq) == RED).sum()) > 0.8 * shown
+
+
+def test_sim_camera_streams_frames_on_its_own_thread() -> None:
+    """While streaming, ``latest`` hands out frames the camera's thread
+    rendered (none rendered on the caller's), and stops with the block."""
+    camera = sim_camera(time.monotonic, fps=200.0)
+    caller = threading.get_ident()
+    renderers: list[int] = []
+    original = camera.render
+
+    def render():
+        renderers.append(threading.get_ident())
+        return original()
+
+    camera.render = render  # type: ignore[method-assign]
+    assert camera.latest() is not None  # on the caller's thread
+    assert renderers == [caller]
+    with camera.streaming():
+        end = time.monotonic() + 10.0
+        packet = camera.latest()
+        while (
+            packet is None or packet.frame is None or packet.frame.seq < 3
+        ) and time.monotonic() < end:
+            time.sleep(0.01)
+            packet = camera.latest()
+        assert packet is not None and packet.frame is not None
+        assert packet.frame.seq >= 3
+        assert camera.ids(packet.frame.seq) is not None
+    rendered = camera.rendered
+    assert len(renderers) >= 4 and caller not in renderers[1:]
+    # Back to rendering on demand, on the caller's thread.
+    time.sleep(0.01)
+    assert camera.latest() is not None
+    assert camera.rendered == rendered + 1 and renderers[-1] == caller
 
 
 def test_colour_segmenter_finds_and_follows_an_item() -> None:

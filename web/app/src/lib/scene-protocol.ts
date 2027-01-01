@@ -201,12 +201,7 @@ export type ScenePoseQuality = "ok" | "lost" | "moving"
  * - `failed`: the camera can't reconnect until the operation restarts.
  */
 export type SceneCameraState =
-  | "live"
-  | "paused"
-  | "unavailable"
-  | "reconnecting"
-  | "stalled"
-  | "failed"
+  "live" | "paused" | "unavailable" | "reconnecting" | "stalled" | "failed"
 
 export interface SceneCameraStatus {
   slot: string
@@ -345,11 +340,7 @@ export interface SceneAckMessage {
 }
 
 export type SceneClientMessage =
-  | SceneViewMessage
-  | ScenePickMessage
-  | SceneResetMessage
-  | ScenePauseMessage
-  | SceneAckMessage
+  SceneViewMessage | ScenePickMessage | SceneResetMessage | ScenePauseMessage | SceneAckMessage
 
 const num = (v: unknown, fallback = 0): number =>
   typeof v === "number" && Number.isFinite(v) ? v : fallback
