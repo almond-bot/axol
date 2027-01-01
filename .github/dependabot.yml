@@ -22,19 +22,24 @@ updates:
         versions: [">=2.3"]
       # Blocked by another package we pin or cap. Like numpy, each fails the
       # update run. Remove an entry when the package that blocks it moves.
-      # jax 0.12.2 (through ml-dtypes) needs numpy 2.3.
-      - dependency-name: jax
-        versions: [">=0.12.2"]
-      # LeRobot 0.6.1: pandas<3, pillow<13, opencv<4.14, and
-      # huggingface-hub<2, which transformers 5.27.1 no longer accepts.
+      # LeRobot 0.6.1: pandas<3, pillow<13 and opencv<4.14.
       - dependency-name: pandas
         versions: [">=3"]
       - dependency-name: pillow
         versions: [">=13"]
       - dependency-name: opencv-python-headless
         versions: [">=4.14"]
+      # LeRobot 0.6.1 needs huggingface-hub<2, so transformers stays on its
+      # locked minor release. `update-types` leaves security updates alone.
       - dependency-name: transformers
-        versions: [">=5.27.1"]
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+      # jax runs the default IK solver. Move it by hand, with robot tests.
+      - dependency-name: jax
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
       # viser requires websockets<17.
       - dependency-name: websockets
         versions: [">=17"]
@@ -68,6 +73,37 @@ updates:
       # v6 ships only WOFF2, which troika's font parser can't read.
       - dependency-name: "@fontsource/inter"
         versions: [">=6"]
+      # Developer tools never reach a robot and their major releases depend on
+      # each other (typescript-eslint caps TypeScript, @eslint/js follows
+      # ESLint), so those move together by hand. Security updates still arrive.
+      - dependency-name: "@eslint/js"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@vitejs/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@vitest/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "eslint"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "eslint-plugin-*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "globals"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "jsdom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "prettier"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "tsup"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "typescript-eslint"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "vite"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "vitest"
+        update-types: ["version-update:semver-major"]
     # Minor and patch releases arrive in one pull request. Major releases get a
     # pull request each.
     groups:
