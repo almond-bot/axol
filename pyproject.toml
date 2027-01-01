@@ -68,7 +68,7 @@ dependencies = [
     "small-gicp==1.0.1",
     "uvicorn[standard]>=0.42.0,<0.59",
     # Custom policy protocol (almond_axol.policy): the sync client/server API.
-    "websockets>=13,<16",
+    "websockets>=13,<17",
     "yourdfpy>=0.0.60,<0.1",
     "opencv-python-headless>=4.13.0.92,<4.14",
     # Security floors on transitive dependencies. Hosted installs resolve from
@@ -130,7 +130,7 @@ sam3 = [
 ]
 # Vive tracker bridge (axol tracker.bridge). websockets is the bridge's WSS
 # client; libsurvive is installed by `axol provision`.
-tracker = ["websockets>=12,<16"]
+tracker = ["websockets>=12,<17"]
 # Real to sim (almond_axol/realsim): TSDF fusion, UV atlas and registration
 # (Open3D, MIT), convex decomposition for collision (CoACD, MIT) and the
 # photometric check's SSIM (scikit-image, BSD-3). Imported lazily: only
