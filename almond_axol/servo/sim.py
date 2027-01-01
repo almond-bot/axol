@@ -5,7 +5,13 @@ For tests and tools that run the servo without a robot or the 3D scene:
 - :class:`SimCamera` renders the simulator's world (:mod:`almond_axol.nav.sim`,
   with :class:`~almond_axol.scene.sim.WorldRenderer`) from a camera fixed to
   the torso, at its own frame rate, and keeps which box each pixel shows.
-  Boxes can be moved or hidden between frames.
+  Boxes can be moved or hidden between frames. By default a frame that is
+  due is rendered inside :meth:`SimCamera.latest`, on the caller's thread
+  (deterministic tests drive it with a fake clock). A render takes a large
+  part of a second, so a servo that runs in real time streams it instead
+  (:meth:`SimCamera.streaming`): frames then render on the camera's own
+  thread and :meth:`~SimCamera.latest` only hands out the newest, as the
+  robot's :class:`~.sources.CloudSource` does.
 - :class:`IdSegmenter` is a segmenter that returns the true mask of the box
   under the prompt (from those ids): perception without a model.
 - :class:`SimContact` reports contact when the gripper's fingertips reach
@@ -18,13 +24,15 @@ the ``colour`` backend when SAM 3 isn't installed.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import numpy as np
 
-from ..nav.sim import World, ray_boxes
+from ..nav.sim import World
 from ..scene.sim import WorldRenderer, pinhole
 from .types import FramePacket, Pose, Prompt, Segmentation, ServoFrame
 
@@ -56,11 +64,15 @@ class SimCamera:
         self.fps = fps
         self.slot = slot
         self._clock = clock
+        # Replaced whole when a box moves: a frame's depth and its ids come
+        # from the one renderer :meth:`render` picked up, whichever thread
+        # moves a box meanwhile.
         self._renderer = WorldRenderer(world)
         self._seq = 0
         self._last_t: float | None = None
         self._packet: FramePacket | None = None
         self._ids: dict[int, np.ndarray] = {}
+        self._streaming = False
         self.rendered = 0
 
     # -- the world -------------------------------------------------------------------
@@ -91,19 +103,7 @@ class SimCamera:
         """A frame now (and the box ids it shows, see :meth:`ids`)."""
         w, h = self.dims
         T_world_cam = self.T_world_torso @ self.T_torso_cam
-        depth, rgb = self._renderer.render(T_world_cam, self.K, w, h)
-        fx, fy, cx, cy = self.K
-        u, v = np.meshgrid(
-            np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64)
-        )
-        dc = np.stack(
-            [(u.ravel() - cx) / fx, (v.ravel() - cy) / fy, np.ones(u.size)], axis=1
-        )
-        with np.errstate(all="ignore"):
-            d = dc @ T_world_cam[:3, :3].T
-        rb, jb = ray_boxes(T_world_cam[:3, 3], d, list(self.world.boxes))
-        flat = depth.ravel().astype(np.float64)
-        ids = np.where((flat > 0) & (np.abs(rb - flat) < 1e-3), jb, -1).reshape(h, w)
+        depth, rgb, ids = self._renderer.render_boxes(T_world_cam, self.K, w, h)
         self._seq += 1
         self._ids[self._seq] = ids
         for old in [k for k in self._ids if k < self._seq - 8]:
@@ -124,13 +124,47 @@ class SimCamera:
         return self._ids.get(seq)
 
     def latest(self) -> FramePacket | None:
-        """The newest frame, rendering a new one when one is due."""
-        now = self._clock()
-        if self._last_t is None or now - self._last_t >= 1.0 / self.fps:
-            self._last_t = now
-            frame = self.render()
-            self._packet = FramePacket(key=(0, frame.seq), frame=frame)
+        """The newest frame, rendering a new one when one is due (while
+        :meth:`streaming`, the newest one the camera's thread rendered)."""
+        if not self._streaming:
+            self._capture_if_due()
         return self._packet
+
+    def _capture_if_due(self) -> bool:
+        now = self._clock()
+        if self._last_t is not None and now - self._last_t < 1.0 / self.fps:
+            return False
+        self._last_t = now
+        frame = self.render()
+        self._packet = FramePacket(key=(0, frame.seq), frame=frame)
+        return True
+
+    @contextlib.contextmanager
+    def streaming(self) -> Iterator[SimCamera]:
+        """Render on a thread of the camera's own, at ``fps``, while the block
+        runs: :meth:`latest` then costs nothing, as a real camera source
+        does, so a servo that runs in real time isn't held up by a frame
+        (which would stop the arm, through the jog's command timeout). For
+        a camera on the real clock."""
+        stop = threading.Event()
+        period = 1.0 / self.fps
+
+        def run() -> None:
+            while not stop.is_set():
+                if self._capture_if_due():
+                    continue
+                assert self._last_t is not None
+                stop.wait(max(0.0, self._last_t + period - self._clock()))
+
+        thread = threading.Thread(target=run, name="sim-camera", daemon=True)
+        self._streaming = True
+        thread.start()
+        try:
+            yield self
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+            self._streaming = False
 
     def pixel_of(self, point_torso: np.ndarray) -> tuple[float, float]:
         """Where a torso-frame point shows in the image."""

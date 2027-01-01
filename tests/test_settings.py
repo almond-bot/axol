@@ -430,6 +430,79 @@ class DiagnosticSettingsTest(unittest.TestCase):
                 build_argv("run-policy", merged),
             )
 
+    def test_dataset_root_setting_resolves_to_the_dataset_folder(self) -> None:
+        # ``recording.root`` is the folder datasets live in (what the
+        # Datasets page lists); every dataset command's ``root`` is one
+        # dataset's own folder. The merge resolves ``<root>/<repo_id>``, as
+        # an unset root resolves to ``$HF_LEROBOT_HOME/<repo_id>``.
+        with tempfile.TemporaryDirectory() as directory:
+            datasets = Path(directory) / "datasets"
+            store = SettingsStore(Path(directory) / "settings.json")
+            store.update(values={"recording.root": str(datasets)})
+
+            for operation in (
+                "collect-data",
+                "collect-dagger",
+                "run-policy",
+                "replay-dataset",
+            ):
+                with self.subTest(operation=operation):
+                    merged = store.merged_args(operation, {"repo_id": "somm/pour"})
+                    self.assertEqual(merged["root"], str(datasets / "somm" / "pour"))
+                    # The argv carries the dataset folder, never the parent.
+                    argv = build_argv(operation, merged)
+                    self.assertEqual(
+                        argv[argv.index("--root") + 1], str(datasets / "somm" / "pour")
+                    )
+
+            # A second repo id gets its own folder under the same root.
+            merged = store.merged_args("collect-data", {"repo_id": "somm/stir"})
+            self.assertEqual(merged["root"], str(datasets / "somm" / "stir"))
+            # A run that records nothing (run-policy without a repo id) has
+            # no dataset folder to name.
+            self.assertNotIn("root", store.merged_args("run-policy", {}))
+            self.assertNotIn("root", store.merged_args("run-policy", {"repo_id": ""}))
+            # The request's own ``root`` already names a dataset's folder.
+            merged = store.merged_args(
+                "replay-dataset", {"repo_id": "x", "root": "/mnt/usb/take"}
+            )
+            self.assertEqual(merged["root"], "/mnt/usb/take")
+            # ``~`` in the setting is the operator's home.
+            store.update(values={"recording.root": "~/datasets"})
+            merged = store.merged_args("collect-data", {"repo_id": "somm/pour"})
+            self.assertEqual(
+                merged["root"], str(Path("~/datasets").expanduser() / "somm" / "pour")
+            )
+            # Operations without a dataset never see the setting.
+            self.assertNotIn("root", store.merged_args("teleop", {}))
+
+    def test_dataset_root_that_is_itself_a_dataset_stays_reachable(self) -> None:
+        # Before the panel resolved each dataset's folder, every panel
+        # recording landed in the root folder itself. That dataset is listed
+        # under its folder name, and choosing that name continues it, while
+        # any other repo id gets its own folder under it.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "lerobot"
+            (root / "meta").mkdir(parents=True)
+            (root / "meta" / "info.json").write_text(
+                json.dumps({"total_episodes": 4, "fps": 30})
+            )
+            store = SettingsStore(Path(directory) / "settings.json")
+            store.update(values={"recording.root": str(root)})
+
+            for operation in ("collect-data", "replay-dataset", "run-policy"):
+                with self.subTest(operation=operation):
+                    merged = store.merged_args(operation, {"repo_id": "lerobot"})
+                    self.assertEqual(merged["root"], str(root))
+            merged = store.merged_args("collect-data", {"repo_id": "somm/pour"})
+            self.assertEqual(merged["root"], str(root / "somm" / "pour"))
+
+            # Once a real ``<root>/lerobot`` dataset exists, the name means it.
+            (root / "lerobot" / "meta").mkdir(parents=True)
+            (root / "lerobot" / "meta" / "info.json").write_text("{}")
+            merged = store.merged_args("collect-data", {"repo_id": "lerobot"})
+            self.assertEqual(merged["root"], str(root / "lerobot"))
+
     def test_lift_cycle_does_not_inherit_gripper_setting(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SettingsStore(Path(directory) / "settings.json")

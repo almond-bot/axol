@@ -28,6 +28,9 @@ updates:
       - dependency-name: torchvision
       # LeRobot: the bindings use private APIs of the pinned release.
       - dependency-name: lerobot
+      # Datasets: LeRobot 0.6.1 declares datasets<5.
+      - dependency-name: datasets
+        versions: [">=5"]
       # The Mink IK stack: tests/test_mink_ik_parity.py compares against an
       # exact numerical reference that moves with these versions.
       - dependency-name: mujoco

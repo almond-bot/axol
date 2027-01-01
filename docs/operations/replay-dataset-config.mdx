@@ -16,7 +16,7 @@ The [shared settings file](/guides/control-panel-settings) (`~/.almond/settings.
 | `robot_config.axol_config.*` | `axol` |
 | `robot_config.left_channel`, `robot_config.right_channel` | `robot` |
 | Other `robot_config.*` fields | `lerobot` |
-| `--root` | `recording.root` |
+| `--root` | `recording.root` holds the folder above it. The run's `--root` is `<recording.root>/<repo_id>`. |
 | `--fps` | `recording.replay_fps` |
 
 Replay's `--fps` is separate from the recording rate that data collection uses.
@@ -32,7 +32,7 @@ axol replay-dataset --repo_id myorg/pick --episode 3 --interpolate true
 | `--repo_id` | required | Dataset ID (`<user>/<dataset>`) or a path to a dataset folder. |
 | `--episode` | required | Episode index to replay. |
 | `--fps` | `0` | Playback rate. `0` uses the dataset's recorded rate. |
-| `--root` | `null` | Local dataset directory. Default is the LeRobot cache, `~/.cache/huggingface/lerobot`. |
+| `--root` | `null` | The dataset's own folder. Default is `<repo_id>` under the **Dataset root** setting (`recording.root`), or under the LeRobot cache, `~/.cache/huggingface/lerobot/<repo_id>`, when that is unset. |
 | `--interpolate` | `false` | Smooth playback by interpolating between recorded actions at ~120 Hz. |
 | `--loop` | `false` | Replay the episode until stopped, returning to rest between takes. |
 | `--log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR`. |

@@ -57,7 +57,7 @@ When you save the episode, the field empties for the next one. A discarded take 
 
 ## Where the files go
 
-Episodes are saved in the **Dataset root** folder, in a subfolder named after the **Repo ID**: `episode_000000.mcap`, `episode_000001.mcap`, and so on. A new session in the same folder continues the numbering. Use a new **Repo ID** for MCAP recording. Collect data won't write MCAP episodes into a folder that holds a LeRobot dataset.
+Episodes are saved as `episode_000000.mcap`, `episode_000001.mcap`, and so on, in the episode folder, `<Dataset root>/<Repo ID>`. By default **Dataset root** is `~/.cache/huggingface/lerobot` in the home folder of the user who installed Axol. On the command line, `--root` names the episode folder itself. A new session in the same folder continues the numbering. Use a new **Repo ID** for MCAP recording. Collect data won't write MCAP episodes into a folder that holds a LeRobot dataset.
 
 A file appears only when you save the episode. A discarded take leaves nothing behind, unless you turn on **Save discarded takes** (see [Discarded takes](#discarded-takes)).
 
@@ -86,10 +86,10 @@ These takes still leave no file:
 | `/wrist/left/video`, `/wrist/right/video` | `foxglove_msgs/CompressedVideo` | Recording fps | The wrist cameras. |
 | `/head/imu` | `sensor_msgs/Imu` | About 200 Hz | The head camera's IMU. See [Head camera IMU](#head-camera-imu). |
 | `<camera>/camera_info` | `sensor_msgs/CameraInfo` | With every frame | The camera's calibration at the recorded size. |
-| `/joint_states` | `sensor_msgs/JointState` | 240 Hz | Measured position, velocity and torque of every joint. Arm positions include the camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets). |
+| `/joint_states` | `sensor_msgs/JointState` | 240 Hz | Measured position, velocity and torque of every joint. Arm positions include the camera calibration's joint offsets. See [Joint offsets in episodes](#joint-offsets-in-episodes). |
 | `/joint_command` | `sensor_msgs/JointState` | 120 Hz | Joint and gripper targets sent to the arms. Arm targets include the same joint offsets as `/joint_states`, so the difference between the two is the tracking error. |
 | `/joint_command/info` | `almond_msgs/CommandInfo` | 120 Hz | When each `/joint_command` was sent and how each device follows it. See [Commands](#commands). |
-| `/ee_pose/left`, `/ee_pose/right` | `geometry_msgs/PoseStamped` | 240 Hz | Measured pose of `left_tcp` / `right_tcp`, in the `root` frame. |
+| `/ee_pose/left`, `/ee_pose/right` | `geometry_msgs/PoseStamped` | 240 Hz | Measured pose of `left_tcp` / `right_tcp`, in the `root` frame, computed from `/joint_states` with the joint offsets included. |
 | `/ee_target/left`, `/ee_target/right` | `geometry_msgs/PoseStamped` | 120 Hz | Commanded pose of `left_tcp` / `right_tcp`, in the `root` frame. It is computed from `/joint_command`, so it is in the same terms as `/ee_pose`. |
 | `/teleop/left/pose`, `/teleop/right/pose` | `geometry_msgs/PoseStamped` | Headset rate | Controller poses as the headset sent them, in the headset's tracking space (`vr_world`). |
 | `/teleop/joy` | `sensor_msgs/Joy` | Headset rate | Grips, thumbsticks and buttons. See [Teleop input](#teleop-input). |
@@ -101,7 +101,7 @@ These takes still leave no file:
 | `/base/lift` | `sensor_msgs/JointState` | On change, and once a second | Jelly's lift (`lift`): how far each of its two stages has lowered from fully raised, in metres. The arms lower twice this value. |
 | `/base/command` | `almond_msgs/BaseCommand` | Each command | The drive and lift command sent to Jelly. See [Commands](#commands). |
 | `/base/cmd_vel` | `geometry_msgs/TwistStamped` | On change | The speed Jelly's wheels are driven at, in m/s and rad/s. |
-| `/tf` | `tf2_msgs/TFMessage` | As measured | Every moving joint: the arms and grippers at 240 Hz, Jelly's base at 50 Hz, the motorized head at about 100 Hz, the lift when it moves. |
+| `/tf` | `tf2_msgs/TFMessage` | As measured | Every moving joint: the arms and grippers at 240 Hz, Jelly's base at 50 Hz, the motorized head at about 100 Hz, the lift when it moves. The arm joints include the joint offsets. |
 | `/tf_static` | `tf2_msgs/TFMessage` | Once, at the start | Every fixed frame: the camera mounts, each gripper's tool centre and the head camera's IMU. See [Frames](#frames). |
 | `/robot_description` | `std_msgs/String` | Once, at the start | The robot's URDF, with the same camera mounts as `/tf_static`. |
 
@@ -123,6 +123,23 @@ The URDF links each mesh to its file on GitHub, at the release of the software t
 The right arm uses the same names with `right_`. Arm positions are in radians, with zero at the rest pose.
 
 `/tf` moves the fingers with the URDF's `left_finger_1_joint`. To get its position in metres, use `finger_closed_m + opening × (finger_open_m - finger_closed_m)`, with both values from the `robot` metadata. A parcel gripper has no finger joint, so both values are empty.
+
+### Joint offsets in episodes
+
+A [camera calibration](/operations/camera-calibration#joint-offsets) measures a zero offset for most arm joints. When an episode records with a calibration in use, the recorder adds each offset to that joint's position in every arm topic it writes. You don't add them yourself.
+
+| Topic | Joint offsets |
+|---|---|
+| `/joint_states` | Added to each arm joint's position. Velocities and torques don't change. |
+| `/tf` | The arm joints are placed with the offsets added. |
+| `/ee_pose/left`, `/ee_pose/right` | Computed from the positions with the offsets added. |
+| `/joint_command` | Added to each arm joint's target, so a command and the reading it produced are in the same terms. |
+| `/ee_target/left`, `/ee_target/right` | Computed from `/joint_command` with the offsets added. |
+| `/head/joint_states`, `/head/joint_command`, the grippers, `/base/*` | No offsets. The calibration measures arm joints only. |
+
+The `calibration` metadata lists what was added as `joint_offsets_rad`, in radians by joint name. It is `{}` when no calibration was in use, and then every topic holds the raw readings and targets. To get the raw readings, or the targets as the arms received them, subtract the offsets. Subtract them before you send recorded commands to a robot through the [SDK](/api/robot), which works in raw joint angles.
+
+The `recording` metadata's `format_version` says which topics carry the offsets. It is `2` in every file this version records. A file with `format_version` `1` carries the offsets in `/joint_states`, `/tf` and `/ee_pose` only, not in `/joint_command` and `/ee_target`.
 
 ### Commands
 
@@ -216,7 +233,7 @@ If a camera has no factory calibration file on the robot, its `camera_info` is l
 
 ### Camera mounts
 
-At the start of each episode, Collect data reads the robot's camera calibration file. It uses the file when the file passed and names this robot.
+At the start of each episode, Collect data reads the robot's camera calibration file, `~/.almond/camera_calibration.json`. It uses the file when the calibration passed, names this robot and hasn't expired. Otherwise the episode places the cameras from CAD, adds no joint offsets, and its `calibration_problem` metadata says why.
 
 To record test episodes with a calibration that failed its checks, turn on **Allow failed camera calibration** under **Settings**, then **Recording**. On the command line, use `--allow_failed_camera_calibration true`. Each episode then says the calibration failed, and `axol mcap.check` reports it as a failure. Don't use these episodes for training.
 

@@ -334,6 +334,15 @@ If the arms are not at rest when you press **Stop** in the control panel, it ask
 
 Press **Keep running** to go back to the operation. `Ctrl+C` on the CLI always parks the arms.
 
+What the arms do in each way a session can end:
+
+| How the session ends | The arms |
+|---|---|
+| **Stop**, **Motors** off, `Ctrl+C`, or **Update** on the agent page | Park as described above, then the motors turn off. |
+| An error ends the session | The motors stay on and hold the arms where they are. Start [Gravity compensation](/operations/gravity-comp) to lower them by hand. |
+| The software stops without parking, for example the process is killed or the Host Computer loses power while Axol keeps its power | Each motor keeps holding its last command until Axol's power is cut. Lower the arms with gravity compensation once the software is back, or support them before you cut the power. |
+| The E-Stop is pressed, or Axol loses power | The motors turn off at once and raised arms fall. Keep clear of them. |
+
 ### Driving Jelly
 
 On Axol on Jelly, the thumbsticks drive Jelly's base and lift. See [Jelly](/guides/vr-interface#jelly). Axol detects Jelly from the CAN devices that are attached.

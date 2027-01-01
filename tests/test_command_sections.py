@@ -73,6 +73,7 @@ class DiagnosticsSectionsTest(unittest.TestCase):
             {
                 "tune.factory",
                 "calibration.cameras",
+                "calibration.cameras-recalculate",
                 "calibration.lidar",
                 "tune.gravity-refit",
             },

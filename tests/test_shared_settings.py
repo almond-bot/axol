@@ -256,6 +256,64 @@ class CliSharedSettingsTest(_StoreCase):
             (cfg.left_channel, cfg.right_channel), (CAN_MANTIS_LEFT, CAN_MANTIS_RIGHT)
         )
 
+    def test_dataset_root_setting_places_the_cli_run_under_it(self) -> None:
+        # The CLI and the panel read the same ``recording.root``: the folder
+        # datasets live in. A direct run's ``--root`` (one dataset's folder)
+        # becomes ``<recording.root>/<repo_id>`` from whichever layer names
+        # the repo id, and an explicit ``--root`` or ``--no_settings`` wins.
+        from almond_axol.cli.replay_dataset import ReplayDatasetConfig
+
+        datasets = Path(self._dir.name) / "datasets"
+        datasets.mkdir()
+        self.store.update(values={"recording.root": str(datasets)})
+        sp = ["--settings_path", str(self.path)]
+
+        cfg = parse(
+            ReplayDatasetConfig,
+            [*sp, "--repo_id", "somm/pour", "--episode", "1"],
+            settings_op="replay-dataset",
+        )
+        self.assertEqual(cfg.root, str(datasets / "somm" / "pour"))
+
+        config_path = Path(self._dir.name) / "replay.json"
+        config_path.write_text(json.dumps({"repo_id": "from/file", "episode": 2}))
+        cfg = parse(
+            ReplayDatasetConfig,
+            [*sp, "--config_path", str(config_path)],
+            settings_op="replay-dataset",
+        )
+        self.assertEqual(cfg.root, str(datasets / "from" / "file"))
+
+        cfg = parse(
+            ReplayDatasetConfig,
+            [*sp, "--repo_id", "x", "--episode", "0", "--root", "/mnt/usb/take"],
+            settings_op="replay-dataset",
+        )
+        self.assertEqual(cfg.root, "/mnt/usb/take")
+        cfg = parse(
+            ReplayDatasetConfig,
+            ["--no_settings", "--repo_id", "x", "--episode", "0"],
+            settings_op="replay-dataset",
+        )
+        self.assertIsNone(cfg.root)
+
+        # A root that is itself a dataset (recorded before the panel resolved
+        # each dataset's folder) is addressed by its folder name.
+        (datasets / "meta").mkdir()
+        (datasets / "meta" / "info.json").write_text("{}")
+        cfg = parse(
+            ReplayDatasetConfig,
+            [*sp, "--repo_id", "datasets", "--episode", "0"],
+            settings_op="replay-dataset",
+        )
+        self.assertEqual(cfg.root, str(datasets))
+        cfg = parse(
+            ReplayDatasetConfig,
+            [*sp, "--repo_id", "somm/new", "--episode", "0"],
+            settings_op="replay-dataset",
+        )
+        self.assertEqual(cfg.root, str(datasets / "somm" / "new"))
+
 
 class SdkSharedSettingsTest(_StoreCase):
     def setUp(self) -> None:

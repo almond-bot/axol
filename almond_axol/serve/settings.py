@@ -403,6 +403,34 @@ def _axol_channels_from_values(
     )
 
 
+# The operations whose ``root`` is one dataset's own folder (``--root`` on the
+# CLI). ``collect-dagger`` reaches them through ``settings_like``.
+_DATASET_OPS = frozenset({"collect-data", "run-policy", "replay-dataset"})
+
+
+def _resolve_dataset_root(merged: dict[str, Any]) -> None:
+    """Turn the stored ``recording.root`` into the run's dataset folder.
+
+    The setting is the folder datasets live in (what ``/api/datasets`` scans
+    and the Datasets page lists), but each of :data:`_DATASET_OPS` takes
+    ``root`` as one dataset's own folder, so passing the setting through
+    would record every repo id into the same folder and replay or resume
+    the wrong one. Resolve ``root`` to ``<recording.root>/<repo_id>``
+    (``datasets.dataset_dir``, which also keeps a root folder that is itself
+    a dataset reachable), exactly as an unset root resolves to
+    ``$HF_LEROBOT_HOME/<repo_id>``. A run with no ``repo_id`` (run-policy
+    without recording) gets no ``root``. A ``root`` in the request's own
+    args is left alone by the caller: it already names a dataset's folder.
+    """
+    from ..recording.datasets import dataset_dir
+
+    stored = merged.pop("root", None)
+    repo_id = merged.get("repo_id")
+    if stored is None or str(stored).strip() == "" or not repo_id:
+        return
+    merged["root"] = str(dataset_dir(Path(str(stored)), str(repo_id)))
+
+
 def _lerobot_dataset_root() -> str:
     """The directory datasets actually land in when ``root`` is unset."""
     try:
@@ -1344,8 +1372,9 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 label="Dataset root",
                 type="text",
                 help=(
-                    "Local folder that datasets are written to and read from. Defaults "
-                    "to the LeRobot cache ($HF_LEROBOT_HOME, usually "
+                    "Folder that holds the datasets. Each dataset is written to "
+                    "and read from <Dataset root>/<repo id>. Defaults to the "
+                    "LeRobot cache ($HF_LEROBOT_HOME, usually "
                     "~/.cache/huggingface/lerobot)."
                 ),
                 effective_default=_lerobot_dataset_root,
@@ -2363,6 +2392,8 @@ class SettingsStore:
         # Mantis start; drop it instead of failing the run's config parse.
         if target_op == "teleop":
             merged.pop("mantis_source", None)
+        if target_op in _DATASET_OPS and "root" not in args:
+            _resolve_dataset_root(merged)
 
         # A hosted root process must never honor saved or per-request paths for
         # TLS generation or LeRobot calibration state. Keep this after request

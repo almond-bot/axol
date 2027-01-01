@@ -89,8 +89,6 @@ The connected card has three buttons:
 
 When a newer [release](https://github.com/almond-bot/axol/releases) is available, a banner at the top of every page shows the version change and links to the release notes. Nothing updates until you press **Update**.
 
-When the newer release carries a [safety fix](/safety-fixes) that the installed version lacks, the banner is red. It names each fix and what to do until you update. Update as soon as you can.
-
 1. Stop any running operation. **Update** is disabled while one runs, including a Teleop the robot [keeps ready](#keep-teleop-ready).
 2. Press **Update**. The button shows each step: `Upgrading…`, `Installing packages…`, `Restarting…` or `Rebooting host…`.
 3. Wait for the panel to reconnect on the new release. Some updates reboot the host.
@@ -363,7 +361,7 @@ While the operation starts, its screen shows what it is doing and how far along 
 | **Collect DAgger** | Axol and cameras | Run a policy and correct it from VR, recording both. A `custom` policy needs `hold_to_intervene=true`. See [`collect-dagger`](/cli/collect-dagger). |
 
 <Note>
-  Recordings go to the **Dataset root** setting. By default this is `~/.cache/huggingface/lerobot` of the account that ran the installer, so the panel and the CLI see the same datasets.
+  Recordings go to `<Dataset root>/<repo id>`. **Dataset root** is the folder that holds every dataset, and the Datasets page lists the LeRobot datasets in it. By default it is `~/.cache/huggingface/lerobot` of the account that ran the installer, so the panel and the CLI see the same datasets.
 </Note>
 
 ### Waypoints
@@ -699,7 +697,7 @@ With Axol or Mantis on Quest, the VR controllers also work, and whichever input 
 
 ## Datasets
 
-The **Datasets** page plays the datasets on the host. Pick a dataset and an episode. All of the episode's cameras play side by side with one play button and scrub bar.
+The **Datasets** page plays the LeRobot datasets on the host. It doesn't list [MCAP recordings](/operations/mcap). Pick a dataset and an episode. All of the episode's cameras play side by side with one play button and scrub bar.
 
 The menu next to the scrub bar sets the playback rate: **15 fps** (the default), **30 fps** or the full recorded rate. Full rate with four cameras needs about 85 Mbps, more than most Wi-Fi or Tailscale links carry. Nothing downloads until you press play.
 

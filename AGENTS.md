@@ -52,16 +52,6 @@ These rules cover everything a customer reads: `docs/`, the web UI under `web/`,
 - Capitalize the first word only, and keep the same word for the same thing across the page and the docs.
 - When you change visible text, update any test that matches on it.
 
-### Releases and safety fixes
-
-A release is a `vX.Y.Z` tag with hand-written GitHub release notes (sections **New features**, **Bug fixes**, **Docs**), cut by a "Bump version to X.Y.Z and sync docs" PR; the release workflow publishes it to PyPI and attaches the offline bundle. Installs see a release only through the tag, so the self-updater (`almond_axol/serve/update.py`) compares versions.
-
-A **safety fix** is a change that prevents injury or damage to the robot (a lift that kept moving with uneven legs, arms dropped on stop, a base that drove itself). When a release carries one, mark it in the release PR:
-
-1. Add an entry to `almond_axol/safety_fixes.json` (the release version, the PR, one sentence on what could go wrong, one on what to do until the update). The self-updater fetches the newest release's copy of this file and the control panel, the agent page, `axol serve`'s log and `axol version` warn from it, so the entry must name the release that carries the fix.
-2. Add the same row to `docs/safety-fixes.mdx` (`tests/test_safety_fixes.py` checks the two agree).
-3. Start the release notes with a **Safety** section naming the fix and what to do until the update.
-
 ### Running the application
 
 - **Sim teleop** (the primary way to exercise the app without hardware): `uv run axol teleop --sim`

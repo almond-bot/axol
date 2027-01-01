@@ -287,7 +287,10 @@ class _OverlayArgumentParser(draccus.argparsing.ArgumentParser):  # type: ignore
             )
 
     def _shared_settings_overlay(
-        self, settings_path: str | None, disabled: bool
+        self,
+        settings_path: str | None,
+        disabled: bool,
+        repo_id: Any = None,
     ) -> dict[str, Any]:
         if self._settings_op is None or disabled:
             return {}
@@ -308,7 +311,13 @@ class _OverlayArgumentParser(draccus.argparsing.ArgumentParser):  # type: ignore
                 f"{type(exc).__name__}: {exc} "
                 f"(fix it, or pass --{NO_SETTINGS_ARG} to run without it)"
             )
-        return shared_overlay(self._settings_op, self._settings_args, store=store)
+        # The run's repo id steers the fold like the panel's does: the stored
+        # dataset root is the folder datasets live in, and the command's
+        # ``root`` is this dataset's own folder under it.
+        args = dict(self._settings_args or {})
+        if repo_id is not None:
+            args["repo_id"] = repo_id
+        return shared_overlay(self._settings_op, args, store=store)
 
     def _postprocessing(self, parsed_args: Any) -> Any:
         import warnings
@@ -321,7 +330,6 @@ class _OverlayArgumentParser(draccus.argparsing.ArgumentParser):  # type: ignore
         # before draccus deflattens the namespace into the dataclass.
         settings_path = parsed_arg_values.pop(SETTINGS_PATH_ARG, None)
         no_settings = bool(parsed_arg_values.pop(NO_SETTINGS_ARG, False))
-        shared = self._shared_settings_overlay(settings_path, no_settings)
         for key in parsed_arg_values:
             parsed_value = cfgparsing.parse_string(parsed_arg_values[key])
             if isinstance(parsed_value, str) and parsed_value.startswith("include"):
@@ -350,6 +358,16 @@ class _OverlayArgumentParser(draccus.argparsing.ArgumentParser):  # type: ignore
             file_args = {}
 
         deflat_d = utils.deflatten(parsed_arg_values, sep=".")
+        # The repo id the run ends up with, from the layer that wins it.
+        repo_id = next(
+            (
+                layer["repo_id"]
+                for layer in (deflat_d, file_args, self._fallback)
+                if isinstance(layer, dict) and layer.get("repo_id") is not None
+            ),
+            None,
+        )
+        shared = self._shared_settings_overlay(settings_path, no_settings, repo_id)
         # Precedence (later wins): defaults -> shared settings file -> caller
         # fallback -> config file -> CLI.
         deflat_d = mergedeep.merge(
