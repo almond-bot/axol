@@ -119,7 +119,7 @@ lerobot = [
     # exhaustion advisories (CVE-2026-111750 and others).
     "aiohttp>=3.14.4,<4",
 ]
-sim = ["viser>=1.0.24,<1.2"]
+sim = ["viser>=1.1.0,<1.2"]
 # SAM 3 (Meta's Segment Anything 3, through Hugging Face transformers) for the
 # agent's visual servoing (almond_axol/servo). Loaded only while a servo runs.
 # The weights (facebook/sam3) are gated: accept the SAM License on Hugging Face

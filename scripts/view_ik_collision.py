@@ -344,7 +344,11 @@ def main() -> None:
             )
 
     lines = server.scene.add_line_segments(
-        "/ik/lines", np.zeros((0, 2, 3)), _OVERLAP, line_width=3.0
+        "/ik/lines",
+        np.zeros((0, 2, 3)),
+        _OVERLAP,
+        thickness=3.0,
+        thickness_units="screen",
     )
     dirty = {"v": True}
 
