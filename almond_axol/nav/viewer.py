@@ -150,7 +150,11 @@ class MapView:
             p = np.array([[x, y, 0.05] for x, y in path], np.float32)
             segs = np.stack([p[:-1], p[1:]], axis=1)
             self._path = self.scene.add_line_segments(
-                "/path", segs, (40, 200, 90), line_width=4
+                "/path",
+                segs,
+                (40, 200, 90),
+                thickness=4,
+                thickness_units="screen",
             )
 
     def show_trail(self, traj: np.ndarray) -> None:
@@ -162,7 +166,11 @@ class MapView:
         if self._trail is not None:
             self._trail.remove()
         self._trail = self.scene.add_line_segments(
-            "/trail", segs, (230, 160, 30), line_width=2
+            "/trail",
+            segs,
+            (230, 160, 30),
+            thickness=2,
+            thickness_units="screen",
         )
 
     def show_waypoints(self, waypoints: list) -> None:  # noqa: ANN001 - NavWaypoint
