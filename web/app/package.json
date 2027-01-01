@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@almond/axol-vr-client": "*",
-    "@fontsource-variable/geist": "^5.2.9",
+    "@fontsource-variable/geist": "^6.0.1",
     "@fontsource-variable/inter": "^6.0.1",
     "@fontsource/inter": "^5.2.8",
     "@react-three/drei": "^10.7.9",
