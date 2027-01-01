@@ -20,6 +20,24 @@ updates:
       # lock unresolvable and fails the whole update run.
       - dependency-name: numpy
         versions: [">=2.3"]
+      # Blocked by another package we pin or cap. Like numpy, each fails the
+      # update run. Remove an entry when the package that blocks it moves.
+      # jax 0.12.2 (through ml-dtypes) needs numpy 2.3.
+      - dependency-name: jax
+        versions: [">=0.12.2"]
+      # LeRobot 0.6.1: pandas<3, pillow<13, opencv<4.14, and
+      # huggingface-hub<2, which transformers 5.27.1 no longer accepts.
+      - dependency-name: pandas
+        versions: [">=3"]
+      - dependency-name: pillow
+        versions: [">=13"]
+      - dependency-name: opencv-python-headless
+        versions: [">=4.14"]
+      - dependency-name: transformers
+        versions: [">=5.27.1"]
+      # viser requires websockets<17.
+      - dependency-name: websockets
+        versions: [">=17"]
       # Deliberate pins (see the comments in pyproject.toml). Each moves by
       # hand together with the validation it is tied to.
       # Torch and torchvision: the pair JetPack supports; torchvision's exact
@@ -50,19 +68,13 @@ updates:
       # v6 ships only WOFF2, which troika's font parser can't read.
       - dependency-name: "@fontsource/inter"
         versions: [">=6"]
-    # Shipped (production) packages and build tooling (dev) arrive in separate
-    # pull requests, minor and patch only. Major releases get a pull request
-    # each.
+    # Minor and patch releases arrive in one pull request. Major releases get a
+    # pull request each.
     groups:
       web-security:
         applies-to: security-updates
         patterns: ["*"]
-      web-runtime:
-        dependency-type: production
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
-      web-tooling:
-        dependency-type: development
+      web-dependencies:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
