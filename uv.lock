@@ -258,7 +258,7 @@ wheels = [
 
 [[package]]
 name = "almond-axol"
-version = "0.3.0"
+version = "0.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiortc" },

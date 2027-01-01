@@ -9,8 +9,8 @@ The Axol Brain shows what the robot is doing on an LED strip. While `axol serve`
 |---|---|
 | White fill | The board is starting |
 | Dim white, breathing | `axol serve` is not running, or can't reach the board |
-| Solid soft blue | Ready, nothing is running |
-| Solid green | An operation is running. The arms may move. |
+| Solid soft blue | Ready. Nothing is running, or Teleop is running with the arm motors off. |
+| Solid green | An operation, setup step or diagnostic is running. The arms may move. |
 | Red, slow pulse | An episode is being recorded |
 | Blue, moving | The episode is being saved |
 | Red, fast flash | A motor fault, or an operation failed in the last 30 s |
@@ -39,4 +39,4 @@ axol brain.update --firmware firmware.bin  # install a build
 
 `--channel` picks the CAN interface. By default the commands use the head's bus, `can_alm_axol_h`.
 
-The board must already run its firmware, installed once over USB with its partition table. See the Axol Brain firmware README in the circuits repo.
+The board must already run its firmware, installed once over USB with its partition table. If `axol brain.update` can't read a version with the robot's power on and the E-Stop released, email [support@almond.bot](mailto:support@almond.bot).

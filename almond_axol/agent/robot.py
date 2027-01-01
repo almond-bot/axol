@@ -1171,6 +1171,9 @@ class RobotTools:
                 raise AgentError(STOPPED)
             status = job.status()
             if status["state"] == "done":
+                # It reports done just before it lets go of the lift, and a
+                # move asked for in between would be refused.
+                job.join(2.0)
                 break
             if status["state"] in ("stopped", "failed"):
                 raise AgentError(status.get("message") or "The lift stopped.")
