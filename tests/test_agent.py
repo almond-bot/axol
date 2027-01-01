@@ -1064,6 +1064,27 @@ def test_set_lift_moves_the_lift_and_waits_and_stop_stops_it() -> None:
         no_lift.set_lift(50.0)
 
 
+def test_set_lift_can_be_called_again_as_soon_as_it_returns() -> None:
+    hub = _TableHub(_camera_cloud(_looking_down(np.zeros(3), 1.0), 1.0), z=0.0)
+    session = _LiftSession(raised=1.0)
+    clear = session.clear_autopilot
+
+    def slow_clear(autopilot: Any) -> None:
+        # The job says it is done before it lets go of the lift.
+        time.sleep(0.3)
+        clear(autopilot)
+
+    session.clear_autopilot = slow_clear  # type: ignore[method-assign]
+    try:
+        tools = RobotTools(lambda: session, hub, sleep=time.sleep)
+        tools.set_lift(60.0)
+        assert session.autopilot is None
+        out = tools.set_lift(40.0)
+        assert out["lift_percent"] == pytest.approx(40.0, abs=2.0)
+    finally:
+        session.close()
+
+
 # -- moving the base -----------------------------------------------------------------
 
 
